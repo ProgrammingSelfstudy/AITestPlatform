@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
@@ -37,6 +37,8 @@ pub const ASK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub struct PendingAsk {
     pub user: Uuid,
     pub node: Uuid,
+    /// 问的是哪个对话：None = 项目级（新建模块）对话，Some = 某个模块自己的对话
+    pub module: Option<Uuid>,
     pub at: Instant,
 }
 
@@ -52,6 +54,15 @@ fn bad(message: impl Into<String>) -> ApiError {
 
 /// 整理给管理员的项目现状：最新的需求文档、各模块和它们的用例状态。对管理员来说是数据，不是指令。
 pub async fn project_context(pool: &PgPool, project: &str) -> Result<String, sqlx::Error> {
+    scoped_context(pool, project, None).await
+}
+
+/// 只围绕一个模块的现状：需求文档照给（要靠它理解这个模块），模块部分只写这一个。
+pub async fn module_context(pool: &PgPool, project: &str, module: Uuid) -> Result<String, sqlx::Error> {
+    scoped_context(pool, project, Some(module)).await
+}
+
+async fn scoped_context(pool: &PgPool, project: &str, only: Option<Uuid>) -> Result<String, sqlx::Error> {
     let mut out = String::new();
     let doc: Option<String> = sqlx::query_scalar(
         "select d.content from project_docs d join projects p on p.id = d.project_id where p.name = $1 order by d.created_at desc limit 1",
@@ -70,16 +81,17 @@ pub async fn project_context(pool: &PgPool, project: &str) -> Result<String, sql
         }
         None => out.push_str("（还没有提交过需求文档）"),
     }
-    out.push_str("\n\n【模块】\n");
+    out.push_str(if only.is_some() { "\n\n【当前模块】\n" } else { "\n\n【模块】\n" });
     let modules = sqlx::query(
         "select m.id, m.name,
                 (select count(*) from test_cases c where c.module_id = m.id and c.status != 'archived') as total,
                 (select count(*) from test_cases c where c.module_id = m.id and c.status != 'archived' and c.review_status = 'approved') as approved,
                 (select count(*) from test_cases c where c.module_id = m.id and c.status != 'archived' and c.review_status = 'needs_human') as needs_human,
                 (select count(*) from runs x join test_cases c on c.id = x.case_id where c.module_id = m.id and x.status in ('queued','assigned','running','judging')) as active
-         from modules m join projects p on p.id = m.project_id where p.name = $1 order by m.created_at, m.name",
+         from modules m join projects p on p.id = m.project_id where p.name = $1 and ($2::uuid is null or m.id = $2) order by m.created_at, m.name",
     )
     .bind(project)
+    .bind(only)
     .fetch_all(pool)
     .await?;
     if modules.is_empty() {
@@ -186,13 +198,15 @@ pub struct PendingView {
     pub since: DateTime<Utc>,
 }
 
-pub async fn load_chat(pool: &PgPool, user: Uuid) -> Result<Vec<MessageView>, sqlx::Error> {
-    let rows = sqlx::query("select id, author, text, is_error, created_at from (select * from admin_messages where user_id = $1 order by created_at desc limit 100) m order by created_at")
+pub async fn load_chat(pool: &PgPool, user: Uuid, module: Option<Uuid>) -> Result<Vec<MessageView>, sqlx::Error> {
+    let rows = sqlx::query("select id, author, text, is_error, created_at from (select * from admin_messages where user_id = $1 and module_id is not distinct from $2 order by created_at desc limit 100) m order by created_at")
         .bind(user)
+        .bind(module)
         .fetch_all(pool)
         .await?;
-    let props = sqlx::query("select p.id, p.message_id, p.kind, p.args, p.why, p.status, p.result from admin_proposals p where p.user_id = $1 order by p.created_at")
+    let props = sqlx::query("select p.id, p.message_id, p.kind, p.args, p.why, p.status, p.result from admin_proposals p join admin_messages m on m.id = p.message_id where p.user_id = $1 and m.module_id is not distinct from $2 order by p.created_at")
         .bind(user)
+        .bind(module)
         .fetch_all(pool)
         .await?;
     Ok(rows
@@ -215,13 +229,28 @@ pub async fn load_chat(pool: &PgPool, user: Uuid) -> Result<Vec<MessageView>, sq
         .collect())
 }
 
-async fn history(pool: &PgPool, user: Uuid) -> Result<Vec<ChatLine>, sqlx::Error> {
-    let rows = sqlx::query("select author, text from (select author, text, created_at from admin_messages where user_id = $1 and not is_error order by created_at desc limit $2) m order by created_at")
+async fn history(pool: &PgPool, user: Uuid, module: Option<Uuid>) -> Result<Vec<ChatLine>, sqlx::Error> {
+    let rows = sqlx::query("select author, text from (select author, text, created_at from admin_messages where user_id = $1 and module_id is not distinct from $3 and not is_error order by created_at desc limit $2) m order by created_at")
         .bind(user)
         .bind(HISTORY_LINES)
+        .bind(module)
         .fetch_all(pool)
         .await?;
     Ok(rows.iter().map(|r| ChatLine { author: r.get("author"), text: r.get("text") }).collect())
+}
+
+/// 模块自己的对话里，管理员只能提议围绕这个模块的事：对它生成用例、对它发起测试；新建模块、动别的模块一律丢掉并说明。
+/// 项目级对话（module 为空）不受限。返回 Some(原因) 表示要丢掉。
+async fn scope_check(pool: &PgPool, module: Option<Uuid>, p: &AdminProposal) -> Result<Option<String>, sqlx::Error> {
+    let Some(module) = module else { return Ok(None) };
+    if p.kind == "create_module" {
+        return Ok(Some("在模块的对话里不能新建模块，请到模块列表页的管理员对话里说".into()));
+    }
+    let name: String = sqlx::query_scalar("select name from modules where id = $1").bind(module).fetch_one(pool).await?;
+    if name_arg(&p.args, "module").as_deref() != Some(name.as_str()) {
+        return Ok(Some(format!("这个对话只围绕模块「{name}」，不能提议别的模块的事")));
+    }
+    Ok(None)
 }
 
 /// 节点把管理员的回答送回来：核对提议，把回答和通过核对的提议存下来。回答对不上任何等待中的提问（过期、别的节点冒送）就忽略。
@@ -239,13 +268,17 @@ pub async fn on_answer(pool: &PgPool, pending: &PendingAsks, node: Uuid, answer:
     };
     if !answer.ok {
         let reason: String = answer.error.chars().take(1500).collect();
-        sqlx::query("insert into admin_messages (user_id, author, text, is_error) values ($1, 'admin', $2, true)").bind(ask.user).bind(format!("管理员没有回答成功：{reason}")).execute(pool).await?;
+        sqlx::query("insert into admin_messages (user_id, author, text, is_error, module_id) values ($1, 'admin', $2, true, $3)").bind(ask.user).bind(format!("管理员没有回答成功：{reason}")).bind(ask.module).execute(pool).await?;
         return Ok(());
     }
     let mut kept = vec![];
     let mut notes = vec![];
     for p in &answer.proposals {
-        match check_proposal(pool, PROJECT, p).await? {
+        let checked = match scope_check(pool, ask.module, p).await? {
+            Some(why) => Checked::Drop(why),
+            None => check_proposal(pool, PROJECT, p).await?,
+        };
+        match checked {
             Checked::Keep(args) => kept.push((p, args)),
             Checked::Drop(why) => notes.push(why),
         }
@@ -259,7 +292,7 @@ pub async fn on_answer(pool: &PgPool, pending: &PendingAsks, node: Uuid, answer:
     }
     let text: String = text.chars().take(30000).collect();
     let mut tx = pool.begin().await?;
-    let message: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text) values ($1, 'admin', $2) returning id").bind(ask.user).bind(&text).fetch_one(&mut *tx).await?;
+    let message: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1, 'admin', $2, $3) returning id").bind(ask.user).bind(&text).bind(ask.module).fetch_one(&mut *tx).await?;
     for (p, args) in kept {
         sqlx::query("insert into admin_proposals (message_id, user_id, node_id, kind, args, why) values ($1,$2,$3,$4,$5,$6)")
             .bind(message)
@@ -282,19 +315,25 @@ async fn sweep_stale(pool: &PgPool, pending: &PendingAsks) -> Result<(), sqlx::E
         keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     for ask in stale {
-        sqlx::query("insert into admin_messages (user_id, author, text, is_error) values ($1, 'admin', '管理员没有回答成功：超过 10 分钟没有回音（节点可能断线了，或模型卡住了）', true)").bind(ask.user).execute(pool).await?;
+        sqlx::query("insert into admin_messages (user_id, author, text, is_error, module_id) values ($1, 'admin', '管理员没有回答成功：超过 10 分钟没有回音（节点可能断线了，或模型卡住了）', true, $2)").bind(ask.user).bind(ask.module).execute(pool).await?;
     }
     Ok(())
 }
 
 // ---------------------------------------------------------------- HTTP
 
-pub(crate) async fn api_chat(State(state): State<ApiState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+#[derive(Deserialize)]
+pub(crate) struct ChatQuery {
+    /// 不填 = 项目级对话；填了 = 这个模块自己的对话
+    module: Option<Uuid>,
+}
+
+pub(crate) async fn api_chat(State(state): State<ApiState>, headers: HeaderMap, Query(query): Query<ChatQuery>) -> Result<impl IntoResponse, ApiError> {
     let user = require_browser_user(&state, &headers).await?;
     let pool = state.app.pool();
     sweep_stale(pool, state.app.admin_asks()).await.map_err(|e| internal("整理超时提问失败", e))?;
-    let messages = load_chat(pool, user).await.map_err(|e| internal("读取对话失败", e))?;
-    let pending = state.app.admin_asks().lock().unwrap().iter().filter(|(_, a)| a.user == user).map(|(id, a)| PendingView { ask_id: *id, since: Utc::now() - chrono::Duration::from_std(a.at.elapsed()).unwrap_or_default() }).next();
+    let messages = load_chat(pool, user, query.module).await.map_err(|e| internal("读取对话失败", e))?;
+    let pending = state.app.admin_asks().lock().unwrap().iter().filter(|(_, a)| a.user == user && a.module == query.module).map(|(id, a)| PendingView { ask_id: *id, since: Utc::now() - chrono::Duration::from_std(a.at.elapsed()).unwrap_or_default() }).next();
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(Chat { pending, messages })))
 }
 
@@ -304,6 +343,9 @@ pub(crate) struct SendInput {
     /// 用哪个节点上的管理员回答；不填用你名下第一个在线、管理员角色检测通过的节点
     #[serde(default)]
     node_id: Option<Uuid>,
+    /// 在哪个模块的对话里说；不填 = 项目级对话
+    #[serde(default)]
+    module_id: Option<Uuid>,
 }
 
 pub(crate) async fn api_send(State(state): State<ApiState>, headers: HeaderMap, body: Result<Json<SendInput>, JsonRejection>) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
@@ -314,7 +356,13 @@ pub(crate) async fn api_send(State(state): State<ApiState>, headers: HeaderMap, 
         return Err(bad(format!("消息不能为空，也不超过 {MAX_MESSAGE_CHARS} 个字")));
     }
     let pool = state.app.pool();
-    if state.app.admin_asks().lock().unwrap().values().any(|a| a.user == user) {
+    if let Some(module) = input.module_id {
+        let exists: bool = sqlx::query_scalar("select exists(select 1 from modules where id = $1)").bind(module).fetch_one(pool).await.map_err(|e| internal("查询模块失败", e))?;
+        if !exists {
+            return Err((StatusCode::NOT_FOUND, "没有这个模块".into()));
+        }
+    }
+    if state.app.admin_asks().lock().unwrap().values().any(|a| a.user == user && a.module == input.module_id) {
         return Err((StatusCode::CONFLICT, "管理员还在回答上一句，等它回完再说".into()));
     }
     // 找一个能回答的节点：你的、在线的、管理员角色检测通过的。用的是你自己的模型和额度
@@ -339,11 +387,15 @@ pub(crate) async fn api_send(State(state): State<ApiState>, headers: HeaderMap, 
         let detail = if owned.is_empty() { "你名下还没有节点（启动节点时设 NODE_USER_NAME 为你的名字）".to_string() } else { why_not.join("；") };
         return Err(bad(format!("没有能回答的节点：{detail}。请先在「角色与模型」页给你的节点配一个「管理员」角色并检测通过")));
     };
-    let context = project_context(pool, PROJECT).await.map_err(|e| internal("整理项目现状失败", e))?;
-    let hist = history(pool, user).await.map_err(|e| internal("读取对话失败", e))?;
-    let message_id: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text) values ($1, 'user', $2) returning id").bind(user).bind(text).fetch_one(pool).await.map_err(|e| internal("保存消息失败", e))?;
+    let context = match input.module_id {
+        Some(module) => module_context(pool, PROJECT, module).await,
+        None => project_context(pool, PROJECT).await,
+    }
+    .map_err(|e| internal("整理项目现状失败", e))?;
+    let hist = history(pool, user, input.module_id).await.map_err(|e| internal("读取对话失败", e))?;
+    let message_id: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1, 'user', $2, $3) returning id").bind(user).bind(text).bind(input.module_id).fetch_one(pool).await.map_err(|e| internal("保存消息失败", e))?;
     let ask_id = Uuid::new_v4();
-    state.app.admin_asks().lock().unwrap().insert(ask_id, PendingAsk { user, node, at: Instant::now() });
+    state.app.admin_asks().lock().unwrap().insert(ask_id, PendingAsk { user, node, module: input.module_id, at: Instant::now() });
     let ask = AdminAsk { ask_id, role_id: Some(role_id), context, history: hist, message: text.to_string() };
     if !state.app.send_to(node, ServerMsg::AdminAsk(ask)).await {
         state.app.admin_asks().lock().unwrap().remove(&ask_id);

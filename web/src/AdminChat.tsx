@@ -33,7 +33,7 @@ function describe(p: AdminProposal): { title: string; detail: string } {
 
 type Pending = { kind: "send"; text: string } | { kind: "confirm"; proposal: AdminProposal };
 
-export default function AdminPage() {
+export default function AdminChat({ moduleId }: { moduleId?: string }) {
   const { name: userName, setName: setUserName, expiresAt, forget } = useRememberedUserName();
   const trimmedName = userName.trim();
   const [draft, setDraft] = useState("");
@@ -50,13 +50,13 @@ export default function AdminPage() {
   const load = useCallback(
     async (signal: AbortSignal): Promise<AdminChat | null> => {
       if (!trimmedName) return null;
-      const next = await fetchAdminChat(trimmedName, signal);
+      const next = await fetchAdminChat(trimmedName, signal, moduleId);
       const key = JSON.stringify(next);
       if (last.current?.key === key) return last.current.value;
       last.current = { key, value: next };
       return next;
     },
-    [trimmedName],
+    [trimmedName, moduleId],
   );
   const { data: chat, error: loadError, reload } = usePolling(load, 1500);
   const messages = chat?.messages ?? [];
@@ -87,7 +87,7 @@ export default function AdminPage() {
     setNotice(null);
     try {
       if (action.kind === "send") {
-        await sendAdminMessage(action.text, token, trimmedName);
+        await sendAdminMessage(action.text, token, trimmedName, moduleId);
         setDraft("");
       } else {
         const done = await confirmProposal(action.proposal.id, token, trimmedName);
@@ -126,7 +126,11 @@ export default function AdminPage() {
       <header className="adm-head">
         <div>
           <h1 className="adm-title">管理员</h1>
-          <p className="adm-sub">新增或修改需求，直接说给它。它读需求文档和各模块的现状，给你提议；<strong>你点「确认」才会真的动手</strong>，它自己什么也不会做。</p>
+          {moduleId ? (
+            <p className="adm-sub">只围绕这个模块聊：它读需求文档和这个模块的现状，提议对它生成用例、发起测试；<strong>你点「确认」才会真的动手</strong>，它自己什么也不会做。新建模块请到「模块」列表页的管理员对话里说。</p>
+          ) : (
+            <p className="adm-sub">新增或修改需求，直接说给它。它读需求文档和各模块的现状，给你提议（新建模块、生成用例、发起测试）；<strong>你点「确认」才会真的动手</strong>，它自己什么也不会做。</p>
+          )}
         </div>
         <span className="adm-badge">只提议，不动手</span>
       </header>
@@ -146,7 +150,7 @@ export default function AdminPage() {
       <section className="adm-chat" aria-label="和管理员的对话" aria-live="polite">
         {trimmedName && messages.length === 0 && !waiting && (
           <div className="adm-empty">
-            还没有对话。比如说：「需求文档更新了，新增了充值功能，帮我安排一下」「语聊房现在能测吗？」
+            {moduleId ? "还没有对话。比如说：「这个模块现在能测吗？」「帮我测一下已批准的用例」" : "还没有对话。比如说：「需求文档更新了，新增了充值功能，帮我安排一下」「语聊房现在能测吗？」"}
           </div>
         )}
         {messages.map((m) => (

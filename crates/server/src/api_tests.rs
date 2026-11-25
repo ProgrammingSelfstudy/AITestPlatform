@@ -1054,6 +1054,56 @@ async fn 管理员_发消息要有名字_有能回答的节点_同时只问一�
 }
 
 #[tokio::test]
+async fn 管理员_每个模块各有一条对话_只围绕当前模块提议() {
+    let world = World::new().await;
+    let (module_a, _, codes) = generated_module(&world, "语聊房").await;
+    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1 and code = $2").bind(module_a).bind(&codes[0]).execute(world.state.pool()).await.unwrap();
+    sqlx::query("insert into modules (project_id, name) select project_id, '充值' from modules where id = $1").bind(module_a).execute(world.state.pool()).await.unwrap();
+    let module_b: Uuid = sqlx::query_scalar("select id from modules where name = '充值'").fetch_one(world.state.pool()).await.unwrap();
+    let mut node_rx = world.state.connect_fake_node(world.node).await;
+    world.state.set_roles_report_for_test(world.node, planner_roles_report());
+
+    // 在「语聊房」的对话里说话：管理员收到的现状只有这个模块，看不到别的模块
+    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "语聊房现在能测吗", "module_id": module_a})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{}", text(&bytes));
+    let Some(protocol::ServerMsg::AdminAsk(ask_a)) = node_rx.recv().await else { panic!("节点应当收到提问") };
+    assert!(ask_a.context.contains("当前模块") && ask_a.context.contains("语聊房") && ask_a.context.contains(&codes[0]), "{}", ask_a.context);
+    assert!(!ask_a.context.contains("充值"), "模块对话里不能带出别的模块：{}", ask_a.context);
+
+    // 对话各管各的：同一个模块里同时只问一句，但项目级对话（不带模块）不受影响
+    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "再问一句", "module_id": module_a})).await.0, StatusCode::CONFLICT);
+    let (status, _) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "新增一个提现模块"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let Some(protocol::ServerMsg::AdminAsk(ask_global)) = node_rx.recv().await else { panic!("节点应当收到项目级提问") };
+    assert!(ask_global.context.contains("语聊房") && ask_global.context.contains("充值"), "项目级对话要看到所有模块");
+    // 不存在的模块 404
+    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "你好", "module_id": Uuid::new_v4()})).await.0, StatusCode::NOT_FOUND);
+
+    // 管理员在模块对话里回答：新建模块、动别的模块的提议被丢掉，只留下对本模块的
+    let reply = answer(ask_a.ask_id, "可以测", vec![
+        proposal("create_module", json!({"name": "提现"})),
+        proposal("run_tests", json!({"module": "充值", "case_codes": [codes[0]]})),
+        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0]]})),
+    ]);
+    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, reply).await.unwrap();
+    let chat_a = json_body(&request(&world.app, Method::GET, &format!("/api/admin/chat?module={module_a}"), &user_headers(USER_NAME), "").await.2);
+    let messages = chat_a["messages"].as_array().unwrap();
+    assert_eq!(messages.iter().map(|m| m["author"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "admin"]);
+    let admin_text = messages[1]["text"].as_str().unwrap();
+    assert!(admin_text.contains("不能新建模块") && admin_text.contains("只围绕模块「语聊房」"), "{admin_text}");
+    assert_eq!(messages[1]["proposals"].as_array().unwrap().len(), 1);
+    assert!(chat_a["pending"].is_null());
+
+    // 别的对话看不到这些：充值模块的对话是空的；项目级对话只有它自己的那句，且还在等回答
+    let chat_b = json_body(&request(&world.app, Method::GET, &format!("/api/admin/chat?module={module_b}"), &user_headers(USER_NAME), "").await.2);
+    assert!(chat_b["messages"].as_array().unwrap().is_empty() && chat_b["pending"].is_null());
+    let chat_global = admin_chat(&world, USER_NAME).await;
+    let global_texts: Vec<&str> = chat_global["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
+    assert_eq!(global_texts, ["新增一个提现模块"]);
+    assert!(chat_global["pending"]["ask_id"].is_string());
+}
+
+#[tokio::test]
 async fn 管理员_提议先核对_确认才执行_管理员自己什么也不做() {
     let world = World::new().await;
     // 先有一批已批准的用例（测试用户自己生成并批准）

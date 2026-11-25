@@ -656,12 +656,13 @@ export interface AdminChat {
   messages: AdminMessage[];
 }
 
-export const fetchAdminChat = (userName: string, signal?: AbortSignal) =>
-  request("/api/admin/chat", { signal, headers: userHeaders(userName) }).then((r) => r.json() as Promise<AdminChat>);
+/** 不传 moduleId = 项目级对话（新建模块等）；传了 = 这个模块自己的对话 */
+export const fetchAdminChat = (userName: string, signal?: AbortSignal, moduleId?: string) =>
+  request(moduleId ? `/api/admin/chat?module=${encodeURIComponent(moduleId)}` : "/api/admin/chat", { signal, headers: userHeaders(userName) }).then((r) => r.json() as Promise<AdminChat>);
 
 /** 对管理员说一句话。要审核口令；回答由你自己节点上的管理员角色生成，用的是你自己的额度。 */
-export async function sendAdminMessage(message: string, token: string, userName: string): Promise<void> {
-  await post("/api/admin/messages", { message }, token, userHeaders(userName));
+export async function sendAdminMessage(message: string, token: string, userName: string, moduleId?: string): Promise<void> {
+  await post("/api/admin/messages", moduleId ? { message, module_id: moduleId } : { message }, token, userHeaders(userName));
 }
 
 /** 确认一条提议：服务端重新核对后用你的身份、在你的节点上执行。返回结果说明和下一步（打开预填的表单、或任务编号）。 */

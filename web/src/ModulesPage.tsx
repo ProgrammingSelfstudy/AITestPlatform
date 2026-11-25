@@ -1,6 +1,7 @@
-import { Button, Skeleton } from "antd";
+import { Button, Drawer, Skeleton } from "antd";
 import { useCallback, useRef, useState } from "react";
 import { fetchModules, type ModuleView } from "./api";
+import AdminChat from "./AdminChat";
 import GenerateDialog from "./GenerateDialog";
 import { formatDate, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
@@ -77,6 +78,7 @@ function deriveModuleStage(mod: ModuleView): ModuleStageInfo {
 
 export default function ModulesPage() {
   const [showGenerate, setShowGenerate] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
 
   // 防闪烁轮询：数据未变化时复用旧数组引用，避免骨架屏或列表重绘闪动
   const cacheRef = useRef<{ sig: string; data: ModuleView[] } | null>(null);
@@ -98,9 +100,12 @@ export default function ModulesPage() {
         <div className="mod-list-title-group">
           <h1 className="mod-list-title">模块</h1>
         </div>
-        <Button type="primary" onClick={() => setShowGenerate(true)}>
-          新建任务（生成用例）
-        </Button>
+        <div style={{ display: "flex", gap: 8 }}>
+          <Button onClick={() => setShowAdmin(true)}>和管理员聊（新建模块等）</Button>
+          <Button type="primary" onClick={() => setShowGenerate(true)}>
+            新建任务（生成用例）
+          </Button>
+        </div>
       </header>
 
       <div className="mod-flow-banner" role="note" aria-label="用例生成与测试流程说明">
@@ -232,6 +237,16 @@ export default function ModulesPage() {
           })}
         </div>
       ) : null}
+
+      <Drawer
+        title="管理员（项目级：新建模块等）"
+        open={showAdmin}
+        onClose={() => { setShowAdmin(false); reload(); }}
+        size="large"
+        destroyOnHidden
+      >
+        <AdminChat />
+      </Drawer>
 
       {showGenerate && (
         <GenerateDialog

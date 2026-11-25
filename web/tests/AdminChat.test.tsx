@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AdminChat, AdminMessage, AdminProposal } from "../src/api";
-import AdminPage from "../src/AdminPage";
+import AdminChatPanel from "../src/AdminChat";
 import { rememberUserName } from "../src/identity";
 import { rememberReviewToken } from "../src/reviewLogic";
 
@@ -46,7 +46,7 @@ afterEach(() => {
 test("没填名字：提示先填「我是谁」，输入框和发送都用不了，也不读对话", async () => {
   window.localStorage.clear();
   serve({ pending: null, messages: [] });
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   expect(await screen.findByText("先填「我是谁」")).toBeInTheDocument();
   expect(screen.getByLabelText("对管理员说")).toBeDisabled();
   expect(screen.getByRole("button", { name: /发\s*送/ })).toBeDisabled();
@@ -70,7 +70,7 @@ test("提议卡片：状态有文字，待确认的有确认和忽略，失败�
       message({ id: "m3", author: "admin", text: "管理员没有回答成功：Claude 会员额度用完或被限流", is_error: true }),
     ],
   });
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   expect(await screen.findByText("新建模块「充值」")).toBeInTheDocument();
   expect(screen.getByText(/理由：文档新增了充值/)).toBeInTheDocument();
   for (const text of ["待你确认", "执行失败", "已忽略", "已确认"]) expect(screen.getAllByText(text).length, text).toBeGreaterThan(0);
@@ -86,7 +86,7 @@ test("提议卡片：状态有文字，待确认的有确认和忽略，失败�
 test("发送：带着「我是谁」和审核口令，发出去之后清空输入框；管理员还在回答时不能再发", async () => {
   serve({ pending: null, messages: [] });
   const user = userEvent.setup();
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   await user.type(await screen.findByLabelText("对管理员说"), "语聊房现在能测吗？");
   await user.click(screen.getByRole("button", { name: /发\s*送/ }));
   await waitFor(() => expect(posts()).toHaveLength(1));
@@ -100,7 +100,7 @@ test("发送：带着「我是谁」和审核口令，发出去之后清空输�
 
 test("管理员正在回答：提示它在想，输入框不能用", async () => {
   serve({ pending: { ask_id: "a1", since: "2026-11-23T10:00:00Z" }, messages: [message({ id: "m1", author: "user", text: "你好" })] });
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   expect(await screen.findByText(/管理员正在读现状/)).toBeInTheDocument();
   expect(screen.getByLabelText("对管理员说")).toBeDisabled();
 });
@@ -111,7 +111,7 @@ test("确认发起测试：POST 确认（带名字和审核口令），显示执
     () => Response.json({ result: "已用你的节点发起测试：1 条用例，任务 1a2b3c4d", next: { task_id: "t1" } }),
   );
   const user = userEvent.setup();
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   await user.click(await screen.findByRole("button", { name: /^确\s*认$/ }));
   await waitFor(() => expect(posts()).toHaveLength(1));
   expect(String(posts()[0][0])).toBe("/api/admin/proposals/p1/confirm");
@@ -126,7 +126,7 @@ test("确认失败：原样显示服务端的原因", async () => {
     () => new Response("提议已经过期，没有执行：发起测试：模块「语聊房」里没有提到的已批准用例", { status: 409 }),
   );
   const user = userEvent.setup();
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   await user.click(await screen.findByRole("button", { name: /^确\s*认$/ }));
   expect(await screen.findByText(/提议已经过期，没有执行/)).toBeInTheDocument();
 });
@@ -137,7 +137,7 @@ test("确认「生成用例」：管理员拿不到截图，所以打开预填�
     () => Response.json({ result: "请在表单里补上「充值」的 UI 链接和区域截图后提交", next: { open_generate: { module: "充值" } } }),
   );
   const user = userEvent.setup();
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   await user.click(await screen.findByRole("button", { name: /^确\s*认$/ }));
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByText("新建任务（生成用例）")).toBeInTheDocument();
@@ -150,7 +150,7 @@ test("忽略：POST 忽略，不要审核口令", async () => {
   rememberReviewToken("");
   serve({ pending: null, messages: [message({ id: "m1", author: "admin", text: "建议", proposals: [proposal({ id: "p1", kind: "create_module", args: { name: "充值" } })] })] }, () => new Response(null, { status: 204 }));
   const user = userEvent.setup();
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   await user.click(await screen.findByRole("button", { name: /^忽\s*略$/ }));
   await waitFor(() => expect(posts()).toHaveLength(1));
   expect(String(posts()[0][0])).toBe("/api/admin/proposals/p1/dismiss");
@@ -161,7 +161,7 @@ test("没有审核口令时发送先弹出口令框，不直接发请求", async
   rememberReviewToken("");
   serve({ pending: null, messages: [] });
   const user = userEvent.setup();
-  render(<AdminPage />);
+  render(<AdminChatPanel />);
   await user.type(await screen.findByLabelText("对管理员说"), "你好");
   await user.click(screen.getByRole("button", { name: /发\s*送/ }));
   expect(await screen.findByLabelText("审核口令")).toBeInTheDocument();
