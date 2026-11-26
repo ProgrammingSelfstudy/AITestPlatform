@@ -260,6 +260,67 @@ fn source_supported(role: &RoleConfig) -> bool {
     }
 }
 
+fn slot_name(slot: RoleSlot) -> &'static str {
+    match slot {
+        RoleSlot::Executor => "执行员",
+        RoleSlot::Judge => "判定员",
+        RoleSlot::CaseWriter => "测试用例",
+        RoleSlot::Planner => "管理员",
+        RoleSlot::UiReview => "UI 走查",
+    }
+}
+
+fn source_name(source: ModelSource) -> &'static str {
+    match source {
+        ModelSource::ClaudeCli => "Claude",
+        ModelSource::CodexExec => "Codex",
+        ModelSource::Agy => "Gemini（agy）",
+        _ => "DeepSeek",
+    }
+}
+
+/// 保存时是整组角色一起校验：说清楚到底是哪个角色、哪条规则不满足，而不是笼统一句「配置无效」。
+/// 节点上已有的角色一旦不合规，改任何别的角色都会保存失败，用户必须能看出是谁的问题。
+fn describe_invalid(roles: &[RoleConfig]) -> Option<String> {
+    if let Some(dup) = roles.iter().enumerate().find(|(i, r)| roles[..*i].iter().any(|o| o.id == r.id)) {
+        return Some(format!("角色 id「{}」重复了", dup.1.id));
+    }
+    for r in roles {
+        let who = format!("角色「{}」（{}）", r.name.trim(), slot_name(r.slot));
+        if r.id.trim().is_empty() || r.name.trim().is_empty() {
+            return Some(format!("{who}的 id 或名称是空的"));
+        }
+        if !source_supported(r) {
+            let hint = match (r.slot, r.source) {
+                (RoleSlot::UiReview | RoleSlot::CaseWriter, ModelSource::Agy) => "这个岗位要看 UI 截图，Gemini（agy）的图片输入还没验证，暂时只能用 Claude 或 Codex",
+                (RoleSlot::Judge, _) => "判定员只能用 Claude 或 Gemini（agy）",
+                (RoleSlot::Executor, _) => "执行员只能用 Codex 或 Gemini（agy）",
+                _ => "这个岗位暂时不支持这个来源，或者这个来源的运行器还没做好",
+            };
+            return Some(format!("{who}用的来源是 {}：{hint}。请把它的来源换掉，或者删掉这个角色。", source_name(r.source)));
+        }
+        if r.models.is_empty() || r.models.iter().any(|m| m.model.trim().is_empty()) {
+            return Some(format!("{who}的模型列表里有空的模型名"));
+        }
+        if r.models.iter().any(|m| m.efforts.iter().any(|e| e.trim().is_empty())) {
+            return Some(format!("{who}的推理强度档位里有空标签"));
+        }
+        match find_model(r, &r.default.model) {
+            None => return Some(format!("{who}的默认模型「{}」不在它的模型列表里", r.default.model)),
+            Some(m) => {
+                let ok = match &r.default.effort {
+                    Some(e) => m.efforts.contains(e),
+                    None => m.efforts.is_empty(),
+                };
+                if !ok {
+                    return Some(format!("{who}的默认推理强度和默认模型「{}」的档位对不上", r.default.model));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn role_valid(role: &RoleConfig) -> bool {
     !role.id.trim().is_empty()
         && !role.name.trim().is_empty()
@@ -425,7 +486,10 @@ async fn set_node_roles(
         {
             return Err(bad_request(format!("{name}最多 {} 个（上限在参数配置里设置），请先删掉多余的", limit(slot))));
         }
-        return Err(bad_request("角色配置无效：id 不能重复，来源要和岗位匹配且已有运行器，默认模型要在模型列表里"));
+        return Err(bad_request(describe_invalid(&configs).map_or_else(
+            || "角色配置无效：id 不能重复，来源要和岗位匹配且已有运行器，默认模型要在模型列表里".to_string(),
+            |reason| format!("角色配置无效：{reason}"),
+        )));
     }
     push_roles(&state, node, request.roles).await
 }

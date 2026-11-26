@@ -636,6 +636,32 @@ async fn 测试用例岗位只允许能看图的来源() {
 }
 
 #[tokio::test]
+async fn 保存角色报错要指出是哪个角色_哪条规则() {
+    let world = World::new().await;
+    let path = format!("/api/nodes/{}/roles", world.node);
+    let post = |roles: Value| {
+        let mut headers = review_headers(REVIEW_TOKEN);
+        headers.push(("x-user-name", USER_NAME));
+        let (app, path) = (world.app.clone(), path.clone());
+        async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
+    };
+    let base = vec![role_json("e", "executor", "codex_exec", "m"), role_json("j", "judge", "claude_cli", "m")];
+    // 节点上已有一个 UI 走查角色用了 Gemini：整组保存都会失败，报错必须点出这个角色和原因，不能只说「配置无效」
+    let mut roles = base.clone();
+    roles.push(role_json("u", "ui_review", "agy", "m"));
+    let (status, _, bytes) = post(json!(roles)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body = text(&bytes);
+    assert!(body.contains("UI 走查") && body.contains("Gemini") && body.contains("图片输入还没验证"), "{body}");
+    // id 重复：点出是哪个 id
+    let mut dup = base.clone();
+    dup.push(role_json("e", "case_writer", "claude_cli", "m"));
+    let (status, _, bytes) = post(json!(dup)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(text(&bytes).contains("角色 id「e」重复"), "{}", text(&bytes));
+}
+
+#[tokio::test]
 async fn 执行员岗位允许_codex_和_gemini_不允许_claude() {
     let world = World::new().await;
     let path = format!("/api/nodes/{}/roles", world.node);
