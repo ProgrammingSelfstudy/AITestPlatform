@@ -2841,7 +2841,11 @@ async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证
     assert_eq!(post("/api/account-pool".into(), create.clone(), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
     assert_eq!(admin("/api/account-pool".into(), json!({"username": " ", "password": "x"})).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(admin("/api/account-pool".into(), json!({"username": "a@x.invalid", "password": "x", "identities": ["没有的身份"]})).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(admin("/api/account-pool".into(), create).await.0, StatusCode::CREATED);
+    assert_eq!(admin("/api/account-pool".into(), create.clone()).await.0, StatusCode::CREATED);
+    // 用户名不能重复：同名（前后空格不算）直接拒绝，原账号的密码和身份保持不变
+    let dup = json!({"username": " guild-1@x.invalid ", "password": "pw-other", "identities": []});
+    assert_eq!(admin("/api/account-pool".into(), dup).await.0, StatusCode::CONFLICT);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "synthetic-user@x.invalid", "password": "pw-other"})).await.0, StatusCode::CONFLICT, "导入的老账号同名也不能重复");
     let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
     let rows = json_body(&bytes);
     assert_eq!(rows.as_array().unwrap().len(), 2);

@@ -201,7 +201,7 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
 
       <Modal title={`新增账号（${title}）`} open={adding} okText="保存" cancelText="取消" confirmLoading={busy === "add"} onOk={() => void submitAdd()} onCancel={() => { setAdding(false); addForm.resetFields(); }} destroyOnHidden>
         <Form form={addForm} layout="vertical" autoComplete="off">
-          <Form.Item name="username" label="账号" rules={[{ required: true, whitespace: true, message: "请填写账号" }, { max: 200, message: "不超过 200 个字符" }]}><Input autoComplete="off" /></Form.Item>
+          <Form.Item name="username" label="账号" rules={[{ required: true, whitespace: true, message: "请填写账号" }, { max: 200, message: "不超过 200 个字符" }, { validator: (_, value: string | undefined) => (value && data?.accounts.some((x) => x.username === value.trim()) ? Promise.reject(new Error("这个账号已经存在，用户名不能重复")) : Promise.resolve()) }]}><Input autoComplete="off" /></Form.Item>
           <Form.Item name="password" label="密码" extra="密码只写不回显，保存后页面不会再显示。" rules={[{ required: true, whitespace: true, message: "请填写密码" }, { max: 200, message: "不超过 200 个字符" }]}><Input.Password autoComplete="new-password" /></Form.Item>
           <Form.Item name="identities" label="身份（可多选）" extra="一个账号可以同时有多个身份，比如主播兼公会长。"><Select<string[]> mode="multiple" aria-label="新账号的身份" placeholder="不区分身份" options={identityOptions([])} /></Form.Item>
         </Form>

@@ -85,6 +85,11 @@ fn valid_env(env: &str) -> bool {
     matches!(env, "debug" | "release")
 }
 
+/// 用户名的去重指纹：同一项目、同一环境下，用户名不能重复。
+pub(crate) fn username_hash(username: &str) -> String {
+    hex::encode(Sha256::digest(username.as_bytes()))
+}
+
 pub struct NewAccount {
     pub username: String,
     pub password: String,
@@ -209,7 +214,7 @@ pub async fn import_accounts(
                 return Err(ImportError::UnknownIdentity(index + 1));
             }
         }
-        let hash = hex::encode(Sha256::digest(account.username.as_bytes()));
+        let hash = username_hash(&account.username);
         let id = sqlx::query_scalar(
             "select id from test_accounts where project_id = $1 and env = $2 and username_hash = $3",
         )

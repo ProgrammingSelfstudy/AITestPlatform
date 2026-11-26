@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::accounts::{AccountKey, NewAccount, decrypt, encrypt, identity_exists, import_accounts};
+use crate::accounts::{AccountKey, decrypt, encrypt, identity_exists, username_hash};
 use crate::api::ApiState;
 use crate::configs::require_admin;
 use crate::internal;
@@ -64,7 +64,7 @@ pub(crate) struct NewAccountInput {
     identities: Vec<String>,
 }
 
-/// 新增账号（管理员）：同一用户名重复提交会覆盖原账号的密码和身份。
+/// 新增账号（管理员）：用户名不能重复，已有同名账号直接拒绝（409），不会覆盖原账号的密码和身份。
 pub(crate) async fn api_create_account(State(state): State<ApiState>, headers: HeaderMap, body: Result<Json<NewAccountInput>, JsonRejection>) -> Result<StatusCode, ApiError> {
     require_admin(&state, &headers).await?;
     let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "参数格式无效".to_string()))?;
@@ -74,14 +74,28 @@ pub(crate) async fn api_create_account(State(state): State<ApiState>, headers: H
         return Err((StatusCode::BAD_REQUEST, "账号和密码都必须填写，各不超过 200 个字符".to_string()));
     }
     let identities = clean_identities(&state, &input.identities).await?;
-    let project: String = sqlx::query_scalar("select name from projects order by created_at, id limit 1")
+    let project_id: Uuid = sqlx::query_scalar("select id from projects order by created_at, id limit 1")
         .fetch_optional(state.app.pool())
         .await
         .map_err(|e| internal("查询项目失败", e))?
         .ok_or((StatusCode::CONFLICT, "还没有项目，不能新增账号".to_string()))?;
     let env = state.app.0.accounts.as_ref().map(|pool| pool.settings.env.clone()).unwrap_or_else(|| "debug".into());
-    let account = NewAccount { username: username.to_string(), password: password.to_string(), nickname: String::new(), tags: vec![], device_serial: None, identities };
-    import_accounts(state.app.pool(), key, &project, &env, &[account]).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // 先占位再写：同名并发提交时只有一个能成功，不会互相覆盖
+    let id = Uuid::new_v4();
+    let cipher = |value: &str| encrypt(key, id, value).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "加密失败".to_string()));
+    let inserted = sqlx::query(
+        "insert into test_accounts (id, project_id, env, username_hash, username_enc, password_enc, nickname, tags, identities)
+         values ($1, $2, $3, $4, $5, $6, '', '{}', $7)
+         on conflict (project_id, env, username_hash) do nothing",
+    )
+    .bind(id).bind(project_id).bind(&env).bind(username_hash(username))
+    .bind(cipher(username)?).bind(cipher(password)?).bind(&identities)
+    .execute(state.app.pool())
+    .await
+    .map_err(|e| internal("新增账号失败", e))?;
+    if inserted.rows_affected() == 0 {
+        return Err((StatusCode::CONFLICT, "这个账号已经存在，用户名不能重复；要改密码请在列表里点「修改密码」".to_string()));
+    }
     Ok(StatusCode::CREATED)
 }
 

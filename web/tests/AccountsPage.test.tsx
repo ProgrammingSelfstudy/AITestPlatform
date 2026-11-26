@@ -167,3 +167,15 @@ test("新增账号时可以一次选多个身份", async () => {
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
   await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "hg@x.invalid", password: "pw-1", identities: ["voice_host", "voice_guild_leader"] }));
 });
+
+test("用户名不能重复：已有同名账号时提示并且不提交", async () => {
+  route(true, [{ code: "voice_host", name: "语聊主播" }], [account({ username: "dup@x.invalid", identities: ["voice_user"] })]);
+  const user = userEvent.setup();
+  render(<AccountsPage identity="voice_host" />);
+  await user.click(await screen.findByRole("button", { name: "新增账号" }));
+  await user.type(await screen.findByLabelText("账号"), " dup@x.invalid ");
+  await user.type(screen.getByLabelText("密码"), "pw-1");
+  await user.click(screen.getByRole("button", { name: /保\s*存/ }));
+  expect(await screen.findByText("这个账号已经存在，用户名不能重复")).toBeInTheDocument();
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+});
