@@ -325,7 +325,7 @@ fn parse_screen(raw: &str) -> anyhow::Result<(i32, i32)> {
 /// 环境变量：
 /// - 通用模式：设 `HAFA_MCP_BIN`（可选 `HAFA_SETUP_MODE=generic`、`HAFA_APP_PACKAGE`、`HAFA_APP_ACTIVITY`、`HAFA_SCREEN`、`HAFA_APP_INFO`、`HAFA_HINTS=0`），
 ///   无需 Python 和测试音频即可跑任意 Android App；
-/// - Hafa 脚本模式：设 `HAFA_PYTHON`、`HAFA_AUTOMATION_DIR`、`HAFA_AUDIO_DIR`、`HAFA_MCP_BIN`；
+/// - Hafa 脚本模式：设 `HAFA_PYTHON`、`HAFA_AUTOMATION_DIR`、`HAFA_MCP_BIN`（`HAFA_AUDIO_DIR` 可不配：不配就跳过测试音频和音乐库）；
 /// - 公共：设 `HAFA_RUNS_DIR`、`HAFA_BOTTOM_SHIFTS`（如 `15064060=-84`）、`HAFA_EVIDENCE_BIN`（配置后启用独立判定）。
 fn real_config(node: &NodeConfig) -> anyhow::Result<Option<RealConfig>> {
     real_config_with(node, |k| std::env::var(k).ok().filter(|v| !v.is_empty()), |p| std::fs::read_to_string(p))
@@ -352,7 +352,8 @@ fn real_config_with(
         SetupMode::HafaScript => (
             need("HAFA_PYTHON")?,
             PathBuf::from(need("HAFA_AUTOMATION_DIR")?),
-            PathBuf::from(need("HAFA_AUDIO_DIR")?),
+            // 音频目录可以不配：不配就不推测试音频、不准备音乐库，登录和开播照常做
+            get("HAFA_AUDIO_DIR").map(PathBuf::from).unwrap_or_default(),
         ),
         SetupMode::Generic => (
             python.unwrap_or_default(),

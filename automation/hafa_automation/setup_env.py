@@ -471,10 +471,11 @@ def main(argv: list[str] | None = None) -> int:
             emit("done", phase="setup", case=args.case, generic=True)
             return 0
 
+        # 没配 HAFA_AUDIO_DIR：音频先不搞，跳过推送测试音频和音乐库准备；登录、开播（开语聊房）照常做
         if AUDIO_DIR is None:
-            emit("error", msg="缺少环境变量 HAFA_AUDIO_DIR（测试音频目录）", code="usage")
-            return EXIT_USAGE
-        push_audio()
+            step("未配置测试音频目录，跳过推送音频和音乐库准备")
+        else:
+            push_audio()
         if not args.skip_login:
             if not args.account_id:
                 emit("error", msg="需要 --account-id（或 --skip-login）", code="usage")
@@ -485,7 +486,8 @@ def main(argv: list[str] | None = None) -> int:
             go_home()
             close_room()                 # 先保证没有残留房间
             open_room()
-            ensure_library(spec["library"])
+            if AUDIO_DIR is not None:
+                ensure_library(spec["library"])
             if spec.get("volume") is not None:
                 ensure_volume(spec["volume"])
             if not spec["room"]:

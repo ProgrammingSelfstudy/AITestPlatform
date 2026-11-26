@@ -103,7 +103,11 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode }: { 
   useEffect(() => {
     if (!data) return;
     // 从模块页进来时预选该模块已批准的用例（只填一次）
-    if (initialCases?.length && !form.getFieldValue("cases")) form.setFieldValue("cases", initialCases);
+    // 只预选真正能执行的：受阻（blocked）或没批准的用例在下拉里是禁用项，一旦被预选进去就删不掉，提交还会被服务端拒绝
+    if (initialCases?.length && !form.getFieldValue("cases")) {
+      const runnable = new Set(data.cases.filter((c) => c.status === "active" && c.review_status === "approved").map((c) => c.code));
+      form.setFieldValue("cases", initialCases.filter((code) => runnable.has(code)));
+    }
     // 已选的角色还在可用的角色里就保留用户的选择，否则换成第一个可用的
     const keep = (field: "executorRole" | "judgeRole", list: ModelRole[]) => list.some((r) => r.id === form.getFieldValue(field) && isUsable(r));
     const executor = executorRoles.find(isUsable);
