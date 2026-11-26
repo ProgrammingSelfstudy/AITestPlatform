@@ -249,8 +249,8 @@ impl RealExecutor {
         R: Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
     {
         let c = &self.0;
-        if a.executor.source != ModelSource::CodexExec {
-            return rep.blocked(BlockedReason::Other, format!("执行员来源 {:?} 还没有实现（目前只支持 codex_exec）", a.executor.source));
+        if !matches!(a.executor.source, ModelSource::CodexExec | ModelSource::Agy) {
+            return rep.blocked(BlockedReason::Other, format!("执行员来源 {:?} 还没有实现（目前支持 codex_exec 和 agy）", a.executor.source));
         }
         rep.started();
         let serial = a.device_serial.clone();
@@ -300,6 +300,17 @@ impl RealExecutor {
                 ("HAFA_BOTTOM_SHIFT".into(), bottom_shift.to_string()),
             ]).chain(crate::params::mcp_env()).collect(),
         };
+        // Gemini（agy）执行员用的设备服务参数和 Codex 完全一样，只是换一个执行循环
+        let agy_exec = (a.executor.source == ModelSource::Agy).then(|| {
+            let mut opts = agent::agy_exec::AgyExecOpts::new(
+                a.executor.model.clone(),
+                mcp.command.clone(),
+                mcp.env.iter().cloned().collect(),
+                Duration::from_secs(u64::from(limits.timeout_s)),
+            );
+            opts.secrets_json = (!secrets.is_empty()).then(|| serde_json::to_string(&secrets).expect("可序列化"));
+            opts
+        });
         let mut o = CodexOpts::new(mcp, DEVICE_TOOLS.iter().map(|t| t.to_string()).collect());
         o.model = a.executor.model.clone();
         // 续跑 / 重启会重新拉起设备服务，脱敏清单（读完即删）要能补回来
@@ -324,7 +335,10 @@ impl RealExecutor {
         let execution = track_execution(
             &run_dir, &rep, &c.platform_http, &c.node_token,
             async {
-                let summary = execute(o, prompt, execution_dir).await;
+                let summary = match &agy_exec {
+                    Some(agy) => agent::agy_exec::run_executor(agy, &prompt, &execution_dir).await,
+                    None => execute(o, prompt, execution_dir).await,
+                };
                 recorder.stop().await;
                 summary
             },
@@ -348,7 +362,7 @@ impl RealExecutor {
         let Execution { summary: sum, trace, uploaded } = execution;
         let cost = Some(json!({"model": sum.model, "effort": sum.effort, "wall_s": sum.wall_s, "tool_calls": sum.tool_calls, "tokens": sum.tokens.as_ref().map(|t| format!("{t:?}"))}));
         if sum.quota_exhausted {
-            return rep.quota_exhausted(ModelSource::CodexExec);
+            return rep.quota_exhausted(a.executor.source);
         }
         // 规则 7：命令失败要把原始错误给用户看。Summary 里已经记着 CLI 的错误输出尾部和退出码，不能丢；
         // 没有错误输出就如实说没有，不编造原因。

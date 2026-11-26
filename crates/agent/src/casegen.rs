@@ -485,7 +485,6 @@ mod tests {
         }
         assert!(OUTLINE_SYSTEM.contains("相邻的几条") && OUTLINE_SYSTEM.contains("最多 3 台") && OUTLINE_SYSTEM.contains("一个场景"));
     }
-    use super::*;
 
     #[test]
     fn 提示词把文档当数据_链接只作出处() {

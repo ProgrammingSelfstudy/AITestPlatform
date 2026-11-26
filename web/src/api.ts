@@ -275,7 +275,7 @@ export const ROLE_SLOT_LIMIT = 3;
 export const ROLE_SOURCES: { value: string; label: string; needsKey: boolean; available: boolean; hint: string }[] = [
   { value: "codex_exec", label: "Codex（本机 ChatGPT 登录）", needsKey: false, available: true, hint: "能当执行员、测试用例、管理员、UI 走查" },
   { value: "claude_cli", label: "Claude（本机会员登录）", needsKey: false, available: true, hint: "只能当判定员" },
-  { value: "agy", label: "Gemini（agy，个人账号登录）", needsKey: false, available: true, hint: "能当判定员、管理员；执行员的执行器还在验证中（先能配置，领到任务会如实报「还没有实现」）；模型名已带推理强度" },
+  { value: "agy", label: "Gemini（agy，个人账号登录）", needsKey: false, available: true, hint: "能当执行员（已在真机跑通登录和退出登录）、判定员、管理员；执行员没有「卡住后续跑」，只有整体超时；模型名已带推理强度" },
   { value: "deepseek", label: "DeepSeek（API Key）", needsKey: true, available: false, hint: "运行器还在开发中，暂时不能配置" },
 ];
 

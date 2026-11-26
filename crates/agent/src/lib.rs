@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod agy_cli;
+pub mod agy_exec;
 pub mod apps;
 pub mod casegen;
 pub mod claude_cli;
