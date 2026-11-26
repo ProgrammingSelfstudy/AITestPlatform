@@ -688,7 +688,7 @@ pub(crate) async fn runtime_params(pool: &sqlx::PgPool) -> protocol::SetParams {
     let default = protocol::SetParams::default();
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "select t.code, i.code, i.value from config_items i join config_types t on t.id = i.type_id
-         where t.code in ('device_retry', 'stuck_detect') and t.status = 'normal' and i.status = 'normal'",
+         where t.code in ('device_retry', 'stuck_detect', 'casegen') and t.status = 'normal' and i.status = 'normal'",
     )
     .fetch_all(pool)
     .await
@@ -704,6 +704,7 @@ pub(crate) async fn runtime_params(pool: &sqlx::PgPool) -> protocol::SetParams {
         value("stuck_detect", "stuck_n", default.stuck_n),
         value("stuck_detect", "keep", default.stuck_keep),
     )
+    .with_casegen_timeout(u64::from(value("casegen", "total_timeout_s", default.casegen_timeout_s as u32)))
 }
 
 /// 配置变了：把最新的运行参数发给所有在线节点（离线的节点下次上线时会收到）。
@@ -721,6 +722,7 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("device_retry", "max_attempts") => ("设备命令重试次数", *P::RETRY_RANGE.start(), *P::RETRY_RANGE.end()),
         ("stuck_detect", "stuck_n") => ("卡住判定次数", *P::STUCK_N_RANGE.start(), *P::STUCK_N_RANGE.end()),
         ("stuck_detect", "keep") => ("卡住检测保留记录数", *P::STUCK_N_RANGE.start(), P::KEEP_MAX),
+        ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
         _ => return Ok(()),
     };

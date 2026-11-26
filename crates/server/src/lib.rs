@@ -80,7 +80,6 @@ struct Inner {
     cfg: Config,
     pool: PgPool,
     accounts: Option<accounts::AccountPool>,
-    review_auth: reviews::ReviewAuth,
     password_auth: users::PasswordAuth,
     /// 每个节点当前有效的连接（连接 id + 发件箱）。同一节点重连时，旧连接的收尾不能把新连接标成离线。
     /// 只在本进程内有效（单实例）；多实例部署时要换成共享的租约。
@@ -147,7 +146,6 @@ impl AppState {
             cfg,
             pool,
             accounts,
-            review_auth: reviews::ReviewAuth::from_env(),
             password_auth: Default::default(),
             conns: Mutex::new(HashMap::new()),
             roles: Default::default(),
@@ -548,9 +546,11 @@ impl AppState {
     }
 }
 
-/// 一次执行的限制：最大步数 = 用例步骤数 × 3（至少 10），整体时限 900 秒。规则来自技术验证。
+/// 一次执行的限制：最大步数 = 用例步骤数 × 3（至少 10）；整体时限 = 步骤数 × 60 秒，
+/// 至少 900 秒（技术验证的值）、至多 3600 秒。真机实测约 23 秒一步，长用例不能再被固定 900 秒卡死。
 pub fn limits_for(case: &protocol::CaseSpec) -> protocol::Limits {
-    protocol::Limits { max_steps: (case.steps.len() as u32 * 3).max(10), timeout_s: 900 }
+    let steps = case.steps.len() as u32;
+    protocol::Limits { max_steps: (steps * 3).max(10), timeout_s: (steps * 60).clamp(900, 3600) }
 }
 
 pub fn app(state: AppState) -> Router {
@@ -862,7 +862,6 @@ mod credential_auth_tests {
             },
             pool: PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new()),
             accounts: None,
-            review_auth: reviews::ReviewAuth::new(None),
             password_auth: Default::default(),
             conns: Mutex::new(HashMap::new()),
             roles: Default::default(),
@@ -902,5 +901,23 @@ mod node_secret_tests {
         assert!(!secret_matches("别的密钥", &hash));
         assert!(!secret_matches("", &hash));
         assert_ne!(new_node_secret(), secret, "每次生成都不同");
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use super::limits_for;
+
+    fn case(steps: usize) -> protocol::CaseSpec {
+        protocol::CaseSpec { code: "C".into(), title: "t".into(), preconditions: vec![], steps: vec!["点".into(); steps], expected: vec![], data: serde_json::json!({}) }
+    }
+
+    #[test]
+    fn 执行时限随步数放大_至少900秒_至多3600秒() {
+        assert_eq!(limits_for(&case(6)).timeout_s, 900);
+        assert_eq!(limits_for(&case(15)).timeout_s, 900);
+        assert_eq!(limits_for(&case(30)).timeout_s, 1800);
+        assert_eq!(limits_for(&case(100)).timeout_s, 3600);
+        assert_eq!((limits_for(&case(2)).max_steps, limits_for(&case(42)).max_steps), (10, 126), "步数上限的规则不变");
     }
 }

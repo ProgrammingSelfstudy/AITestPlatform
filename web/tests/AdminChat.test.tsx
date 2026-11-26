@@ -157,13 +157,3 @@ test("忽略：POST 忽略，不要审核口令", async () => {
   expect(screen.queryByLabelText("审核口令")).not.toBeInTheDocument();
 });
 
-test("没有审核口令时发送先弹出口令框，不直接发请求", async () => {
-  rememberReviewToken("");
-  serve({ pending: null, messages: [] });
-  const user = userEvent.setup();
-  render(<AdminChatPanel />);
-  await user.type(await screen.findByLabelText("对管理员说"), "你好");
-  await user.click(screen.getByRole("button", { name: /发\s*送/ }));
-  expect(await screen.findByLabelText("审核口令")).toBeInTheDocument();
-  expect(posts()).toHaveLength(0);
-});

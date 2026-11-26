@@ -78,13 +78,8 @@ export function rememberReviewToken(token: string): void {
   sessionToken = token;
 }
 
-export function writeTokenAction(ready: boolean, token: string): "blocked" | "prompt" | "submit" {
-  if (!ready) return "blocked";
-  return token ? "submit" : "prompt";
+// 审核口令已取消：写操作只要「我是谁」就绪就直接提交，不再弹口令框。
+export function writeTokenAction(ready: boolean, _token: string): "blocked" | "prompt" | "submit" {
+  return ready ? "submit" : "blocked";
 }
 
-export function writeTokenFailure(status: number) {
-  if (status === 403) return { clearToken: true, message: "口令不对或写入已关闭" };
-  if (status === 429) return { clearToken: false, message: "口令尝试次数过多，请稍后再试" };
-  return null;
-}

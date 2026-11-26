@@ -63,7 +63,6 @@ fn lazy_state() -> AppState {
             .connect_lazy("postgres://127.0.0.1/unused_test_db")
             .unwrap(),
         accounts: None,
-        review_auth: reviews::ReviewAuth::new(None),
         password_auth: Default::default(),
         conns: tokio::sync::Mutex::new(HashMap::new()),
         roles: Default::default(),
@@ -72,9 +71,8 @@ fn lazy_state() -> AppState {
     }))
 }
 
-fn with_token(mut state: AppState, token: Option<&str>) -> AppState {
-    Arc::get_mut(&mut state.0).unwrap().review_auth =
-        reviews::ReviewAuth::new(token.map(str::to_owned));
+/// 审核口令已取消，保留这个函数只是让现有测试的调用不用改。
+fn with_token(state: AppState, _token: Option<&str>) -> AppState {
     state
 }
 
@@ -284,71 +282,6 @@ async fn 回环写请求通过且_get_不受同一规则限制() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-}
-
-#[tokio::test]
-async fn 创建和取消缺少或用错口令均返回空体403() {
-    let temp = TempPaths::new();
-    let app = temp.app(with_token(lazy_state(), Some(REVIEW_TOKEN)));
-    let wrong = review_headers("wrong-token");
-    for path in [CREATE_ROUTE, BAD_CANCEL_ROUTE] {
-        for headers in [&WRITE_HEADERS[..], &wrong[..]] {
-            let (status, _, body) = request(&app, Method::POST, path, headers, "{").await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-            assert!(body.is_empty());
-        }
-    }
-}
-
-#[tokio::test]
-async fn 未配置或过短口令时创建和取消始终返回空体403() {
-    let temp = TempPaths::new();
-    for token in [None, Some("123")] {
-        let app = temp.app(with_token(lazy_state(), token));
-        let headers = review_headers(token.unwrap_or(REVIEW_TOKEN));
-        for path in [CREATE_ROUTE, BAD_CANCEL_ROUTE] {
-            for _ in 0..12 {
-                let (status, _, body) = request(&app, Method::POST, path, &headers, "{").await;
-                assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-                assert!(body.is_empty());
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn 创建取消与审核共用失败计数和锁定且不影响读取() {
-    let temp = TempPaths::with_config();
-    let app = temp.app(with_token(lazy_state(), Some(REVIEW_TOKEN)));
-    let wrong = review_headers("wrong-token");
-    let attempts = std::iter::repeat_n(CREATE_ROUTE, 6)
-        .chain(std::iter::repeat_n(BAD_CANCEL_ROUTE, 2))
-        .chain(std::iter::repeat_n(REVIEW_ROUTE, 3));
-    for (index, path) in attempts.enumerate() {
-        let (status, _, body) = request(&app, Method::POST, path, &wrong, "{").await;
-        let expected = if index == 10 {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        assert_eq!(status, expected, "{path}");
-        assert!(body.is_empty());
-    }
-    let correct = review_headers(REVIEW_TOKEN);
-    for path in [CREATE_ROUTE, BAD_CANCEL_ROUTE, REVIEW_ROUTE] {
-        for headers in [&correct[..], &WRITE_HEADERS[..]] {
-            let (status, _, body) = request(&app, Method::POST, path, headers, "{").await;
-            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}");
-            assert!(body.is_empty());
-        }
-    }
-    let (status, _, body) = request(&app, Method::GET, "/api/tasks?limit=-1", &[], "").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(text(&body), "limit 必须是非负整数");
-    assert_eq!(
-        request(&app, Method::GET, "/api/models", &[], "").await.0,
-        StatusCode::OK
-    );
 }
 
 #[tokio::test]
@@ -835,6 +768,139 @@ fn node_put(world: &World, node: Uuid, path: String, body: Value) -> impl std::f
 
 async fn status_of_case(world: &World, code: &str) -> (String, String) {
     sqlx::query_as("select review_status, review_note from test_cases where code = $1").bind(code).fetch_one(world.state.pool()).await.unwrap()
+}
+
+const GOOD_YAML: &str = "id: G\ntitle: 进入语聊房\nsteps:\n  - 点击入口\nexpected:\n  - 出现语聊房\n";
+
+#[tokio::test]
+async fn 逐条生成_一条一条入库_失败保留已有的_继续只生成没生成的() {
+    let world = World::new().await;
+    let (status, _, bytes) = browser_post(&world.app, "/api/projects/hafa/casegen-requests", casegen_body(world.node, "语聊房")).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
+    let request_id: Uuid = json_body(&bytes)["request_id"].as_str().unwrap().parse().unwrap();
+    let put = |path: String, body: Value| node_put(&world, world.node, path, body);
+    let claim = || async { put("/api/node/casegen-requests/claim".into(), json!({})).await };
+    let (status, _, bytes) = claim().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_body(&bytes)["outline"].is_null(), "第一次领到时还没有大纲");
+
+    // 大纲：越界的截图编号被丢掉；同一请求只能有一份大纲；没大纲时不能提交用例
+    let no_outline = put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await.0;
+    assert_eq!(no_outline, StatusCode::CONFLICT);
+    let outline = json!({"items": [{"title": "进入语聊房", "scope": "入口", "shots": [1, 99]}, {"title": "退出语聊房"}, {"title": "房间设置"}]});
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/outline"), outline.clone()).await;
+    assert_eq!((status, json_body(&bytes)["total"].clone()), (StatusCode::OK, json!(3)), "{}", text(&bytes));
+    assert_eq!(put(format!("/api/casegen-requests/{request_id}/outline"), outline).await.0, StatusCode::CONFLICT);
+    let detail = json_body(&request(&world.app, Method::GET, &format!("/api/casegen-requests/{request_id}"), &[], "").await.2);
+    assert_eq!((detail["done"].clone(), detail["total"].clone(), detail["outline"][0]["shots"].clone()), (json!(0), json!(3), json!([1])));
+
+    // 第 1 条：提交后立刻在库里（草稿），不用等整批结束；模块列表的进度同步
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
+    let saved = json_body(&bytes);
+    assert_eq!(saved["saved"], json!(true));
+    let code1 = saved["case"]["code"].as_str().unwrap().to_string();
+    assert_eq!(status_of_case(&world, &code1).await.0, "draft");
+    let modules = json_body(&request(&world.app, Method::GET, "/api/projects/hafa/modules", &[], "").await.2);
+    assert_eq!((modules[0]["case_count"].clone(), modules[0]["latest_request"]["done"].clone(), modules[0]["latest_request"]["total"].clone()), (json!(1), json!(1), json!(3)));
+    // 同一条不能重复提交
+    assert_eq!(put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await.0, StatusCode::CONFLICT);
+    // 第 2 条不合格：只标这一条失败，不影响别的；不存在的序号 404
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/2"), json!({"text": "id: x\ntitle: 缺步骤\n"})).await;
+    assert_eq!((status, json_body(&bytes)["saved"].clone()), (StatusCode::OK, json!(false)), "{}", text(&bytes));
+    assert_eq!(put(format!("/api/casegen-requests/{request_id}/cases/9"), json!({"text": GOOD_YAML})).await.0, StatusCode::NOT_FOUND);
+
+    // 节点报失败（比如超时）：已经生成的 1 条保留，状态是「部分完成」，说明剩下的没生成
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/result"), json!({"ok": false, "detail": "codex exec 超时（总时限 600 秒）"})).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
+    let done = json_body(&bytes);
+    assert_eq!(done["status"], json!("partial"));
+    assert!(done["detail"].as_str().unwrap().contains("已生成 1/3 条") && done["detail"].as_str().unwrap().contains("超时"), "{done}");
+    assert_eq!(status_of_case(&world, &code1).await.0, "draft", "失败不能丢已经生成的");
+    // 部分完成的请求也能复核已生成的那条
+    let (status, _, _) = put(format!("/api/casegen-requests/{request_id}/review"), json!({"ok": true, "detail": "ok", "reviews": [{"code": code1, "verdict": "ok", "reason": "对得上"}]})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_of_case(&world, &code1).await.0, "reviewed_ok");
+
+    // 继续生成：只有发起人能点；没通过校验的那条改回待生成，已生成的不动
+    sqlx::query("insert into users (name) values ('unrelated')").execute(world.state.pool()).await.unwrap();
+    let resume_as = |name: &'static str| {
+        let mut h = review_headers(REVIEW_TOKEN);
+        h.push(("x-user-name", name));
+        let (app, path) = (world.app.clone(), format!("/api/casegen-requests/{request_id}/resume"));
+        async move { request(&app, Method::POST, &path, &h, "{}".to_string()).await.0 }
+    };
+    assert_eq!(resume_as("unrelated").await, StatusCode::FORBIDDEN);
+    assert_eq!(resume_as(USER_NAME).await, StatusCode::NO_CONTENT);
+    assert_eq!(resume_as(USER_NAME).await, StatusCode::CONFLICT, "已经重新排队，不能连点");
+    let (status, _, bytes) = claim().await;
+    assert_eq!(status, StatusCode::OK);
+    let statuses: Vec<String> = json_body(&bytes)["outline"].as_array().unwrap().iter().map(|i| i["status"].as_str().unwrap().to_string()).collect();
+    assert_eq!(statuses, ["done", "pending", "pending"], "已生成的保持 done，不会再生成");
+    for no in [2, 3] {
+        let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/{no}"), json!({"text": GOOD_YAML})).await;
+        assert_eq!((status, json_body(&bytes)["saved"].clone()), (StatusCode::OK, json!(true)), "{}", text(&bytes));
+    }
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/result"), json!({"ok": true, "detail": ""})).await;
+    assert_eq!(json_body(&bytes)["status"], json!("finished"));
+    let total: i64 = sqlx::query_scalar("select count(*) from test_cases where origin = 'generated'").fetch_one(world.state.pool()).await.unwrap();
+    assert_eq!(total, 3, "三条用例各一条，没有重复生成");
+    assert_eq!(resume_as(USER_NAME).await, StatusCode::CONFLICT, "全部生成完了不能再继续");
+}
+
+#[tokio::test]
+async fn 逐条生成_步骤过多_超过建议线只提醒_超过上限当没通过校验() {
+    let world = World::new().await;
+    let (_, _, bytes) = browser_post(&world.app, "/api/projects/hafa/casegen-requests", casegen_body(world.node, "语聊房")).await;
+    let request_id: Uuid = json_body(&bytes)["request_id"].as_str().unwrap().parse().unwrap();
+    let put = |path: String, body: Value| node_put(&world, world.node, path, body);
+    put("/api/node/casegen-requests/claim".into(), json!({})).await;
+    put(format!("/api/casegen-requests/{request_id}/outline"), json!({"items": [{"title": "一"}, {"title": "二"}, {"title": "三"}]})).await;
+    let with_steps = |n: usize| {
+        let steps: String = (1..=n).map(|i| format!("  - 点击第 {i} 个按钮\n")).collect();
+        format!("id: G1\ntitle: 步骤很多\nlevel: 简单流程\nplatform: [android]\nsteps:\n{steps}expected:\n  - 出现页面\n")
+    };
+    // 25 步：不提醒；26 步：入库但备注里提醒拆分；41 步：当没通过校验
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": with_steps(25)})).await;
+    let code1 = json_body(&bytes)["case"]["code"].as_str().unwrap().to_string();
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/2"), json!({"text": with_steps(26)})).await;
+    let saved = json_body(&bytes);
+    assert_eq!(saved["saved"], json!(true), "{saved}");
+    let code2 = saved["case"]["code"].as_str().unwrap().to_string();
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/3"), json!({"text": with_steps(41)})).await;
+    let rejected = json_body(&bytes);
+    assert_eq!(rejected["saved"], json!(false), "{rejected}");
+    assert!(rejected["reason"].as_str().unwrap().contains("步骤太多"), "{rejected}");
+    let note = |code: String| {
+        let pool = world.state.pool().clone();
+        async move { sqlx::query_scalar::<_, String>("select note from test_cases where code = $1").bind(code).fetch_one(&pool).await.unwrap() }
+    };
+    assert_eq!(note(code1).await, "");
+    assert!(note(code2).await.contains("步骤过多（26 步）"));
+}
+
+#[tokio::test]
+async fn 逐条生成_一条都没生成就失败_卡住超时按进度算() {
+    let world = World::new().await;
+    let (_, _, bytes) = browser_post(&world.app, "/api/projects/hafa/casegen-requests", casegen_body(world.node, "语聊房")).await;
+    let request_id: Uuid = json_body(&bytes)["request_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(node_put(&world, world.node, "/api/node/casegen-requests/claim".into(), json!({})).await.0, StatusCode::OK);
+    // 出大纲就失败：一条都没生成，状态是 failed
+    let (_, _, bytes) = node_put(&world, world.node, format!("/api/casegen-requests/{request_id}/result"), json!({"ok": false, "detail": "codex exec 超时"})).await;
+    assert_eq!(json_body(&bytes)["status"], json!("failed"));
+    // 失败的也能继续（重新出大纲）
+    let mut h = review_headers(REVIEW_TOKEN);
+    h.push(("x-user-name", USER_NAME));
+    let (status, _, _) = request(&world.app, Method::POST, &format!("/api/casegen-requests/{request_id}/resume"), &h, "{}".to_string()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(node_put(&world, world.node, "/api/node/casegen-requests/claim".into(), json!({})).await.0, StatusCode::OK);
+    node_put(&world, world.node, format!("/api/casegen-requests/{request_id}/outline"), json!({"items": [{"title": "A"}, {"title": "B"}]})).await;
+    node_put(&world, world.node, format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await;
+    // 卡住太久没有进度：有已生成的转「部分完成」，不是失败；进度回报会刷新计时
+    sqlx::query("update casegen_requests set progress_at = now() - interval '151 minutes' where id = $1").bind(request_id).execute(world.state.pool()).await.unwrap();
+    assert_eq!(node_put(&world, world.node, "/api/node/casegen-requests/claim".into(), json!({})).await.0, StatusCode::NO_CONTENT);
+    let detail = json_body(&request(&world.app, Method::GET, &format!("/api/casegen-requests/{request_id}"), &[], "").await.2);
+    assert_eq!((detail["status"].clone(), detail["done"].clone(), detail["total"].clone()), (json!("partial"), json!(1), json!(2)));
 }
 
 #[tokio::test]
@@ -2578,9 +2644,9 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     let all = json_body(&bytes);
-    assert_eq!(all["total"], 4);
+    assert_eq!(all["total"], 5);
     let codes: Vec<_> = all["rows"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap().to_string()).collect();
-    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity"]);
+    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen"]);
     assert_eq!(all["rows"][0]["item_count"], 5);
     // 账号身份只建类型、不预置任何身份：身份全由管理员在配置里添加
     assert_eq!(all["rows"][3]["item_count"], 0);
@@ -2593,10 +2659,10 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?code=%25", &[], "").await;
     assert_eq!(json_body(&bytes)["total"], 0, "% 不是通配符");
 
-    // 分页：每页 2 条，第 2 页还有 2 条；每页条数超上限会被收到 100
+    // 分页：每页 2 条，共 5 条，第 2 页有 2 条；每页条数超上限会被收到 100
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page=2&page_size=2", &[], "").await;
     let page = json_body(&bytes);
-    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(4), 2));
+    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(5), 2));
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page_size=100000", &[], "").await;
     assert_eq!(json_body(&bytes)["page_size"], 100);
 
@@ -2901,7 +2967,7 @@ async fn 参数配置_节点运行参数读配置_已知配置写入时就限制
     assert_eq!(update("max_attempts", "device_retry", "2").await.0, StatusCode::NO_CONTENT);
     assert_eq!(update("stuck_n", "stuck_detect", "5").await.0, StatusCode::NO_CONTENT);
     assert_eq!(update("keep", "stuck_detect", "12").await.0, StatusCode::NO_CONTENT);
-    assert_eq!(crate::configs::runtime_params(pool).await, protocol::SetParams { device_retry: 2, stuck_n: 5, stuck_keep: 12 });
+    assert_eq!(crate::configs::runtime_params(pool).await, protocol::SetParams { device_retry: 2, stuck_n: 5, stuck_keep: 12, casegen_timeout_s: 1800 });
 
     // 重试次数超过项目规则的 3 次、不是整数、卡住次数太小：写入时就 400，库里不变
     for (item, ty, value) in [("max_attempts", "device_retry", "4"), ("max_attempts", "device_retry", "abc"), ("stuck_n", "stuck_detect", "1"), ("judge", "role_limit", "0")] {

@@ -49,12 +49,7 @@ impl Drop for World {
     }
 }
 
-const REVIEW_TOKEN: &str = "regress-review-token-0123456789";
-
 async fn world() -> World {
-    // 页面发起的写接口要审核口令（和创建任务同一套）；口令从环境变量读，所有测试用同一个值，只设一次
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe { std::env::set_var("PLATFORM_REVIEW_TOKEN", REVIEW_TOKEN) });
     let st = test_state(Config { node_token: TOKEN.into(), hello_timeout: Duration::from_secs(1), heartbeat_s: 1, lost_grace: Duration::from_secs(120) }).await;
     let node = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(node).bind(CAPS).execute(st.pool()).await.unwrap();
@@ -294,7 +289,6 @@ async fn page_request(w: &World, script: Uuid, token: &str, node: Uuid) -> (u16,
     let response = reqwest::Client::new()
         .post(format!("http://{}/api/scripts/{script}/regress", w.addr))
         .header("x-user-name", token)
-        .header("x-review-token", REVIEW_TOKEN)
         .header("x-requested-with", "ai-test-platform")
         .json(&json!({"node_id": node}))
         .send()
@@ -447,27 +441,28 @@ async fn 获准版本换了就不回归_不把别的版本的结果记成这次(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn 没有审核口令不能排队也不能取消() {
+async fn 带节点凭证不能替人排队_页面身份可以() {
     let w = world().await;
     let token = owner_token(&w, "甲").await;
     let script = approved(&w, "PASS").await;
-    let post = |path: String,口令: Option<&'static str>| {
-        let url = format!("http://{}{path}", w.addr);
+    let post = |extra: Option<(&'static str, String)>| {
+        let url = format!("http://{}/api/scripts/{script}/regress", w.addr);
         let token = token.clone();
         let node = w.node;
         async move {
             let mut request = reqwest::Client::new().post(url).header("x-user-name", token).header("x-requested-with", "ai-test-platform").json(&json!({"node_id": node}));
-            if let Some(value) = 口令 {
-                request = request.header("x-review-token", value);
+            if let Some((name, value)) = extra {
+                request = request.header(name, value);
             }
             request.send().await.unwrap().status().as_u16()
         }
     };
-    assert_eq!(post(format!("/api/scripts/{script}/regress"), None).await, 403);
-    assert_eq!(post(format!("/api/scripts/{script}/regress"), Some("口令不对口令不对口令不对")).await, 403);
+    // 节点不能替人做决定：带节点凭证的请求一律拒绝，也不产生请求
+    assert_eq!(post(Some(("authorization", format!("Bearer {TOKEN}")))).await, 403);
+    assert_eq!(post(Some(("x-node-id", w.node.to_string()))).await, 403);
     let count: i64 = sqlx::query_scalar("select count(*) from regression_requests").fetch_one(w.st.pool()).await.unwrap();
     assert_eq!(count, 0);
-    assert_eq!(post(format!("/api/scripts/{script}/regress"), Some(REVIEW_TOKEN)).await, 201);
+    assert_eq!(post(None).await, 201);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -481,7 +476,7 @@ async fn 取消只能取消排队中的_且只能是自己的节点() {
     let id = body["id"].as_str().unwrap().to_string();
     let cancel = |token: String, id: String| {
         let url = format!("http://{}/api/regression-requests/{id}/cancel", w.addr);
-        async move { reqwest::Client::new().post(url).header("x-user-name", token).header("x-review-token", REVIEW_TOKEN).header("x-requested-with", "ai-test-platform").header("content-type", "application/json").send().await.unwrap().status().as_u16() }
+        async move { reqwest::Client::new().post(url).header("x-user-name", token).header("x-requested-with", "ai-test-platform").header("content-type", "application/json").send().await.unwrap().status().as_u16() }
     };
     assert_eq!(cancel(stranger, id.clone()).await, 403);
     assert_eq!(request_row(&w, &id).await.0, "queued", "别人取消不了");

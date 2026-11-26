@@ -6,6 +6,7 @@ import {
   decideCase,
   fetchModuleCases,
   fetchModules,
+  resumeCasegenRequest,
   type LatestRun,
   type ModuleCase,
   type ModuleView,
@@ -191,6 +192,20 @@ function getCaseRunDisplay(run: LatestRun | null): {
   };
 }
 
+/** 生成倒计时：从当前这一步开始计时起，到时限还剩多久；一条用例入库后下一条重新计时 */
+function StepCountdown({ startedAt, timeoutS }: { startedAt: string; timeoutS: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const left = Math.floor(timeoutS - (now - new Date(startedAt).getTime()) / 1000);
+  if (left <= 0) return <span className="mod-step-detail">本步已超过时限，等待节点回报</span>;
+  const mm = String(Math.floor(left / 60)).padStart(2, "0");
+  const ss = String(left % 60).padStart(2, "0");
+  return <span className="mod-step-detail" data-testid="casegen-countdown">本步剩余 {mm}:{ss}</span>;
+}
+
 type StepVisual = "done" | "active" | "error" | "pending";
 
 interface FlowStepItem {
@@ -200,12 +215,18 @@ interface FlowStepItem {
   state: StepVisual;
   stateText: string;
   errorDetail?: string;
+  /** 生成中：当前这一步的开始时间和时限（秒），用来显示倒计时 */
+  countdown?: { startedAt: string; timeoutS: number };
+  /** 生成没做完（部分完成或失败）：可以点「继续生成」，已生成的保留 */
+  resumeRequestId?: string;
 }
 
 function buildFlowSteps(mod: ModuleView, cases: ModuleCase[]): FlowStepItem[] {
   const req = mod.latest_request;
   const reqFailed = req?.status === "failed";
+  const reqPartial = req?.status === "partial";
   const reqRunning = req?.status === "queued" || req?.status === "running";
+  const progress = req && (req.total ?? 0) > 0 ? ` ${req.done ?? 0}/${req.total}` : "";
   const reqCancelled = req?.status === "cancelled";
 
   const hasCases = mod.case_count > 0 || cases.length > 0;
@@ -234,6 +255,17 @@ function buildFlowSteps(mod: ModuleView, cases: ModuleCase[]): FlowStepItem[] {
       state: "error",
       stateText: "生成失败",
       errorDetail: req?.detail || "服务端未返回失败原因",
+      resumeRequestId: req?.id,
+    };
+  } else if (reqPartial) {
+    step2 = {
+      key: "generate",
+      num: 2,
+      label: "生成",
+      state: "error",
+      stateText: `生成未完成${progress}`,
+      errorDetail: req?.detail || "有用例没有生成完",
+      resumeRequestId: req?.id,
     };
   } else if (reqRunning) {
     step2 = {
@@ -241,7 +273,11 @@ function buildFlowSteps(mod: ModuleView, cases: ModuleCase[]): FlowStepItem[] {
       num: 2,
       label: "生成",
       state: "active",
-      stateText: req?.status === "queued" ? "排队中" : "生成中",
+      stateText: req?.status === "queued" ? "排队中" : `生成中${progress}`,
+      countdown:
+        req?.status === "running" && req.step_started_at && req.step_timeout_s
+          ? { startedAt: req.step_started_at, timeoutS: req.step_timeout_s }
+          : undefined,
     };
   } else if (hasCases || req?.status === "finished") {
     step2 = {
@@ -448,7 +484,8 @@ function PipeArrow({ lit }: { lit: boolean }) {
 
 type WriteIntent =
   | { kind: "decide"; code: string; decision: "approve" | "reject"; note: string }
-  | { kind: "bulk_approve" };
+  | { kind: "bulk_approve" }
+  | { kind: "resume_generate"; requestId: string };
 
 type ReviewFilter = "all" | ReviewStatus;
 
@@ -668,13 +705,16 @@ export default function ModuleDetailPage({ id }: { id: string }) {
 
     submitLock.current = true;
     setPendingWrite(null);
-    setBusyKey(intent.kind === "bulk_approve" ? "bulk_approve" : `${intent.decision}:${intent.code}`);
+    setBusyKey(intent.kind === "bulk_approve" ? "bulk_approve" : intent.kind === "resume_generate" ? "resume_generate" : `${intent.decision}:${intent.code}`);
     setActionNotice(null);
 
     try {
       if (intent.kind === "bulk_approve") {
         const count = await approveReviewed(id, token, trimmedName);
         setActionNotice(`已一键批准 ${count} 条评审员认为没问题的用例。`);
+      } else if (intent.kind === "resume_generate") {
+        await resumeCasegenRequest(intent.requestId, token, trimmedName);
+        setActionNotice("已重新排队：只生成还没生成的用例，已经生成的不会重复生成。");
       } else {
         await decideCase(id, intent.code, intent.decision, intent.note, token, trimmedName);
         setActionNotice(
@@ -1039,8 +1079,20 @@ export default function ModuleDetailPage({ id }: { id: string }) {
             </div>
             <span className="mod-step-state">{step.stateText}</span>
           </div>
+          {step.countdown && <StepCountdown {...step.countdown} />}
           {step.errorDetail && (
             <div className="mod-step-detail mod-wrap-text">{step.errorDetail}</div>
+          )}
+          {step.resumeRequestId && (
+            <Button
+              size="small"
+              type="primary"
+              style={{ marginTop: 8 }}
+              disabled={busy}
+              onClick={() => void executeWrite({ kind: "resume_generate", requestId: step.resumeRequestId! })}
+            >
+              继续生成（只生成没生成的）
+            </Button>
           )}
         </div>
       ))}
@@ -1487,6 +1539,11 @@ export default function ModuleDetailPage({ id }: { id: string }) {
                     <span className="mod-badge mod-tone-fail">
                       <span className="mod-badge-dot" aria-hidden="true" />
                       生成失败
+                    </span>
+                  ) : currentModule.latest_request?.status === "partial" ? (
+                    <span className="mod-badge mod-tone-unc">
+                      <span className="mod-badge-dot" aria-hidden="true" />
+                      生成未完成
                     </span>
                   ) : currentModule.latest_request?.status === "queued" ||
                     currentModule.latest_request?.status === "running" ? (

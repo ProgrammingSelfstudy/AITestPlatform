@@ -394,16 +394,11 @@ async fn 人工拒绝要写原因_候选和自检通过都可拒绝_获准后不
 }
 
 #[tokio::test]
-async fn 人工操作要审核令牌_节点令牌不行_未知脚本404() {
+async fn 节点令牌不能替人决定_未知脚本404() {
     let world = World::new().await;
     let run = world.run().await;
     let script = archived(&world, run).await;
     self_check_passed(&world, script, "ok").await;
-    for token in [None, Some("wrong-token-0123456789")] {
-        for action in ["approve", "retire", "reject"] {
-            assert_eq!(human(&world, script, action, Some("x"), token).await.0, StatusCode::FORBIDDEN, "{action} {token:?}");
-        }
-    }
     // 节点令牌和节点编号不是人的授权。
     let mut headers = WRITE_HEADERS.to_vec();
     let bearer = format!("Bearer {TOKEN}");

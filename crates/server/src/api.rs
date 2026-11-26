@@ -48,7 +48,7 @@ pub(crate) struct ApiState {
 }
 
 pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
-    let authorize_write = axum::middleware::from_fn_with_state(app.clone(), reviews::authorize);
+    let authorize_write = axum::middleware::from_fn(reviews::authorize);
     Router::new()
         .route("/api/models", get(models))
         .route("/api/configs", get(crate::configs::api_list_types).post(crate::configs::api_create_type))
@@ -74,6 +74,9 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         )
         .route("/api/casegen-requests/{id}", get(crate::modules::api_request_detail))
         .route("/api/node/casegen-requests/claim", put(crate::modules::api_claim))
+        .route("/api/casegen-requests/{id}/outline", put(crate::modules::api_outline).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)))
+        .route("/api/casegen-requests/{id}/cases/{no}", put(crate::modules::api_save_case).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)))
+        .route("/api/casegen-requests/{id}/resume", post(crate::modules::api_resume).route_layer(authorize_write.clone()))
         .route("/api/casegen-requests/{id}/review", put(crate::modules::api_review).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)))
         .route(
             "/api/modules/{id}/cases",
@@ -1272,7 +1275,6 @@ mod evidence_tests {
                 },
                 pool,
                 accounts: None,
-                review_auth: reviews::ReviewAuth::new(None),
                 password_auth: Default::default(),
                 conns: Default::default(),
                 roles: Default::default(),

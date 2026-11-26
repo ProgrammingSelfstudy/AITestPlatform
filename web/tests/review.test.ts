@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { findRecordingPosition, readReviewValue, writeReviewValue, writeTokenAction, writeTokenFailure } from "../src/reviewLogic";
+import { findRecordingPosition, readReviewValue, writeReviewValue } from "../src/reviewLogic";
 
 const first = { seq: 1, start_epoch_ms: 1000, duration_ms: 500 };
 const second = { seq: 2, start_epoch_ms: 1700, duration_ms: 600 };
@@ -61,18 +61,3 @@ test("浏览器禁止访问、读取、写入或删除本地存储时不抛异�
   expect(readReviewValue(removeBlocked, "token")).toBe("");
 });
 
-test("只有准备提交写入且没有口令时才弹出口令框", () => {
-  expect(writeTokenAction(false, "")).toBe("blocked");
-  expect(writeTokenAction(false, "synthetic-review-token")).toBe("blocked");
-  expect(writeTokenAction(true, "")).toBe("prompt");
-  expect(writeTokenAction(true, "synthetic-review-token")).toBe("submit");
-  expect(writeTokenAction(true, " ")).toBe("submit");
-});
-
-test("403 清除口令并提示写入未授权，429 保留口令并提示稍后再试", () => {
-  expect(writeTokenFailure(403)).toEqual({ clearToken: true, message: "口令不对或写入已关闭" });
-  expect(writeTokenFailure(429)).toEqual({ clearToken: false, message: "口令尝试次数过多，请稍后再试" });
-  for (const status of [201, 204, 400, 404, 409, 500]) {
-    expect(writeTokenFailure(status)).toBe(null);
-  }
-});

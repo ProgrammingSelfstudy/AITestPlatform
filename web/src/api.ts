@@ -1,6 +1,5 @@
 // 与平台 API 的公开字段对应。
 
-import { rememberReviewToken, writeTokenFailure } from "./reviewLogic";
 import { cleanName, forgetUserToken, readUserToken, rememberUserToken } from "./identity";
 
 export type DeviceStatus = "idle" | "busy" | "offline";
@@ -174,7 +173,8 @@ export interface CaseSummary {
 /** 生成用例的复核状态：评审员的「通过」（reviewed_ok）只是意见，必须人确认（approved）才能执行 */
 export type ReviewStatus = "draft" | "reviewed_ok" | "needs_human" | "approved" | "rejected";
 
-export type CasegenStatus = "queued" | "running" | "finished" | "failed" | "cancelled";
+/** partial = 部分完成：已经生成的保留，可以「继续生成」只生成还没生成的 */
+export type CasegenStatus = "queued" | "running" | "finished" | "failed" | "cancelled" | "partial";
 
 export interface CasegenRequestView {
   id: string;
@@ -182,6 +182,12 @@ export interface CasegenRequestView {
   /** 失败原因或成功说明，原样给用户看 */
   detail: string;
   requested_at: string;
+  /** 大纲里已经生成的条数 / 大纲总条数（还没出大纲都是 0） */
+  done?: number;
+  total?: number;
+  /** 当前这一步开始计时的时间（只有生成中才有）和每步时限（秒），用来显示倒计时 */
+  step_started_at?: string | null;
+  step_timeout_s?: number;
 }
 
 export interface ModuleView {
@@ -378,13 +384,6 @@ async function request(path: string, options: RequestInit): Promise<Response> {
   }
   if (!response.ok) {
     const body = await response.text().catch(() => "");
-    // 口令校验失败（403/429）服务端不带正文；带正文的 403 是别的原因（例如不是自己的节点），
-    // 要显示那个原因，不能冒充成口令问题，更不能因此清掉用户输对的口令
-    const failure = options.method === "POST" && !body ? writeTokenFailure(response.status) : null;
-    if (failure) {
-      if (failure.clearToken) rememberReviewToken("");
-      throw new Error(failure.message);
-    }
     throw new Error(body || `服务端返回 ${response.status}`);
   }
   return response;
@@ -529,6 +528,11 @@ export const fetchModuleCases = (moduleId: string, signal?: AbortSignal) =>
   get<ModuleCase[]>(`/api/modules/${encodeURIComponent(moduleId)}/cases`, signal);
 export const fetchCasegenRequest = (id: string, signal?: AbortSignal) =>
   get<CasegenRequestDetail>(`/api/casegen-requests/${encodeURIComponent(id)}`, signal);
+
+/** 继续生成：只有发起这个生成请求的人能点；已经生成的用例保留，只生成大纲里还没生成的 */
+export async function resumeCasegenRequest(requestId: string, token: string, userName: string): Promise<void> {
+  await post(`/api/casegen-requests/${encodeURIComponent(requestId)}/resume`, {}, token, userHeaders(userName));
+}
 
 /** 创建任务（生成用例）：模块、需求文档、UI 链接、区域截图都必填，缺哪项服务端说哪项；只能发到自己的节点 */
 export async function createCasegenRequest(project: string, input: CasegenInput, token: string, userName: string): Promise<{ request_id: string; module_id: string; doc_id: string }> {

@@ -35,7 +35,6 @@ impl Redactor {
         )
         .fetch_all(&mut *conn).await.map_err(db_error)?;
         secrets.push(app.0.cfg.node_token.clone());
-        secrets.extend(app.0.review_auth.token_text().map(str::to_owned));
         let accounts: Vec<(Uuid, String, Vec<u8>, Vec<u8>)> =
             sqlx::query_as("select id, nickname, username_enc, password_enc from test_accounts")
                 .fetch_all(&mut *conn)

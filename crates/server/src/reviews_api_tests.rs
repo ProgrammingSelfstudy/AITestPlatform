@@ -3,52 +3,6 @@ use crate::accounts::{self, AccountKey, NewAccount};
 use crate::test_support::test_state_with_accounts;
 
 #[tokio::test]
-async fn 未配置或短审核口令始终返回空的403() {
-    let temp = TempPaths::new();
-    for token in [None, Some("123")] {
-        let app = temp.app(with_token(lazy_state(), token));
-        for _ in 0..12 {
-            let (status, _, body) = request(
-                &app,
-                Method::POST,
-                REVIEW_ROUTE,
-                &review_headers("123"),
-                "{",
-            )
-            .await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(body.is_empty());
-        }
-    }
-}
-
-#[tokio::test]
-async fn 审核无口令或口令错误同为403空体且第十一次错误后返回429() {
-    let temp = TempPaths::new();
-    let app = temp.app(with_token(lazy_state(), Some(REVIEW_TOKEN)));
-    let (status, _, body) = request(&app, Method::POST, REVIEW_ROUTE, &WRITE_HEADERS, "{").await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(body.is_empty());
-    let mut duplicates = review_headers(REVIEW_TOKEN);
-    duplicates.push(("x-review-token", REVIEW_TOKEN));
-    for headers in std::iter::once(duplicates).chain((0..9).map(|_| review_headers("wrong-token")))
-    {
-        let (status, _, body) = request(&app, Method::POST, REVIEW_ROUTE, &headers, "{").await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(body.is_empty());
-    }
-    for headers in [
-        review_headers("wrong-token"),
-        review_headers(REVIEW_TOKEN),
-        WRITE_HEADERS.to_vec(),
-    ] {
-        let (status, _, body) = request(&app, Method::POST, REVIEW_ROUTE, &headers, "{").await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(body.is_empty());
-    }
-}
-
-#[tokio::test]
 async fn 正确审核口令不能绕过现有浏览器写守卫() {
     let temp = TempPaths::new();
     let state = with_token(lazy_state(), Some(REVIEW_TOKEN));
@@ -300,7 +254,7 @@ async fn 无口令下载当前审核且导出不含凭证设备号和路径并�
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let (status, _, body) = submit_review(&world, run, json!({
-        "item_idx":1,"mark":"correct","reviewer":"测试员", "note":format!("请检查\n{REVIEW_TOKEN} {password}"),
+        "item_idx":1,"mark":"correct","reviewer":"测试员", "note":format!("请检查\n{password}"),
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{}", text(&body));
     let saved = json_body(&body);
@@ -309,7 +263,7 @@ async fn 无口令下载当前审核且导出不含凭证设备号和路径并�
         .fetch_one(pool)
         .await
         .unwrap();
-    assert!(!note.contains(REVIEW_TOKEN) && !note.contains(password));
+    assert!(!note.contains(password));
     let (status, headers, body) =
         request(&world.app, Method::GET, "/api/reviews/export", &[], "").await;
     assert_eq!(status, StatusCode::OK);

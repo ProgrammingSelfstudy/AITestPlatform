@@ -52,29 +52,11 @@ test("获准脚本：原因进请求体", async () => {
   expect(JSON.parse(String(lastCall().init.body))).toEqual({ note: "自检通过" });
 });
 
-test("审核口令不对（403 没有正文）：提示口令问题并清掉内存里的口令", async () => {
-  rememberReviewToken("wrong-token");
-  respond(403);
-  await expect(requestRegression("s", "n", "wrong-token", "u_x")).rejects.toThrow("口令不对或写入已关闭");
-  expect(readReviewToken()).toBe("");
-});
-
 test("403 带正文（例如不是自己的节点）：显示服务端原因，不清口令、不冒充口令问题", async () => {
   rememberReviewToken("right-token");
   respond(403, "只能使用自己的节点发起回归");
   await expect(requestRegression("s", "n", "right-token", "u_x")).rejects.toThrow("只能使用自己的节点发起回归");
   expect(readReviewToken()).toBe("right-token");
-});
-
-test("429 提示稍后再试且保留口令；其他错误显示服务端正文", async () => {
-  rememberReviewToken("token-x");
-  respond(429);
-  await expect(requestRegression("s", "n", "token-x", "u_x")).rejects.toThrow("口令尝试次数过多");
-  expect(readReviewToken()).toBe("token-x");
-  respond(409, "这个脚本在该节点上已经有一个排队或运行中的回归请求");
-  await expect(requestRegression("s", "n", "token-x", "u_x")).rejects.toThrow("已经有一个排队或运行中的回归请求");
-  respond(500);
-  await expect(requestRegression("s", "n", "token-x", "u_x")).rejects.toThrow("服务端返回 500");
 });
 
 test("连不上服务端", async () => {

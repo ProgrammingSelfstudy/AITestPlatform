@@ -29,12 +29,22 @@ function deriveModuleStage(mod: ModuleView): ModuleStageInfo {
     };
   }
   const reqStatus = mod.latest_request?.status;
+  const req = mod.latest_request;
+  const progress = req && (req.total ?? 0) > 0 ? `已生成 ${req.done ?? 0}/${req.total} 条` : undefined;
   if (reqStatus === "queued" || reqStatus === "running") {
     return {
       text: "生成中",
       tone: "run",
       pulse: true,
-      subHint: reqStatus === "queued" ? "生成任务排队中" : "正在生成与复核用例",
+      subHint: progress ?? (reqStatus === "queued" ? "生成任务排队中" : "正在生成与复核用例"),
+    };
+  }
+  if (reqStatus === "partial") {
+    return {
+      text: "生成未完成",
+      tone: "unc",
+      pulse: false,
+      subHint: `${progress ?? "部分已生成"}，进模块可继续生成`,
     };
   }
   if (reqStatus === "failed") {

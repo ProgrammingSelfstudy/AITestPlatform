@@ -130,7 +130,7 @@ async function openRegressDialog(user: ReturnType<typeof userEvent.setup>) {
   return screen.findByRole("dialog");
 }
 
-test("发起回归：选在线节点、填「我是谁」、再输审核口令，POST 带齐名字和节点", async () => {
+test("发起回归：选在线节点、填「我是谁」、直接发，POST 带齐名字和节点", async () => {
   serve([script({ id: "s3", version: 3, status: "approved" })]);
   const user = userEvent.setup();
   render(<ScriptsPage />);
@@ -143,18 +143,11 @@ test("发起回归：选在线节点、填「我是谁」、再输审核口令�
   await user.type(within(dialog).getByLabelText("我是谁"), "alice");
   await user.click(within(dialog).getByRole("button", { name: /排队回归/ }));
 
-  // 没有审核口令：先弹口令框，不能直接发
-  expect(posts()).toHaveLength(0);
-  // 按标题文字找弹窗，不用可访问名称：antd 在测试环境里给所有控件同一个占位 id，页面上多一个 Select 就会让名称解析串到别处
-  const tokenDialog = (await screen.findByText("输入审核口令")).closest<HTMLElement>("[role=dialog]")!;
-  await user.type(within(tokenDialog).getByLabelText("审核口令"), "review-token-1");
-  await user.click(within(tokenDialog).getByRole("button", { name: /确\s*认/ }));
-
   await waitFor(() => expect(posts()).toHaveLength(1));
   const [path, init] = posts()[0];
   expect(String(path)).toBe("/api/scripts/s3/regress");
   const headers = new Headers(init?.headers);
-  expect([headers.get("x-review-token"), headers.get("x-user-name")]).toEqual(["review-token-1", "alice"]);
+  expect(headers.get("x-user-name")).toBe("alice");
   expect(JSON.parse(String(init?.body))).toEqual({ node_id: NODE_ONLINE });
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 });

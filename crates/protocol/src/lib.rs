@@ -707,12 +707,26 @@ pub struct SetParams {
     pub stuck_n: u32,
     /// 卡住检测：记住最近多少个页面签名和动作
     pub stuck_keep: u32,
+    /// 用例生成每一步（出大纲、生成一条用例）各自的总时限（秒），每一步重新计时。旧版服务端不发就用默认。
+    #[serde(default = "SetParams::default_casegen_timeout_s")]
+    pub casegen_timeout_s: u64,
 }
 
 impl SetParams {
     pub const RETRY_RANGE: std::ops::RangeInclusive<u32> = 1..=3;
     pub const STUCK_N_RANGE: std::ops::RangeInclusive<u32> = 2..=10;
     pub const KEEP_MAX: u32 = 50;
+    pub const CASEGEN_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 60..=7200;
+
+    pub const fn default_casegen_timeout_s() -> u64 {
+        1800
+    }
+
+    /// 用例生成单步时限收进 60 到 7200 秒。
+    pub fn with_casegen_timeout(mut self, secs: u64) -> Self {
+        self.casegen_timeout_s = secs.clamp(*Self::CASEGEN_TIMEOUT_RANGE.start(), *Self::CASEGEN_TIMEOUT_RANGE.end());
+        self
+    }
 
     /// 把任意取值收进合法范围：重试次数不超过 3（项目规则），`stuck_keep` 不能小于 `stuck_n`。
     pub fn clamped(device_retry: u32, stuck_n: u32, stuck_keep: u32) -> Self {
@@ -721,13 +735,14 @@ impl SetParams {
             device_retry: device_retry.clamp(*Self::RETRY_RANGE.start(), *Self::RETRY_RANGE.end()),
             stuck_n,
             stuck_keep: stuck_keep.clamp(stuck_n, Self::KEEP_MAX),
+            casegen_timeout_s: Self::default_casegen_timeout_s(),
         }
     }
 }
 
 impl Default for SetParams {
     fn default() -> Self {
-        Self { device_retry: 3, stuck_n: 3, stuck_keep: 6 }
+        Self { device_retry: 3, stuck_n: 3, stuck_keep: 6, casegen_timeout_s: Self::default_casegen_timeout_s() }
     }
 }
 
@@ -767,8 +782,13 @@ mod tests {
     #[test]
     fn 运行参数收进合法范围_重试不超过三次() {
         assert_eq!(SetParams::default(), SetParams::clamped(3, 3, 6));
-        assert_eq!(SetParams::clamped(99, 1, 1), SetParams { device_retry: 3, stuck_n: 2, stuck_keep: 2 });
-        assert_eq!(SetParams::clamped(0, 99, 99), SetParams { device_retry: 1, stuck_n: 10, stuck_keep: 50 });
+        assert_eq!(SetParams::clamped(99, 1, 1), SetParams { device_retry: 3, stuck_n: 2, stuck_keep: 2, casegen_timeout_s: 1800 });
+        assert_eq!(SetParams::clamped(0, 99, 99), SetParams { device_retry: 1, stuck_n: 10, stuck_keep: 50, casegen_timeout_s: 1800 });
+        assert_eq!(SetParams::default().with_casegen_timeout(1).casegen_timeout_s, 60);
+        assert_eq!(SetParams::default().with_casegen_timeout(99_999).casegen_timeout_s, 7200);
+        // 旧版服务端发来的消息没有这个字段：用默认
+        let old: SetParams = serde_json::from_str(r#"{"device_retry":2,"stuck_n":3,"stuck_keep":6}"#).unwrap();
+        assert_eq!(old.casegen_timeout_s, 1800);
         let wire = serde_json::to_value(ServerMsg::SetParams(SetParams::default())).unwrap();
         assert_eq!(wire["type"], "set_params");
     }
