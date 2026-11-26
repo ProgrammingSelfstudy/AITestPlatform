@@ -614,7 +614,7 @@ pub(crate) struct SingleCaseInput {
     preconditions: Vec<String>,
     steps: Vec<String>,
     expected: Vec<String>,
-    /// 要用哪个身份的测试账号（参数配置「账号身份」里的编码）；空 = 不限身份
+    /// 要用哪个用户类型的测试账号（参数配置「用户类型」里的编码）；空 = 不限身份
     #[serde(default)]
     account_identity: Option<String>,
 }
@@ -635,13 +635,13 @@ pub(crate) struct UpdateCaseInput {
     account_identity: Option<String>,
 }
 
-/// 校验账号身份：空白当作不限；非空必须是参数配置「账号身份」里启用的配置项。
+/// 校验账号身份：空白当作不限；非空必须是参数配置「用户类型」里启用的配置项。
 async fn checked_identity(tx: &mut sqlx::PgConnection, raw: &Option<String>) -> Result<Option<String>, ApiError> {
     let Some(identity) = raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    if !crate::accounts::identity_exists(tx, identity).await.map_err(|e| internal("校验账号身份失败", e))? {
-        return Err(bad("账号身份不在参数配置「账号身份」里，请先在参数配置里添加"));
+    if !crate::accounts::identity_exists(tx, identity).await.map_err(|e| internal("校验用户类型失败", e))? {
+        return Err(bad("用户类型不在参数配置「用户类型」里，请先在参数配置里添加"));
     }
     Ok(Some(identity.to_string()))
 }

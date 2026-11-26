@@ -1,4 +1,4 @@
-//! 账号管理接口（参数配置 → 账号）：看账号、新增账号、改密码、删账号、改账号身份。
+//! 账号管理接口（参数配置 → 账号）：看账号、新增账号、改密码、删账号、改用户类型。
 //! 规则 2：**密码只写不回显**，密码和密文一律不出现在任何返回值和日志里（列表只说「已配置」）；
 //! 用户名按产品要求明文展示。新增、改密码、删除、改身份都只有管理员能做。
 
@@ -28,7 +28,7 @@ pub(crate) struct AccountView {
     status: String,
     /// 身份编码，可以有多个（主播兼公会长）；空 = 不区分身份
     identities: Vec<String>,
-    /// 账号类型编码（自然用户 / 投流用户，来自参数配置「账号类型」）；null = 没标
+    /// 用户来源编码（自然用户 / 投流用户，来自参数配置「用户来源」）；null = 没标
     source: Option<String>,
 }
 
@@ -149,24 +149,24 @@ pub(crate) async fn api_delete_account(State(state): State<ApiState>, headers: H
     }
 }
 
-/// 去空格、去重，并要求每个身份都是参数配置「账号身份」里启用的配置项。
+/// 去空格、去重，并要求每个身份都是参数配置「用户类型」里启用的配置项。
 async fn clean_identities(state: &ApiState, raw: &[String]) -> Result<Vec<String>, ApiError> {
     let mut identities: Vec<String> = raw.iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
     identities.sort();
     identities.dedup();
     if identities.len() > 20 {
-        return Err((StatusCode::BAD_REQUEST, "一个账号最多 20 个身份".to_string()));
+        return Err((StatusCode::BAD_REQUEST, "一个账号最多 20 个用户类型".to_string()));
     }
-    let mut conn = state.app.pool().acquire().await.map_err(|e| internal("校验账号身份失败", e))?;
+    let mut conn = state.app.pool().acquire().await.map_err(|e| internal("校验用户类型失败", e))?;
     for identity in &identities {
-        if !identity_exists(&mut conn, identity).await.map_err(|e| internal("校验账号身份失败", e))? {
-            return Err((StatusCode::BAD_REQUEST, "这个身份不在参数配置「账号身份」里，请先在参数配置里添加".to_string()));
+        if !identity_exists(&mut conn, identity).await.map_err(|e| internal("校验用户类型失败", e))? {
+            return Err((StatusCode::BAD_REQUEST, "这个用户类型不在参数配置「用户类型」里，请先在参数配置里添加".to_string()));
         }
     }
     Ok(identities)
 }
 
-/// 账号类型：空 = 清除；非空必须是参数配置「账号类型」里启用的配置项。
+/// 用户来源：空 = 清除；非空必须是参数配置「用户来源」里启用的配置项。
 async fn clean_source(state: &ApiState, raw: Option<&str>) -> Result<Option<String>, ApiError> {
     let Some(code) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
@@ -178,9 +178,9 @@ async fn clean_source(state: &ApiState, raw: Option<&str>) -> Result<Option<Stri
     .bind(code)
     .fetch_one(state.app.pool())
     .await
-    .map_err(|e| internal("校验账号类型失败", e))?;
+    .map_err(|e| internal("校验用户来源失败", e))?;
     if !ok {
-        return Err((StatusCode::BAD_REQUEST, "这个类型不在参数配置「账号类型」里，请先在参数配置里添加".to_string()));
+        return Err((StatusCode::BAD_REQUEST, "这个用户来源不在参数配置「用户来源」里，请先在参数配置里添加".to_string()));
     }
     Ok(Some(code.to_string()))
 }
@@ -192,7 +192,7 @@ pub(crate) struct SourceInput {
     source: Option<String>,
 }
 
-/// 设置账号类型（管理员）：自然用户 / 投流用户。
+/// 设置用户来源（管理员）：自然用户 / 投流用户。
 pub(crate) async fn api_set_account_source(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -207,7 +207,7 @@ pub(crate) async fn api_set_account_source(
         .bind(&source)
         .execute(state.app.pool())
         .await
-        .map_err(|e| internal("设置账号类型失败", e))?;
+        .map_err(|e| internal("设置用户来源失败", e))?;
     if done.rows_affected() == 0 {
         return Err((StatusCode::NOT_FOUND, "没有这个账号".to_string()));
     }
@@ -221,7 +221,7 @@ pub(crate) struct IdentitiesInput {
     identities: Vec<String>,
 }
 
-/// 设置账号的身份（管理员），整体替换。每个身份都必须是参数配置「账号身份」里启用的配置项。
+/// 设置账号的身份（管理员），整体替换。每个身份都必须是参数配置「用户类型」里启用的配置项。
 pub(crate) async fn api_set_account_identities(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -236,7 +236,7 @@ pub(crate) async fn api_set_account_identities(
         .bind(&identities)
         .execute(state.app.pool())
         .await
-        .map_err(|e| internal("设置账号身份失败", e))?;
+        .map_err(|e| internal("设置用户类型失败", e))?;
     if done.rows_affected() == 0 {
         return Err((StatusCode::NOT_FOUND, "没有这个账号".to_string()));
     }

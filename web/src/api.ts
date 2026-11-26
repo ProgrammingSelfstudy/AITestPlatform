@@ -214,7 +214,7 @@ export interface LatestRun {
 }
 
 export interface ModuleCase {
-  /** 要用哪个身份的测试账号（参数配置「账号身份」里的编码）；null = 不限 */
+  /** 要用哪个身份的测试账号（参数配置「用户类型」里的编码）；null = 不限 */
   account_identity?: string | null;
   code: string;
   title: string;
@@ -796,10 +796,10 @@ export interface AccountIdentityOption {
   group: string;
 }
 
-/** 账号类型清单（自然用户 / 投流用户）：只来自参数配置「账号类型」里启用的配置项 */
+/** 用户来源清单（自然用户 / 投流用户）：只来自参数配置「用户来源」里启用的配置项 */
 export const fetchAccountSources = (userName = "", signal?: AbortSignal) => fetchConfigOptions("account_source", userName, signal);
 
-/** 账号身份清单：只来自参数配置「账号身份」里启用的配置项，代码里不放任何固定身份。canWrite = 当前用户是管理员 */
+/** 用户类型清单：只来自参数配置「用户类型」里启用的配置项，代码里不放任何固定身份。canWrite = 当前用户是管理员 */
 export const fetchAccountIdentities = (userName = "", signal?: AbortSignal) => fetchConfigOptions("account_identity", userName, signal);
 
 async function fetchConfigOptions(typeCode: string, userName: string, signal?: AbortSignal): Promise<{ options: AccountIdentityOption[]; canWrite: boolean }> {
@@ -819,7 +819,7 @@ export interface PoolAccount {
   status: "idle" | "leased" | "cooling" | "quarantined";
   /** 身份编码，一个账号可以有多个（主播兼公会长）；空 = 不区分身份 */
   identities: string[];
-  /** 账号类型编码（自然用户 / 投流用户）；null = 没标 */
+  /** 用户来源编码（自然用户 / 投流用户）；null = 没标 */
   source: string | null;
 }
 
@@ -840,7 +840,7 @@ export const deletePoolAccount = async (id: string, userName: string) => {
   await adminPost(`/api/account-pool/${encodeURIComponent(id)}/delete`, {}, userName);
 };
 
-/** 设置账号类型（管理员）：自然用户 / 投流用户；传 null 表示清除 */
+/** 设置用户来源（管理员）：自然用户 / 投流用户；传 null 表示清除 */
 export const setAccountSource = async (id: string, source: string | null, userName: string) => {
   await adminPost(`/api/account-pool/${encodeURIComponent(id)}/source`, { source }, userName);
 };

@@ -12,9 +12,9 @@ const account = (over: Partial<PoolAccount> = {}): PoolAccount => ({
 
 type Item = { code: string; name: string; group?: string; status?: string };
 
-/** 身份选项只来自参数配置「账号身份」这个类型下的配置项 */
+/** 身份选项只来自参数配置「用户类型」这个类型下的配置项 */
 const identityConfig = (canWrite: boolean, items: Item[], code = "account_identity") => ({
-  type: { id: 9, name: "账号身份", code, remark: "", status: "normal", item_count: items.length, updated_at: "2026-11-24T00:00:00Z", updated_by: null },
+  type: { id: 9, name: "用户类型", code, remark: "", status: "normal", item_count: items.length, updated_at: "2026-11-24T00:00:00Z", updated_by: null },
   items: {
     total: items.length, page: 1, page_size: 100, can_write: canWrite,
     rows: items.map((i, n) => ({ id: n + 1, name: i.name, code: i.code, value: i.code, label: "", group_name: i.group ?? "", sort: n, remark: "", status: i.status ?? "normal", updated_at: "2026-11-24T00:00:00Z", updated_by: null })),
@@ -56,7 +56,7 @@ test("总览按身份汇总账号数，每个身份能点进去", async () => {
   expect(within(row).getByText("自然用户")).toBeInTheDocument();
   expect(within(row).getAllByText("2").length).toBeGreaterThan(0);
   expect(screen.getByRole("link", { name: "普通用户" })).toHaveAttribute("href", "#/configs/accounts/ad_normal_user");
-  expect(screen.getByRole("link", { name: "不区分身份" })).toHaveAttribute("href", "#/configs/accounts/none");
+  expect(screen.getByRole("link", { name: "不区分用户类型" })).toHaveAttribute("href", "#/configs/accounts/none");
 });
 
 test("总览：账号上的身份已被配置删除时仍能看到", async () => {
@@ -132,7 +132,7 @@ test("管理员给账号加身份：提交账号的全部身份", async () => {
   const user = userEvent.setup();
   render(<AccountsPage identity="voice_host" />);
   await screen.findByText("guild-1@x.invalid");
-  await user.click(screen.getByRole("combobox", { name: /的身份/ }));
+  await user.click(screen.getByRole("combobox", { name: /的用户类型/ }));
   await user.click(await screen.findByText("语聊用户（voice_user）"));
   // 多选：提交的是账号的全部身份，不是只有新选的那个
   await waitFor(() => expect(lastBody("/identities")).toEqual({ identities: ["voice_host", "voice_user"] }));
@@ -152,8 +152,8 @@ test("一个账号有多个身份：在每个身份下都能看到，汇总里�
   const guild = screen.getByRole("link", { name: "语聊公会长" }).closest("tr")!;
   expect(within(host).getAllByText("1").length).toBeGreaterThan(0);
   expect(within(guild).getAllByText("1").length).toBeGreaterThan(0);
-  // 有身份的账号不会再算进「不区分身份」
-  expect(within(screen.getByRole("link", { name: "不区分身份" }).closest("tr")!).queryByText("1")).not.toBeInTheDocument();
+  // 有身份的账号不会再算进「不区分用户类型」
+  expect(within(screen.getByRole("link", { name: "不区分用户类型" }).closest("tr")!).queryByText("1")).not.toBeInTheDocument();
 });
 
 test("新增账号时可以一次选多个身份", async () => {
@@ -163,7 +163,7 @@ test("新增账号时可以一次选多个身份", async () => {
   await user.click(await screen.findByRole("button", { name: "新增账号" }));
   await user.type(await screen.findByLabelText("账号"), "hg@x.invalid");
   await user.type(screen.getByLabelText("密码"), "pw-1");
-  await user.click(screen.getByRole("combobox", { name: "新账号的身份" }));
+  await user.click(screen.getByRole("combobox", { name: "新账号的用户类型" }));
   await user.click(await screen.findByText("语聊公会长（voice_guild_leader）"));
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
   await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "hg@x.invalid", password: "pw-1", identities: ["voice_host", "voice_guild_leader"], source: null }));
@@ -181,32 +181,32 @@ test("用户名不能重复：已有同名账号时提示并且不提交", async
   expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 });
 
-test("账号类型：自然用户和投流用户可以单独选，和身份是两回事", async () => {
+test("用户来源：自然用户和投流用户可以单独选，和用户类型是两回事", async () => {
   route(true, [{ code: "normal_user", name: "普通用户" }], [account({ identities: ["normal_user"] })]);
   const user = userEvent.setup();
   render(<AccountsPage identity="normal_user" />);
   await screen.findByText("guild-1@x.invalid");
-  await user.click(screen.getByRole("combobox", { name: /的类型/ }));
+  await user.click(screen.getByRole("combobox", { name: /的用户来源/ }));
   await user.click(await screen.findByText("投流用户"));
   await waitFor(() => expect(lastBody("/source")).toEqual({ source: "ad" }));
   // 选了类型不会动身份
   expect(lastBody("/identities")).toBeUndefined();
 });
 
-test("新增账号时可以直接选类型", async () => {
+test("新增账号时可以直接选用户来源", async () => {
   route(true, [{ code: "normal_user", name: "普通用户" }], []);
   const user = userEvent.setup();
   render(<AccountsPage identity="normal_user" />);
   await user.click(await screen.findByRole("button", { name: "新增账号" }));
   await user.type(await screen.findByLabelText("账号"), "ad1@x.invalid");
   await user.type(screen.getByLabelText("密码"), "pw-1");
-  await user.click(screen.getByRole("combobox", { name: "新账号的类型" }));
+  await user.click(screen.getByRole("combobox", { name: "新账号的用户来源" }));
   await user.click(await screen.findByText("投流用户"));
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
   await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "ad1@x.invalid", password: "pw-1", identities: ["normal_user"], source: "ad" }));
 });
 
-test("总览显示每个身份下各类型的账号数", async () => {
+test("总览显示每个用户类型下各来源的账号数", async () => {
   route(false, [{ code: "normal_user", name: "普通用户" }], [
     account({ id: "a", identities: ["normal_user"], source: "ad" }),
     account({ id: "b", identities: ["normal_user"], source: "ad" }),
@@ -215,5 +215,5 @@ test("总览显示每个身份下各类型的账号数", async () => {
   ]);
   render(<AccountsPage />);
   const row = (await screen.findByRole("link", { name: "普通用户" })).closest("tr")!;
-  expect(within(row).getByText("自然用户 1 · 投流用户 2 · 未标类型 1")).toBeInTheDocument();
+  expect(within(row).getByText("自然用户 1 · 投流用户 2 · 未标来源 1")).toBeInTheDocument();
 });

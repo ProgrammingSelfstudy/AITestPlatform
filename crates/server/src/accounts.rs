@@ -96,7 +96,7 @@ pub struct NewAccount {
     pub nickname: String,
     pub tags: Vec<String>,
     pub device_serial: Option<String>,
-    /// 身份编码（参数配置「账号身份」里的配置项编码），可以有多个；空 = 不区分身份
+    /// 身份编码（参数配置「用户类型」里的配置项编码），可以有多个；空 = 不区分身份
     pub identities: Vec<String>,
 }
 
@@ -123,7 +123,7 @@ pub enum ImportError {
     MixedEnv(usize),
     #[error("第 {0} 项的用户名或密码为空")]
     EmptyCredentials(usize),
-    #[error("第 {0} 项的身份不在参数配置「账号身份」里，请先在参数配置里添加这个身份")]
+    #[error("第 {0} 项的用户类型不在参数配置「用户类型」里，请先在参数配置里添加这个用户类型")]
     UnknownIdentity(usize),
     #[error("导入账号时写入数据库失败")]
     Database,
@@ -247,7 +247,7 @@ pub async fn import_accounts(
     Ok(hashes.len())
 }
 
-/// 身份编码是否存在于参数配置「账号身份」里（类型和配置项都要是启用状态）。
+/// 身份编码是否存在于参数配置「用户类型」里（类型和配置项都要是启用状态）。
 pub(crate) async fn identity_exists(conn: &mut PgConnection, code: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "select exists(select 1 from config_items i join config_types t on t.id = i.type_id

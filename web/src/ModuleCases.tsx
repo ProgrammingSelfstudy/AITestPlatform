@@ -158,7 +158,7 @@ function CaseEditorDialog({
     write.setError(null);
   }, [open, editing]);
 
-  // 身份下拉的选项只来自参数配置「账号身份」；读不到就不给选，不影响其他字段
+  // 身份下拉的选项只来自参数配置「用户类型」；读不到就不给选，不影响其他字段
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
@@ -259,14 +259,14 @@ function CaseEditorDialog({
           </label>
         </div>
         <label>
-          <div className="mod-field-meta">账号身份（可选；选了就只用该身份的测试账号，选项在参数配置「账号身份」里维护）</div>
+          <div className="mod-field-meta">用户类型（可选；选了就只用带有该用户类型的测试账号，选项在参数配置「用户类型」里维护）</div>
           <Select<string>
-            aria-label="账号身份"
+            aria-label="用户类型"
             style={{ width: "100%" }}
             value={identity}
             allowClear
             disabled={write.busy}
-            placeholder={identities.length === 0 ? "还没有配置账号身份" : "不限身份"}
+            placeholder={identities.length === 0 ? "还没有配置用户类型" : "不限用户类型"}
             onChange={(v) => { setIdentity(v); setDirty(true); }}
             options={[
               ...identities.map((i) => ({ value: i.code, label: `${i.name}（${i.code}）` })),

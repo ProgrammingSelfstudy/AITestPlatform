@@ -60,7 +60,7 @@ const BREADCRUMB: Record<Route["page"], string> = {
   configs: "参数配置",
   config: "配置详情",
   accounts: "账号",
-  account_identity: "身份下的账号",
+  account_identity: "用户类型下的账号",
   module: "模块详情",
   task: "任务详情",
   run: "运行详情",

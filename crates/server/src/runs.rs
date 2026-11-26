@@ -219,7 +219,7 @@ pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &
             problems.push(format!("{code} 还没有通过复核和人工确认（当前：{review}）"));
             continue;
         }
-        // 用例指定了账号身份：账号池里至少要有一个这个身份的账号，否则永远领不到，不如创建时就说清楚
+        // 用例指定了用户类型：账号池里至少要有一个这个身份的账号，否则永远领不到，不如创建时就说清楚
         let account_identity: Option<String> = r.get("account_identity");
         if let Some(identity) = &account_identity {
             let has: bool = sqlx::query_scalar("select exists(select 1 from test_accounts where project_id = $1 and $2 = any(identities))")

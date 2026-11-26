@@ -445,16 +445,16 @@ pub(crate) async fn api_update_item(State(state): State<ApiState>, headers: Head
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 「账号身份」类型下的身份还被账号或用例用着时，不允许删除或停用，否则账号和用例会悬空、永远领不到号。
+/// 「用户类型」下的选项还被账号或用例用着时，不允许删除或停用，否则账号和用例会悬空、永远领不到号。
 async fn guard_identity_in_use(state: &ApiState, type_code: &str, item_code: &str) -> Result<(), ApiError> {
     if type_code == "account_source" {
         let accounts: i64 = sqlx::query_scalar("select count(*) from test_accounts where source = $1")
             .bind(item_code)
             .fetch_one(state.app.pool())
             .await
-            .map_err(|e| internal("查询账号类型引用失败", e))?;
+            .map_err(|e| internal("查询用户来源引用失败", e))?;
         if accounts > 0 {
-            return Err((StatusCode::CONFLICT, format!("这个类型还被 {accounts} 个账号使用，请先改掉它们再删除或停用")));
+            return Err((StatusCode::CONFLICT, format!("这个用户来源还被 {accounts} 个账号使用，请先改掉它们再删除或停用")));
         }
         return Ok(());
     }
@@ -469,7 +469,7 @@ async fn guard_identity_in_use(state: &ApiState, type_code: &str, item_code: &st
     .await
     .map_err(|e| internal("查询身份引用失败", e))?;
     if accounts > 0 || cases > 0 {
-        return Err((StatusCode::CONFLICT, format!("这个身份还被 {accounts} 个账号、{cases} 条用例使用，请先改掉它们再删除或停用")));
+        return Err((StatusCode::CONFLICT, format!("这个用户类型还被 {accounts} 个账号、{cases} 条用例使用，请先改掉它们再删除或停用")));
     }
     Ok(())
 }

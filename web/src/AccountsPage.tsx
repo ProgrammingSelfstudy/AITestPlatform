@@ -15,7 +15,7 @@ const STATUS_TEXT: Record<PoolAccount["status"], { text: string; color: string }
   quarantined: { text: "已隔离", color: "red" },
 };
 
-/** 路由里「没选身份」的账号用这个占位 */
+/** 路由里「没选用户类型」的账号用这个占位 */
 export const NO_IDENTITY = "none";
 
 interface Loaded {
@@ -44,7 +44,7 @@ function useAccountData() {
 }
 
 /**
- * 参数配置 → 账号。没有 identity：按身份汇总，点身份进去；有 identity：该身份下的账号列表，可新增、改密码、删除、换身份。
+ * 参数配置 → 账号。没有 identity：按用户类型汇总，点用户类型进去；有 identity：带有该用户类型的账号列表，可新增、改密码、删除、改用户类型和用户来源。
  * 用户名明文显示；密码只写不回显（只显示「已配置」），只有管理员能改。
  */
 export default function AccountsPage({ identity }: { identity?: string }) {
@@ -57,28 +57,28 @@ type PageState = ReturnType<typeof useAccountData>;
 function Overview({ data, error, reload }: PageState) {
   const rows = useMemo(() => {
     if (!data) return [];
-    // 一个账号可以有多个身份，每个身份下都会数到它；没有身份的归「不区分身份」
+    // 一个账号可以有多个用户类型，每个类型下都会数到它；没有用户类型的归「不区分用户类型」
     const count = (id: string | null) => data.accounts.filter((a) => (id === null ? a.identities.length === 0 : a.identities.includes(id)));
     const known = new Set(data.identities.map((i) => i.code));
     const line = (code: string, name: string, group: string, orphan = false) => {
       const list = count(code === NO_IDENTITY ? null : code);
       const bySource = data.sources.map((s) => ({ name: s.name, n: list.filter((a) => a.source === s.code).length })).filter((s) => s.n > 0);
       const unmarked = list.filter((a) => !a.source || !data.sources.some((s) => s.code === a.source)).length;
-      return { code, name: orphan ? `${name}（已不在配置里）` : name, group, mix: [...bySource.map((s) => `${s.name} ${s.n}`), ...(unmarked > 0 ? [`未标类型 ${unmarked}`] : [])].join(" · "), total: list.length, idle: list.filter((a) => a.status === "idle").length, busy: list.filter((a) => a.status === "leased").length };
+      return { code, name: orphan ? `${name}（已不在配置里）` : name, group, mix: [...bySource.map((s) => `${s.name} ${s.n}`), ...(unmarked > 0 ? [`未标来源 ${unmarked}`] : [])].join(" · "), total: list.length, idle: list.filter((a) => a.status === "idle").length, busy: list.filter((a) => a.status === "leased").length };
     };
     return [
       ...data.identities.map((i) => line(i.code, i.name, i.group)),
-      // 账号上已有的身份被停用或删除后仍要看得见
+      // 账号上已有的用户类型被停用或删除后仍要看得见
       ...[...new Set(data.accounts.flatMap((a) => a.identities).filter((v) => !known.has(v)))].map((code) => line(code, code, "", true)),
-      line(NO_IDENTITY, "不区分身份", ""),
+      line(NO_IDENTITY, "不区分用户类型", ""),
     ];
   }, [data]);
 
   const columns: TableColumnsType<(typeof rows)[number]> = [
     { title: "分组", dataIndex: "group", width: 140, render: (v: string) => v || "—" },
-    { title: "身份", dataIndex: "name", render: (name: string, row) => <a href={`#/configs/accounts/${row.code}`}>{name}</a> },
+    { title: "用户类型", dataIndex: "name", render: (name: string, row) => <a href={`#/configs/accounts/${row.code}`}>{name}</a> },
     { title: "账号数", dataIndex: "total", width: 100 },
-    { title: "类型分布", dataIndex: "mix", render: (v: string) => v || "—" },
+    { title: "来源分布", dataIndex: "mix", render: (v: string) => v || "—" },
     { title: "空闲", dataIndex: "idle", width: 100 },
     { title: "使用中", dataIndex: "busy", width: 100 },
     { title: "", width: 100, render: (_: unknown, row) => <a href={`#/configs/accounts/${row.code}`}>进入</a> },
@@ -90,8 +90,8 @@ function Overview({ data, error, reload }: PageState) {
         type="info"
         showIcon
         style={{ marginBottom: 12 }}
-        message="按身份管理账号：点身份进去，可以给这个身份新增很多个账号。一个账号可以有多个身份（如主播兼公会长），在多个身份下都会看到它。用例选了身份，就只会领到身份里带有它的账号。密码只写不回显。"
-        action={<Button size="small" href="#/configs/account_identity">去维护身份</Button>}
+        message="按用户类型管理账号：点用户类型进去，可以新增很多个账号。一个账号可以有多个用户类型（如语聊主播兼语聊公会长），在每个类型下都会看到它；用户来源（自然用户 / 投流用户）另外单独选。用例选了用户类型，就只会领到带有它的账号。密码只写不回显。"
+        action={<Button size="small" href="#/configs/account_identity">去维护用户类型</Button>}
       />
       {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />}
       <div style={{ marginBottom: 12 }}><Button onClick={reload}>刷新</Button></div>
@@ -111,11 +111,11 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
   const isNone = identity === NO_IDENTITY;
   const canWrite = data?.canWrite ?? false;
   const option = data?.identities.find((i) => i.code === identity);
-  const title = isNone ? "不区分身份" : option ? option.name : `${identity}（已不在配置里）`;
+  const title = isNone ? "不区分用户类型" : option ? option.name : `${identity}（已不在配置里）`;
   const accounts = (data?.accounts ?? []).filter((a) => (isNone ? a.identities.length === 0 : a.identities.includes(identity)));
   const identityOptions = (current: string[]) => [
     ...(data?.identities ?? []).map((i) => ({ value: i.code, label: `${i.name}（${i.code}）` })),
-    // 账号上已有的身份被停用或删除后仍要看得见，不能悄悄消失
+    // 账号上已有的用户类型被停用或删除后仍要看得见，不能悄悄消失
     ...current.filter((c) => !data?.identities.some((i) => i.code === c)).map((c) => ({ value: c, label: `${c}（已不在配置里）` })),
   ];
 
@@ -164,16 +164,16 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
       ),
     },
     {
-      title: "类型",
+      title: "用户来源",
       width: 170,
       render: (_: unknown, row) => gate(
         <Select<string>
-          aria-label={`账号 ${row.username ?? ""} 的类型`}
+          aria-label={`账号 ${row.username ?? ""} 的用户来源`}
           style={{ width: 130 }}
           value={row.source ?? undefined}
           allowClear
           disabled={!canWrite || busy === row.id}
-          placeholder="没标类型"
+          placeholder="没标来源"
           onChange={(v) => void run(row.id, () => setAccountSource(row.id, v ?? null, userName))}
           options={[
             ...(data?.sources ?? []).map((s) => ({ value: s.code, label: s.name })),
@@ -184,16 +184,16 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
     },
     { title: "状态", dataIndex: "status", width: 100, render: (s: PoolAccount["status"]) => <Tag color={STATUS_TEXT[s]?.color}>{STATUS_TEXT[s]?.text ?? s}</Tag> },
     {
-      title: "身份（可多个）",
+      title: "用户类型（可多个）",
       width: 320,
       render: (_: unknown, row) => gate(
         <Select<string[]>
           mode="multiple"
-          aria-label={`账号 ${row.username ?? ""} 的身份`}
+          aria-label={`账号 ${row.username ?? ""} 的用户类型`}
           style={{ width: 280 }}
           value={row.identities}
           disabled={!canWrite || busy === row.id}
-          placeholder="不区分身份"
+          placeholder="不区分用户类型"
           onChange={(v) => void run(row.id, () => setAccountIdentities(row.id, v, userName))}
           options={identityOptions(row.identities)}
         />,
@@ -203,7 +203,7 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
       title: "操作",
       width: 90,
       render: (_: unknown, row) => gate(
-        <Popconfirm title="删除这个账号？" description="使用中或有使用记录的账号删不掉，可以把身份清空。" okText="删除" cancelText="取消" disabled={!canWrite} onConfirm={() => void run(row.id, () => deletePoolAccount(row.id, userName))}>
+        <Popconfirm title="删除这个账号？" description="使用中或有使用记录的账号删不掉，可以把用户类型清空。" okText="删除" cancelText="取消" disabled={!canWrite} onConfirm={() => void run(row.id, () => deletePoolAccount(row.id, userName))}>
           <Button size="small" danger disabled={!canWrite || busy === row.id} aria-label={`删除 ${row.username ?? "账号"}`}>删除</Button>
         </Popconfirm>,
       ),
@@ -220,14 +220,14 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
         {gate(<Button type="primary" disabled={!canWrite} onClick={() => { addForm.setFieldsValue({ identities: isNone ? [] : [identity] }); setAdding(true); }}>新增账号</Button>)}
         <Button onClick={reload}>刷新</Button>
       </Space>
-      <Table<PoolAccount> rowKey="id" size="middle" loading={data === null && !error} dataSource={accounts} columns={columns} pagination={{ pageSize: 20, hideOnSinglePage: true }} locale={{ emptyText: "这个身份下还没有账号，点「新增账号」添加" }} />
+      <Table<PoolAccount> rowKey="id" size="middle" loading={data === null && !error} dataSource={accounts} columns={columns} pagination={{ pageSize: 20, hideOnSinglePage: true }} locale={{ emptyText: "这个用户类型下还没有账号，点「新增账号」添加" }} />
 
       <Modal title={`新增账号（${title}）`} open={adding} okText="保存" cancelText="取消" confirmLoading={busy === "add"} onOk={() => void submitAdd()} onCancel={() => { setAdding(false); addForm.resetFields(); }} destroyOnHidden>
         <Form form={addForm} layout="vertical" autoComplete="off">
           <Form.Item name="username" label="账号" rules={[{ required: true, whitespace: true, message: "请填写账号" }, { max: 200, message: "不超过 200 个字符" }, { validator: (_, value: string | undefined) => (value && data?.accounts.some((x) => x.username === value.trim()) ? Promise.reject(new Error("这个账号已经存在，用户名不能重复")) : Promise.resolve()) }]}><Input autoComplete="off" /></Form.Item>
           <Form.Item name="password" label="密码" extra="密码只写不回显，保存后页面不会再显示。" rules={[{ required: true, whitespace: true, message: "请填写密码" }, { max: 200, message: "不超过 200 个字符" }]}><Input.Password autoComplete="new-password" /></Form.Item>
-          <Form.Item name="source" label="类型" extra="自然用户或投流用户，和身份是两回事。"><Select<string> allowClear aria-label="新账号的类型" placeholder="没标类型" options={(data?.sources ?? []).map((s) => ({ value: s.code, label: s.name }))} /></Form.Item>
-          <Form.Item name="identities" label="身份（可多选）" extra="一个账号可以同时有多个身份，比如主播兼公会长。"><Select<string[]> mode="multiple" aria-label="新账号的身份" placeholder="不区分身份" options={identityOptions([])} /></Form.Item>
+          <Form.Item name="source" label="用户来源" extra="自然用户或投流用户，和用户类型是两回事。"><Select<string> allowClear aria-label="新账号的用户来源" placeholder="没标来源" options={(data?.sources ?? []).map((s) => ({ value: s.code, label: s.name }))} /></Form.Item>
+          <Form.Item name="identities" label="用户类型（可多选）" extra="一个账号可以同时有多个用户类型，比如语聊主播兼语聊公会长。"><Select<string[]> mode="multiple" aria-label="新账号的用户类型" placeholder="不区分用户类型" options={identityOptions([])} /></Form.Item>
         </Form>
       </Modal>
 
