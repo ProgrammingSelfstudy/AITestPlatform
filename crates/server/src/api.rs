@@ -250,7 +250,8 @@ fn find_model<'a>(role: &'a RoleConfig, name: &str) -> Option<&'a protocol::Role
 /// 目前节点真正能跑的来源组合；还没有运行器的来源不让进配置，免得页面上能选、实际跑不了。
 fn source_supported(role: &RoleConfig) -> bool {
     match role.slot {
-        RoleSlot::Executor => role.source == ModelSource::CodexExec,
+        // 执行员：Codex 已接通；Gemini（agy）的执行器还在验证，先允许配置，节点没接好之前领到任务会如实报「还没有实现」
+        RoleSlot::Executor => matches!(role.source, ModelSource::CodexExec | ModelSource::Agy),
         RoleSlot::Judge => matches!(role.source, ModelSource::ClaudeCli | ModelSource::Agy),
         // 要看 UI 截图：Claude（stream-json 图片输入）和 Codex（-i）都实测能看图；agy 的图片输入还没验证，先不开放
         RoleSlot::CaseWriter | RoleSlot::UiReview => matches!(role.source, ModelSource::ClaudeCli | ModelSource::CodexExec),

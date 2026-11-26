@@ -182,6 +182,35 @@ pub fn render(text: &str, data: &Value) -> String {
     out
 }
 
+/// 邮箱登录前置：需要账号的用例，执行员先**退出手机上已有的登录**，再用本次租到的账号走邮箱登录，然后才做用例自己的步骤。
+///
+/// 账号密码只写占位符 `{{account.username}}` / `{{account.password}}`，由工具层在运行时注入，模型和日志里都看不到明文。
+/// 原用例里「已登录账号…」之类的前置条件改成由这几步完成，免得执行员以为已经登录而跳过。
+pub fn with_email_login(case: &CaseSpec) -> CaseSpec {
+    // 登录模块自己的用例（编号 LOGIN- 开头）步骤里已经含登录，不再重复前置
+    if case.code.starts_with("LOGIN-") {
+        return case.clone();
+    }
+    let login_steps = [
+        "先判断手机现在是不是已经登录了某个账号（能进入首页或「Mine」页并看到个人信息，就是已登录）。如果已登录，**必须先退出登录**：进入「Mine」页，打开设置（Settings），点击退出登录（Log out）并确认，回到登录页。不能沿用手机上原来的账号。",
+        "在登录页点击「Email Login」。如果弹出「User agreement and privacy policy」，点击「I agree」。",
+        "在「Enter your email」输入框输入 {{account.username}}。",
+        "在「Password」输入框输入 {{account.password}}。",
+        "点击「Login」，等待进入首页。登录失败就如实报告失败原因，不要换别的账号。",
+        "确认已登录成功（进入首页，「Mine」页显示的是已登录状态），然后再继续下面用例自己的步骤。",
+    ];
+    let mut c = case.clone();
+    c.preconditions = std::iter::once("手机上当前登录的是哪个账号不确定：必须先按步骤 1~6 退出已有登录，再用本次分配的账号 {{account.username}} 邮箱登录。".to_string())
+        .chain(case.preconditions.iter().map(|x| if x.contains("登录") { format!("{x}（登录由开头的登录步骤完成）") } else { x.clone() }))
+        .collect();
+    c.steps = login_steps.iter().map(|x| x.to_string()).chain(case.steps.iter().cloned()).collect();
+    c
+}
+
+/// 加了登录前置后，执行预算要跟着放大：多出的步数和时间。
+pub const LOGIN_EXTRA_STEPS: u32 = 24;
+pub const LOGIN_EXTRA_SECS: u32 = 600;
+
 /// 把用例渲染成任务。`hints` 用 [`device_hints`] 生成。
 pub fn build_task_prompt(case: &CaseSpec, k: &AppKnowledge, hints: &str) -> String {
     let mut p = String::new();
@@ -325,5 +354,31 @@ mod tests {
         assert!(oppo.contains("720×1604") && oppo.contains("(295, 1443)") && oppo.contains("y≈1347"), "第二台的 More 在 1443：{oppo}");
         assert!(oppo.contains("已按本机调整了 -84px"));
         assert!(oppo.contains("(668, 1005)"), "不是底部锚定的位置不能平移");
+    }
+
+    #[test]
+    fn 邮箱登录前置_先退出再登录_账号只写占位符() {
+        let case = CaseSpec {
+            code: "C".into(), title: "t".into(),
+            preconditions: vec!["已使用公会长账号 {{account.username}} 登录，当前位于数据中心页面。".into(), "房间号已知。".into()],
+            steps: vec!["点击今日".into()], expected: vec![], data: serde_json::json!({}),
+        };
+        let c = with_email_login(&case);
+        assert_eq!(c.steps.len(), 7, "6 步登录 + 原来的 1 步");
+        assert!(c.steps[0].contains("必须先退出登录"));
+        assert!(c.steps[1].contains("Email Login") && c.steps[1].contains("I agree") && c.steps[2].contains("{{account.username}}") && c.steps[3].contains("{{account.password}}"));
+        assert_eq!(c.steps[6], "点击今日", "用例自己的步骤原样排在最后");
+        assert!(c.preconditions[0].contains("必须先按步骤 1~6"));
+        assert!(c.preconditions[1].contains("登录由开头的登录步骤完成"), "提到登录的前置条件改成由前面步骤完成");
+        assert_eq!(c.preconditions[2], "房间号已知。", "其它前置条件不动");
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("pw-") && text.matches("{{account.password}}").count() == 1);
+        assert_eq!(case.steps.len(), 1, "不改原用例");
+    }
+
+    #[test]
+    fn 登录模块自己的用例不再重复前置登录() {
+        let case = CaseSpec { code: "LOGIN-01".into(), title: "t".into(), preconditions: vec![], steps: vec!["点击「Email Login」".into()], expected: vec![], data: serde_json::json!({}) };
+        assert_eq!(with_email_login(&case), case);
     }
 }

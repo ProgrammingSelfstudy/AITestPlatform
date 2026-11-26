@@ -264,6 +264,16 @@ impl RealExecutor {
         let send = Arc::new(send);
         let Some((bottom_shift, secrets)) = self.setup(&a, &rep, &*send).await else { return };
 
+        // 通用模式的前置准备不处理登录：领到账号的用例，让执行员先退出手机上已有的登录，再用邮箱登录本次的账号
+        let login_first = c.setup_mode == SetupMode::Generic && !secrets.is_empty();
+        let case = if login_first { agent::prompts::with_email_login(&a.case) } else { a.case.clone() };
+        let mut limits = a.limits.clone();
+        if login_first {
+            limits.max_steps += agent::prompts::LOGIN_EXTRA_STEPS;
+            limits.timeout_s += agent::prompts::LOGIN_EXTRA_SECS;
+            rep.log("info", "通用模式：执行前先退出已有登录，再用邮箱登录本次账号".into());
+        }
+
         // 2. 执行员
         // 明文不放进 MCP 的环境变量（会经命令行参数出现在进程列表里），写 0600 文件，MCP 读完即删
         let secrets_file = match write_secrets_file(&c.runs_dir, a.run_id, &secrets) {
@@ -283,7 +293,7 @@ impl RealExecutor {
                 ("HAFA_SERIAL".into(), serial.clone()),
                 ("HAFA_RUN_DIR".into(), run_dir.to_string_lossy().into_owned()),
                 ("HAFA_CASE_ID".into(), a.case.code.clone()),
-                ("HAFA_MAX_STEPS".into(), a.limits.max_steps.to_string()),
+                ("HAFA_MAX_STEPS".into(), limits.max_steps.to_string()),
                 ("HAFA_MODEL".into(), a.executor.model.clone().unwrap_or_default()),
                 ("HAFA_APP_PACKAGE".into(), c.package.clone()),
                 ("HAFA_APP_ACTIVITY".into(), c.activity.clone()),
@@ -292,15 +302,17 @@ impl RealExecutor {
         };
         let mut o = CodexOpts::new(mcp, DEVICE_TOOLS.iter().map(|t| t.to_string()).collect());
         o.model = a.executor.model.clone();
+        // 续跑 / 重启会重新拉起设备服务，脱敏清单（读完即删）要能补回来
+        o.secrets_json = (!secrets.is_empty()).then(|| serde_json::to_string(&secrets).expect("可序列化"));
         o.reasoning_effort = a.executor.effort.clone();
-        o.timeout = Duration::from_secs(u64::from(a.limits.timeout_s));
+        o.timeout = Duration::from_secs(u64::from(limits.timeout_s));
         let know = AppKnowledge { info: c.app_info.clone(), verified: vec![] };
         let hints = if c.hafa_hints {
             device_hints(c.screen.0, c.screen.1, bottom_shift)
         } else {
             generic_device_hints(c.screen.0, c.screen.1, bottom_shift)
         };
-        let prompt = build_task_prompt(&a.case, &know, &hints);
+        let prompt = build_task_prompt(&case, &know, &hints);
         let warnings = rep.clone();
         let upload = {
             let (dir, rep, base, token, send) = (run_dir.clone(), rep.clone(), c.platform_http.clone(), c.node_token.clone(), send.clone());

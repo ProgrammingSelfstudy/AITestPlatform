@@ -201,3 +201,63 @@ test("可以连续新建多个角色，每个都显示在列表里（比如执�
   expect(screen.getAllByText("未命名新角色")).toHaveLength(2);
   expect(screen.queryByText("继续编辑新建角色")).toBeNull();
 });
+
+/** 应用检查结果：codex 已检查并带模型，agy 没检查过 */
+function serveWithModels(roles: RoleView[]) {
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    if (init?.method === "POST") return new Response(null, { status: 202 });
+    if (path === "/api/nodes") return Response.json(nodes);
+    if (path === `/api/nodes/${NODE}/roles`) return Response.json({ online: true, roles, mine: nameOf(init) === OWNER, name_problem: null });
+    if (path === `/api/nodes/${NODE}/apps`) {
+      return Response.json({
+        online: true, mine: nameOf(init) === OWNER ? true : null, name_problem: null,
+        apps: [
+          { source: "codex_exec", scanned: true, installed: true, login: "ok", models: [
+            { id: "gpt-6.2-sol", display: "GPT 6.2 Sol", efforts: ["low", "high", "max"], default_effort: "max" },
+            { id: "gpt-6.2-astra", display: "GPT 6.2 Astra", efforts: ["low", "max"], default_effort: "max" },
+          ] },
+          { source: "claude_cli", scanned: false },
+          { source: "agy", scanned: false },
+          { source: "deepseek", scanned: false },
+        ],
+      });
+    }
+    return new Response("没有这个接口", { status: 404 });
+  });
+}
+
+test("模型名是下拉：选项来自本机检测到的模型，选中带推理档位的模型会自动填档位", { timeout: 20000 }, async () => {
+  serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
+  const user = await openPage();
+  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  const box = await screen.findByRole("combobox", { name: "模型名称" });
+  await user.clear(box);
+  await user.click(box);
+  expect(await screen.findByText("gpt-6.2-sol（GPT 6.2 Sol）")).toBeInTheDocument();
+  expect(screen.getByText("gpt-6.2-astra（GPT 6.2 Astra）")).toBeInTheDocument();
+  await user.click(screen.getByText("gpt-6.2-sol（GPT 6.2 Sol）"));
+  expect((box as HTMLInputElement).value).toBe("gpt-6.2-sol");
+  // 原来这行没有档位，选中后自动带上该模型的档位
+  const tags = await screen.findAllByRole("combobox", { name: "推理强度档位" });
+  await waitFor(() => expect(within(tags[0].closest(".ant-select") as HTMLElement).getByText("max")).toBeInTheDocument());
+});
+
+test("角色用的来源在节点上还没检查过，页面自动触发一次本机检查（只跑本地命令）", { timeout: 20000 }, async () => {
+  serveWithModels([role("a", "judge", "agy", "ok", null)]);
+  await openPage();
+  await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => init?.method === "POST" && String(input) === `/api/nodes/${NODE}/apps/agy/scan`)).toBe(true), { timeout: 8000 });
+});
+
+test("执行员也能选 Gemini（agy）作来源", { timeout: 20000 }, async () => {
+  serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
+  const user = await openPage();
+  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  await user.click(await screen.findByRole("combobox", { name: /模型来源/ }));
+  // antd 的下拉是虚拟列表，role=option 只有前几项；真正可见的选项用文字找
+  const geminiTexts = await screen.findAllByText(/Gemini（agy/);
+  const item = geminiTexts.map((el) => el.closest(".ant-select-item")).find((el): el is Element => el !== null);
+  expect(item, "来源下拉里有 Gemini").toBeTruthy();
+  // 执行员岗位下 Gemini 不再是灰的
+  expect(item).not.toHaveClass("ant-select-item-option-disabled");
+});

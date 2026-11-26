@@ -1,7 +1,9 @@
-import { Alert, Button, Empty, Form, Input, Modal, Segmented, Select, Skeleton } from "antd";
+import { Alert, AutoComplete, Button, Empty, Form, Input, Modal, Segmented, Select, Skeleton } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   checkNodeRole,
+  fetchNodeApps,
+  scanNodeApp,
   fetchNodeRoles,
   fetchNodes,
   initNodeRoles,
@@ -13,6 +15,7 @@ import {
   releaseNode,
   forceReleaseNode,
   claimNode,
+  type AppModel,
   type CheckStatus,
   type ModelRole,
   type NodeRoles,
@@ -92,7 +95,7 @@ function isAbnormalStatus(status: CheckStatus): boolean {
 function allowedSlotsForSource(source: string): ModelRole["slot"][] {
   if (source === "codex_exec") return ["executor", "case_writer", "planner", "ui_review"];
   if (source === "claude_cli") return ["judge", "case_writer", "planner", "ui_review"];
-  if (source === "agy") return ["judge", "planner"];
+  if (source === "agy") return ["executor", "judge", "planner"];
   return ["executor", "judge"];
 }
 
@@ -506,6 +509,34 @@ export default function RolesPage() {
   const watchedSource = Form.useWatch("source", form) ?? activeRoleForForm?.source ?? "codex_exec";
   const watchedModels = Form.useWatch("models", form);
   const watchedDefaultModel = Form.useWatch("defaultModel", form) ?? "";
+
+  // 各来源在本机检测到的模型：模型名做成下拉，不用手输。节点上还没检查过这个来源，就自动检查一次（只跑本地命令，不调模型、不花额度）
+  const [detectedModels, setDetectedModels] = useState<Record<string, AppModel[]>>({});
+  const autoScanned = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!selectedNodeId) return;
+    const controller = new AbortController();
+    const pull = async () => {
+      try {
+        const apps = await fetchNodeApps(selectedNodeId, trimmedName, controller.signal);
+        const next: Record<string, AppModel[]> = {};
+        for (const app of apps.apps) if (app.scanned && app.models && app.models.length > 0) next[app.source] = app.models;
+        setDetectedModels((cur) => (JSON.stringify(cur) === JSON.stringify(next) ? cur : next));
+        const key = `${selectedNodeId}\0${watchedSource}`;
+        const view = apps.apps.find((a) => a.source === watchedSource);
+        if (apps.online && apps.mine && view && !view.scanned && watchedSource !== "deepseek" && !autoScanned.current.has(key)) {
+          autoScanned.current.add(key);
+          scanNodeApp(selectedNodeId, watchedSource, trimmedName).catch(() => autoScanned.current.delete(key));
+        }
+      } catch {
+        /* 读不到就保留上次的下拉选项，不影响手输 */
+      }
+    };
+    void pull();
+    const timer = window.setInterval(() => void pull(), 3000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [selectedNodeId, trimmedName, watchedSource]);
+  const sourceModels = detectedModels[watchedSource] ?? [];
 
   // 操作失败的提示在页面顶部：用户常常已经滚到下面的编辑区，看不到就只看到「未保存」，所以出错时滚到提示处
   useEffect(() => {
@@ -1476,9 +1507,23 @@ export default function RolesPage() {
                                     name={[field.name, "model"]}
                                     rules={[{ required: true, whitespace: true, message: "请输入模型名" }]}
                                   >
-                                    <Input
+                                    <AutoComplete
                                       aria-label="模型名称"
-                                      placeholder="例如：gpt-5.4 或 claude-opus-4-6"
+                                      allowClear
+                                      placeholder={sourceModels.length > 0 ? "从下拉里选一个模型（也可以手输）" : "正在检测本机模型…也可以直接手输，例如 gpt-5.4 或 claude-opus-4-6"}
+                                      options={sourceModels.map((m) => ({ value: m.id, label: m.display && m.display !== m.id ? `${m.id}（${m.display}）` : m.id }))}
+                                      filterOption={(input, option) => String(option?.value ?? "").toLowerCase().includes(input.toLowerCase())}
+                                      onSelect={(value: string) => {
+                                        // 选中带推理档位的模型时，档位为空就自动带上
+                                        const picked = sourceModels.find((m) => m.id === value);
+                                        const rows = form.getFieldValue("models") ?? [];
+                                        const row = rows[field.name];
+                                        if (picked && row && (!row.efforts || row.efforts.length === 0) && picked.efforts.length > 0) {
+                                          const copy = rows.slice();
+                                          copy[field.name] = { ...row, model: value, efforts: [...picked.efforts] };
+                                          form.setFieldValue("models", copy);
+                                        }
+                                      }}
                                     />
                                   </Form.Item>
 

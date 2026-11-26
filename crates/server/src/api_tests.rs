@@ -636,6 +636,28 @@ async fn 测试用例岗位只允许能看图的来源() {
 }
 
 #[tokio::test]
+async fn 执行员岗位允许_codex_和_gemini_不允许_claude() {
+    let world = World::new().await;
+    let path = format!("/api/nodes/{}/roles", world.node);
+    let post = |roles: Value| {
+        let mut headers = review_headers(REVIEW_TOKEN);
+        headers.push(("x-user-name", USER_NAME));
+        let (app, path) = (world.app.clone(), path.clone());
+        async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
+    };
+    // Codex、Gemini（agy）能当执行员：校验通过，测试里节点离线所以 409
+    for source in ["codex_exec", "agy"] {
+        let (status, _, bytes) = post(json!([role_json("e", "executor", source, "m"), role_json("j", "judge", "claude_cli", "m")])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{source}：{}", text(&bytes));
+    }
+    // Claude 不能当执行员（它没有接设备工具）；deepseek 没有运行器
+    for source in ["claude_cli", "deepseek"] {
+        let (status, _, bytes) = post(json!([role_json("e", "executor", source, "m"), role_json("j", "judge", "agy", "m")])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{source}：{}", text(&bytes));
+    }
+}
+
+#[tokio::test]
 async fn 节点领取生成请求并回报_用例入库为草稿且不能执行() {
     let world = World::new().await;
     let node_headers = |node: Uuid| vec![("authorization", format!("Bearer {TOKEN}")), ("x-node-id", node.to_string())];

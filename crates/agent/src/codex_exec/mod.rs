@@ -41,6 +41,9 @@ pub struct CodexOpts {
     pub audit: bool,
     /// 传给 codex 的环境变量（已按白名单过滤）
     pub env: Vec<(String, String)>,
+    /// 脱敏清单的内容（JSON）。设备服务读完就删文件，续跑 / 重启会重新拉起它，
+    /// 所以每次启动 codex 之前由这里用内存里的内容把文件重新写一份（0600），执行结束后删掉。
+    pub secrets_json: Option<String>,
 }
 
 impl CodexOpts {
@@ -55,6 +58,36 @@ impl CodexOpts {
             timeout: Duration::from_secs(900),
             audit: true,
             env: command::filter_env(std::env::vars()),
+            secrets_json: None,
+        }
+    }
+
+    /// 脱敏清单文件路径（设备服务环境变量里指定的那个）。
+    fn secrets_path(&self) -> Option<PathBuf> {
+        self.mcp.env.iter().find(|(k, _)| k == command::SECRETS_ENV).map(|(_, v)| PathBuf::from(v))
+    }
+
+    /// 启动 codex 之前把脱敏清单文件补回来：设备服务读完即删，续跑 / 重启时文件已经没了。
+    fn refresh_secrets(&self) -> std::io::Result<()> {
+        let (Some(path), Some(json)) = (self.secrets_path(), &self.secrets_json) else { return Ok(()) };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+            f.write_all(json.as_bytes())?;
+        }
+        #[cfg(not(unix))]
+        std::fs::write(&path, json)?;
+        Ok(())
+    }
+
+    /// 执行结束后清掉可能还留着的脱敏清单（比如 codex 没来得及拉起设备服务）。
+    fn remove_secrets(&self) {
+        if let Some(path) = self.secrets_path() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -99,6 +132,10 @@ async fn terminate(child: &mut tokio::process::Child) {
 
 #[allow(clippy::too_many_arguments)]
 async fn one_pass(o: &CodexOpts, args: &[String], work: &Path, prompt: &str, s: &mut Summary, log: &mut Log, deadline: Instant) -> PassEnd {
+    if let Err(e) = o.refresh_secrets() {
+        s.error = Some(format!("写脱敏清单失败：{e}"));
+        return PassEnd::Done;
+    }
     let mut cmd = o.bin.command();
     cmd.args(args)
         .arg("-")
@@ -252,6 +289,7 @@ async fn invoke(o: &CodexOpts, spec: &Spec<'_>, work: &Path, prompt: &str, s: &m
             }
         }
     }
+    o.remove_secrets();
     s.wall_s = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 }
 
@@ -311,4 +349,38 @@ pub async fn run_executor(o: &CodexOpts, instructions: &str, prompt: &str, run_d
         s.quota_exhausted = true;
     }
     s
+}
+
+#[cfg(test)]
+mod secrets_tests {
+    use super::*;
+
+    #[test]
+    fn 脱敏清单被设备服务读完删掉后_续跑前能补回来_结束后清掉() {
+        let dir = std::env::temp_dir().join(format!("hafa-sec-{}", std::process::id()));
+        let path = dir.join(".secrets").join("run.json");
+        let mcp = DeviceMcp { command: "/bin/true".into(), env: vec![(command::SECRETS_ENV.to_string(), path.to_string_lossy().into_owned())] };
+        let mut o = CodexOpts::new(mcp, vec![]);
+        o.secrets_json = Some(r#"[["v","{{account.password}}"]]"#.to_string());
+
+        o.refresh_secrets().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"[["v","{{account.password}}"]]"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "只有本人可读");
+        }
+        // 设备服务读完就删
+        std::fs::remove_file(&path).unwrap();
+        // 续跑前再补一份
+        o.refresh_secrets().unwrap();
+        assert!(path.exists());
+        o.remove_secrets();
+        assert!(!path.exists(), "执行结束后不留明文");
+        // 没有清单内容时什么也不做
+        o.secrets_json = None;
+        o.refresh_secrets().unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
