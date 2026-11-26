@@ -261,3 +261,30 @@ test("执行员也能选 Gemini（agy）作来源", { timeout: 20000 }, async ()
   // 执行员岗位下 Gemini 不再是灰的
   expect(item).not.toHaveClass("ant-select-item-option-disabled");
 });
+
+test("默认模型下拉也列出本机检测到的模型：选一个还没在列表里的，自动加进模型列表", { timeout: 20000 }, async () => {
+  serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
+  const user = await openPage();
+  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  const box = await screen.findByRole("combobox", { name: "默认模型" });
+  await user.click(box);
+  // 角色列表里只有 m，检测到的两个也在下拉里
+  expect(await screen.findByText("gpt-6.2-sol（本机检测到，选中会加入模型列表）")).toBeInTheDocument();
+  await user.click(screen.getByText("gpt-6.2-astra（本机检测到，选中会加入模型列表）"));
+  // 模型列表里多了一行 gpt-6.2-astra，默认强度来自它的档位
+  await waitFor(() => expect(screen.getAllByRole("combobox", { name: "模型名称" })).toHaveLength(2));
+  const names = screen.getAllByRole("combobox", { name: "模型名称" }).map((el) => (el as HTMLInputElement).value);
+  expect(names).toEqual(["m", "gpt-6.2-astra"]);
+});
+
+test("一键加入本机检测到的全部模型", { timeout: 20000 }, async () => {
+  serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
+  const user = await openPage();
+  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  await user.click(await screen.findByRole("button", { name: /加入本机检测到的全部模型（2 个）/ }));
+  await waitFor(() => expect(screen.getAllByRole("combobox", { name: "模型名称" })).toHaveLength(3));
+  const names = screen.getAllByRole("combobox", { name: "模型名称" }).map((el) => (el as HTMLInputElement).value);
+  expect(names).toEqual(["m", "gpt-6.2-sol", "gpt-6.2-astra"]);
+  // 全加进来后按钮消失
+  expect(screen.queryByRole("button", { name: /加入本机检测到的全部模型/ })).toBeNull();
+});

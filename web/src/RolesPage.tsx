@@ -566,6 +566,15 @@ export default function RolesPage() {
     return names;
   }, [watchedModels]);
 
+  // 默认模型的下拉：角色模型列表里已有的 + 本机检测到的（还没加进列表的，选中后自动加入）
+  const defaultModelOptions = useMemo(() => {
+    const listed = availableModelNames.map((name) => ({ value: name, label: name }));
+    const extra = sourceModels
+      .filter((m) => !availableModelNames.includes(m.id))
+      .map((m) => ({ value: m.id, label: `${m.id}（本机检测到，选中会加入模型列表）` }));
+    return [...listed, ...extra];
+  }, [availableModelNames, sourceModels]);
+
   const defaultModelEfforts = useMemo(() => {
     const target = watchedDefaultModel.trim();
     const matched = (watchedModels ?? []).find((row) => (row?.model ?? "").trim() === target);
@@ -685,7 +694,15 @@ export default function RolesPage() {
   }
 
   function handleDefaultModelChange(nextModel: string) {
-    const rows = (form.getFieldValue("models") as ModelRowField[] | undefined) ?? [];
+    let rows = (form.getFieldValue("models") as ModelRowField[] | undefined) ?? [];
+    // 从本机检测到的模型里选了一个还没在模型列表里的：自动加进列表（顺便带上它的推理档位），不用先去手动添加
+    if (nextModel && !rows.some((row) => (row?.model ?? "").trim() === nextModel)) {
+      const picked = sourceModels.find((m) => m.id === nextModel);
+      const added: ModelRowField = { model: nextModel, efforts: picked ? [...picked.efforts] : [] };
+      const lastEmpty = rows.length > 0 && !(rows[rows.length - 1]?.model ?? "").trim();
+      rows = lastEmpty ? [...rows.slice(0, -1), added] : [...rows, added];
+      form.setFieldValue("models", rows);
+    }
     const matched = rows.find((row) => (row?.model ?? "").trim() === nextModel);
     const nextEfforts = Array.from(
       new Set((matched?.efforts ?? []).map((item) => item.trim()).filter(Boolean)),
@@ -1577,6 +1594,22 @@ export default function RolesPage() {
                                 >
                                   + 添加模型
                                 </Button>
+                                {sourceModels.some((m) => !availableModelNames.includes(m.id)) && (
+                                  <Button
+                                    size="small"
+                                    disabled={busy || isNodeOffline || readOnly}
+                                    onClick={() => {
+                                      // 把本机检测到的、还没在列表里的模型全部加进来（带上各自的推理档位）；空白的那一行先去掉
+                                      const rows = ((form.getFieldValue("models") as ModelRowField[] | undefined) ?? []).filter((row) => (row?.model ?? "").trim());
+                                      const have = new Set(rows.map((row) => row.model.trim()));
+                                      const more = sourceModels.filter((m) => !have.has(m.id)).map((m) => ({ model: m.id, efforts: [...m.efforts] }));
+                                      form.setFieldValue("models", [...rows, ...more]);
+                                      handleFormValuesChange({}, form.getFieldsValue(true) as RoleFormValues);
+                                    }}
+                                  >
+                                    加入本机检测到的全部模型（{sourceModels.filter((m) => !availableModelNames.includes(m.id)).length} 个）
+                                  </Button>
+                                )}
                                 <span className="roles-models-tip">
                                   推理强度已写进模型名的来源（如 agy）可直接留空档位。
                                 </span>
@@ -1594,16 +1627,14 @@ export default function RolesPage() {
                           rules={[{ required: true, message: "请选择默认模型" }]}
                         >
                           <Select<string>
+                            showSearch
                             placeholder={
-                              availableModelNames.length > 0
-                                ? "从上方模型列表中选择默认模型"
-                                : "请先在上方填写模型名称"
+                              defaultModelOptions.length > 0
+                                ? "从下拉里选默认模型（含本机检测到的全部模型）"
+                                : "请先在上方填写模型名称，或先检查本机环境"
                             }
                             onChange={handleDefaultModelChange}
-                            options={availableModelNames.map((name) => ({
-                              value: name,
-                              label: name,
-                            }))}
+                            options={defaultModelOptions}
                           />
                         </Form.Item>
 
