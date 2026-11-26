@@ -44,7 +44,7 @@ fn account(suffix: &str) -> NewAccount {
         nickname: "合成样例".into(),
         tags: vec!["voice_room".into()],
         device_serial: None,
-        identity: None,
+        identities: vec![],
     }
 }
 
@@ -1220,7 +1220,7 @@ async fn 解密失败不消费一次性机会且追踪日志和响应头不含�
 
 fn identity_account(suffix: &str, identity: &str) -> NewAccount {
     NewAccount {
-        identity: Some(identity.into()),
+        identities: vec![identity.into()],
         ..account(suffix)
     }
 }
@@ -1249,7 +1249,7 @@ impl World {
     }
 
     async fn leased_identity(&self, lease: Uuid) -> Option<String> {
-        sqlx::query_scalar("select a.identity from account_leases l join test_accounts a on a.id = l.account_id where l.id = $1")
+        sqlx::query_scalar("select a.identities[1] from account_leases l join test_accounts a on a.id = l.account_id where l.id = $1")
             .bind(lease)
             .fetch_one(self.pool())
             .await
@@ -1318,4 +1318,37 @@ async fn 用例要的身份在账号池里不存在时创建任务就报错() {
     .unwrap_err();
     let message = err.to_string();
     assert!(message.contains("vip") && message.contains("账号池里没有"), "{message}");
+}
+
+#[tokio::test]
+async fn 账号可以有多个身份_用例要哪个身份带有它的账号就能领() {
+    let w = World::new(1, Some(key()), "debug").await;
+    w.add_identities(&["host", "guild"]).await;
+    // 只有一个账号，同时是主播和公会长
+    let mut both = identity_account("-both", "host");
+    both.identities = vec!["host".into(), "guild".into()];
+    w.import("debug", &[both]).await;
+    w.set_case_identity("B", "guild").await;
+    w.queue(&["B"]).await;
+    let claimed = w.claim().await.unwrap();
+    assert!(claimed.lease_id.is_some(), "身份里带有 guild 的账号应能领到");
+}
+
+#[tokio::test]
+async fn 多个账号时只会领到身份里带有用例要求的那个() {
+    let w = World::new(1, Some(key()), "debug").await;
+    w.add_identities(&["host", "guild"]).await;
+    // 只做主播的账号入库更早，按原规则会先被选中
+    let mut both = identity_account("-both", "host");
+    both.identities = vec!["host".into(), "guild".into()];
+    w.import("debug", &[identity_account("-host", "host"), both]).await;
+    w.set_case_identity("B", "guild").await;
+    w.queue(&["B"]).await;
+    let lease = w.claim().await.unwrap().lease_id.expect("必须领到账号租约");
+    let identities: Vec<String> = sqlx::query_scalar("select unnest(a.identities) from account_leases l join test_accounts a on a.id = l.account_id where l.id = $1")
+        .bind(lease)
+        .fetch_all(w.pool())
+        .await
+        .unwrap();
+    assert!(identities.contains(&"guild".to_string()), "领到的账号必须带有 guild 身份");
 }

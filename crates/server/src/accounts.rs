@@ -91,8 +91,8 @@ pub struct NewAccount {
     pub nickname: String,
     pub tags: Vec<String>,
     pub device_serial: Option<String>,
-    /// 身份编码（参数配置「账号身份」里的配置项编码）；None = 不区分身份
-    pub identity: Option<String>,
+    /// 身份编码（参数配置「账号身份」里的配置项编码），可以有多个；空 = 不区分身份
+    pub identities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +103,9 @@ struct YamlAccount {
     tags: Option<Vec<String>>,
     env: Option<String>,
     device: Option<String>,
+    /// 单个身份的老写法，和 identities 合并
     identity: Option<String>,
+    identities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Error)]
@@ -163,7 +165,12 @@ pub fn parse_accounts(yaml: &str, env: &str) -> Result<Vec<NewAccount>, ImportEr
                     .filter(|tags| !tags.is_empty())
                     .unwrap_or_else(|| vec!["voice_room".into()]),
                 device_serial: row.device,
-                identity: row.identity.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+                identities: {
+                    let mut all: Vec<String> = row.identity.into_iter().chain(row.identities.unwrap_or_default()).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+                    all.sort();
+                    all.dedup();
+                    all
+                },
             };
             validate_account(index, &account)?;
             Ok(account)
@@ -197,7 +204,7 @@ pub async fn import_accounts(
     let mut hashes = HashSet::new();
     for (index, account) in accounts.iter().enumerate() {
         validate_account(index, account)?;
-        if let Some(identity) = &account.identity {
+        for identity in &account.identities {
             if !identity_exists(&mut tx, identity).await.map_err(db)? {
                 return Err(ImportError::UnknownIdentity(index + 1));
             }
@@ -214,17 +221,17 @@ pub async fn import_accounts(
         .map_err(db)?
         .unwrap_or_else(Uuid::new_v4);
         let written = sqlx::query(
-            "insert into test_accounts (id, project_id, env, username_hash, username_enc, password_enc, nickname, tags, device_serial, identity)
+            "insert into test_accounts (id, project_id, env, username_hash, username_enc, password_enc, nickname, tags, device_serial, identities)
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              on conflict (project_id, env, username_hash) do update set
                username_enc = excluded.username_enc, password_enc = excluded.password_enc, nickname = excluded.nickname,
-               device_serial = excluded.device_serial, identity = excluded.identity
+               device_serial = excluded.device_serial, identities = excluded.identities
              where test_accounts.id = excluded.id",
         )
         .bind(id).bind(project_id).bind(env).bind(&hash)
         .bind(encrypt(key, id, &account.username)?)
         .bind(encrypt(key, id, &account.password)?)
-        .bind(&account.nickname).bind(&account.tags).bind(&account.device_serial).bind(&account.identity)
+        .bind(&account.nickname).bind(&account.tags).bind(&account.device_serial).bind(&account.identities)
         .execute(&mut *tx).await.map_err(db)?;
         if written.rows_affected() != 1 {
             return Err(ImportError::Database);
@@ -376,7 +383,7 @@ pub(crate) async fn acquire_with_settings(
     let account: Option<(Uuid, bool)> = sqlx::query_as(
         "select id, needs_cleanup from test_accounts where project_id = $1 and env = $2 and status = 'idle'
            and (device_serial is null or device_serial = $3)
-           and ($4::text is null or identity = $4)
+           and ($4::text is null or $4 = any(identities))
            and (cooldown_until is null or cooldown_until <= clock_timestamp())
            and not exists (select 1 from account_leases l where l.account_id = test_accounts.id and l.released_at is null)
          order by device_serial is null, created_at, id for update skip locked limit 1",

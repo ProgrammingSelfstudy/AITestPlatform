@@ -792,6 +792,8 @@ export async function fetchRoleLimits(signal?: AbortSignal): Promise<Record<stri
 export interface AccountIdentityOption {
   code: string;
   name: string;
+  /** 分组（如「自然用户」「投流用户」），没填为空 */
+  group: string;
 }
 
 /** 账号身份清单：只来自参数配置「账号身份」里启用的配置项，代码里不放任何固定身份。canWrite = 当前用户是管理员 */
@@ -799,25 +801,41 @@ export async function fetchAccountIdentities(userName = "", signal?: AbortSignal
   const detail = await getWith<ConfigTypeDetail>("/api/configs/account_identity?page=1&page_size=100", userName, signal);
   if (detail.type.status !== "normal") return { options: [], canWrite: detail.can_write };
   const rows = [...detail.items.rows].filter((item) => item.status === "normal").sort((a, b) => a.sort - b.sort || a.code.localeCompare(b.code));
-  return { options: rows.map((item) => ({ code: item.code, name: item.name })), canWrite: detail.can_write };
+  return { options: rows.map((item) => ({ code: item.code, name: item.name, group: item.group_name ?? "" })), canWrite: detail.can_write };
 }
 
-/** 账号池里一个账号的元数据：没有用户名、密码，也没有密文 */
+/** 账号池里一个账号：用户名明文；密码只写不回显，只知道「已配置」；没有密文 */
 export interface PoolAccount {
   id: string;
   project: string;
-  env: string;
-  nickname: string;
+  /** 用户名；服务端没配账号密钥时为 null */
+  username: string | null;
+  password_set: boolean;
   status: "idle" | "leased" | "cooling" | "quarantined";
-  device_serial: string | null;
-  identity: string | null;
+  /** 身份编码，一个账号可以有多个（主播兼公会长）；空 = 不区分身份 */
+  identities: string[];
 }
 
 export const fetchPoolAccounts = (signal?: AbortSignal) => get<PoolAccount[]>("/api/account-pool", signal);
 
-/** 给账号勾选身份（管理员）；identity 传 null 表示清除 */
-export const setAccountIdentity = async (id: string, identity: string | null, userName: string) => {
-  await adminPost(`/api/account-pool/${encodeURIComponent(id)}/identity`, { identity }, userName);
+/** 新增账号（管理员）：密码只写不回显 */
+export const createPoolAccount = async (input: { username: string; password: string; identities: string[] }, userName: string) => {
+  await adminPost("/api/account-pool", input, userName);
+};
+
+/** 改密码（管理员）：只写不回显 */
+export const setPoolAccountPassword = async (id: string, password: string, userName: string) => {
+  await adminPost(`/api/account-pool/${encodeURIComponent(id)}/password`, { password }, userName);
+};
+
+/** 删除账号（管理员）；使用中或有使用记录的账号服务端会拒绝 */
+export const deletePoolAccount = async (id: string, userName: string) => {
+  await adminPost(`/api/account-pool/${encodeURIComponent(id)}/delete`, {}, userName);
+};
+
+/** 设置账号的全部身份（管理员，整体替换）；传空数组表示清除 */
+export const setAccountIdentities = async (id: string, identities: string[], userName: string) => {
+  await adminPost(`/api/account-pool/${encodeURIComponent(id)}/identities`, { identities }, userName);
 };
 
 export interface ConfigDocument {

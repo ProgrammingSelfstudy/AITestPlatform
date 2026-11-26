@@ -451,7 +451,7 @@ async fn guard_identity_in_use(state: &ApiState, type_code: &str, item_code: &st
         return Ok(());
     }
     let (accounts, cases): (i64, i64) = sqlx::query_as(
-        "select (select count(*) from test_accounts where identity = $1), (select count(*) from test_cases where account_identity = $1 and status != 'archived')",
+        "select (select count(*) from test_accounts where $1 = any(identities)), (select count(*) from test_cases where account_identity = $1 and status != 'archived')",
     )
     .bind(item_code)
     .fetch_one(state.app.pool())

@@ -2763,7 +2763,7 @@ async fn 参数配置_只有登录的管理员能改_值里不能有密码或密
 #[tokio::test]
 async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证_被引用的身份不能删() {
     let temp = TempPaths::with_config();
-    let state = test_state(config()).await;
+    let state = crate::test_support::test_state_with_accounts(config(), Some(crate::accounts::AccountKey::from_hex(&"ab".repeat(32)).unwrap()), "debug").await;
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
@@ -2787,45 +2787,76 @@ async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证
     let key = crate::accounts::AccountKey::from_hex(&"ab".repeat(32)).unwrap();
     crate::accounts::import_accounts(
         state.pool(), &key, "身份项目", "debug",
-        &[crate::accounts::NewAccount { username: "synthetic-user@x.invalid".into(), password: "synthetic-pass-9!".into(), nickname: "合成昵称".into(), tags: vec![], device_serial: None, identity: None }],
+        &[crate::accounts::NewAccount { username: "synthetic-user@x.invalid".into(), password: "synthetic-pass-9!".into(), nickname: "合成昵称".into(), tags: vec![], device_serial: None, identities: vec![] }],
     )
     .await
     .unwrap();
 
-    // 账号列表只有元数据，没有用户名、密码、密文
+    // 账号列表：用户名明文，密码只说「已配置」，密码和密文永远不出现
     let (status, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
     assert_eq!(status, StatusCode::OK);
     let body = text(&bytes);
-    assert!(body.contains("合成昵称"));
-    for leaked in ["synthetic-user", "synthetic-pass", "username", "password", "_enc"] {
+    for leaked in ["synthetic-pass", "_enc", "\"password\""] {
         assert!(!body.contains(leaked), "账号列表不能带出 {leaked}");
     }
+    assert_eq!(json_body(&bytes)[0]["password_set"], json!(true));
+    assert_eq!(json_body(&bytes)[0]["username"], json!("synthetic-user@x.invalid"), "用户名明文展示");
     let id = json_body(&bytes)[0]["id"].as_str().unwrap().to_string();
-    let path = format!("/api/account-pool/{id}/identity");
+    let path = format!("/api/account-pool/{id}/identities");
 
     // 配置里还没有任何身份：谁也不能把账号设成某个身份（不写死身份）
-    assert_eq!(admin(path.clone(), json!({"identity": "host"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host"]})).await.0, StatusCode::BAD_REQUEST);
 
     // 管理员在参数配置里加身份后才能选；普通名字改不了
     let item = json!({"name": "主播", "code": "host", "value": "host"});
     assert_eq!(admin("/api/configs/account_identity/items".into(), item).await.0, StatusCode::CREATED);
-    assert_eq!(post(path.clone(), json!({"identity": "host"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(admin(path.clone(), json!({"identity": "host"})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(post(path.clone(), json!({"identities": ["host"]}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host"]})).await.0, StatusCode::NO_CONTENT);
     let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
-    assert_eq!(json_body(&bytes)[0]["identity"], json!("host"));
-    assert_eq!(admin(format!("/api/account-pool/{}/identity", Uuid::new_v4()), json!({"identity": null})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&bytes)[0]["identities"], json!(["host"]));
+    // 一个账号可以有多个身份（主播兼公会长）；去重、必须都在配置里
+    let guild = json!({"name": "公会长", "code": "guild", "value": "guild"});
+    assert_eq!(admin("/api/configs/account_identity/items".into(), guild).await.0, StatusCode::CREATED);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host", "guild", "host"]})).await.0, StatusCode::NO_CONTENT);
+    let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
+    assert_eq!(json_body(&bytes)[0]["identities"], json!(["guild", "host"]));
+    assert_eq!(admin(path.clone(), json!({"identities": ["host", "ghost"]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host"]})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(format!("/api/account-pool/{}/identities", Uuid::new_v4()), json!({"identities": []})).await.0, StatusCode::NOT_FOUND);
 
     // 身份还被账号用着：不能删、不能停用
     let (_, _, bytes) = request(&app, Method::GET, "/api/configs/account_identity", &[], "").await;
-    let item_id = json_body(&bytes)["items"]["rows"][0]["id"].as_i64().unwrap();
+    let item_id = json_body(&bytes)["items"]["rows"].as_array().unwrap().iter().find(|r| r["code"] == "host").unwrap()["id"].as_i64().unwrap();
     let delete = format!("/api/configs/account_identity/items/{item_id}/delete");
     let update = format!("/api/configs/account_identity/items/{item_id}/update");
     assert_eq!(admin(delete.clone(), json!({})).await.0, StatusCode::CONFLICT);
     assert_eq!(admin(update, json!({"name": "主播", "value": "host", "status": "disabled"})).await.0, StatusCode::CONFLICT);
 
     // 清掉账号上的身份后就能删
-    assert_eq!(admin(path, json!({"identity": null})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(path, json!({"identities": []})).await.0, StatusCode::NO_CONTENT);
     assert_eq!(admin(delete, json!({})).await.0, StatusCode::NO_CONTENT);
+
+    // 新增账号、改密码、删账号：只有管理员；密码只写不回显
+    let create = json!({"username": "guild-1@x.invalid", "password": "pw-new-1!", "identities": []});
+    assert_eq!(post("/api/account-pool".into(), create.clone(), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": " ", "password": "x"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "a@x.invalid", "password": "x", "identities": ["没有的身份"]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin("/api/account-pool".into(), create).await.0, StatusCode::CREATED);
+    let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
+    let rows = json_body(&bytes);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert!(!text(&bytes).contains("pw-new-1"));
+    let new_id = rows.as_array().unwrap().iter().find(|r| r["username"] == json!("guild-1@x.invalid")).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(post(format!("/api/account-pool/{new_id}/password"), json!({"password": "pw-2"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/password"), json!({"password": " "})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/password"), json!({"password": "pw-2"})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(format!("/api/account-pool/{}/password", Uuid::new_v4()), json!({"password": "pw-2"})).await.0, StatusCode::NOT_FOUND);
+    // 取出来的密码确实换成了新的
+    let (stored,): (Vec<u8>,) = sqlx::query_as("select password_enc from test_accounts where id = $1").bind(Uuid::parse_str(&new_id).unwrap()).fetch_one(state.pool()).await.unwrap();
+    assert_eq!(crate::accounts::decrypt(&key, Uuid::parse_str(&new_id).unwrap(), &stored).unwrap(), "pw-2");
+    assert_eq!(post(format!("/api/account-pool/{new_id}/delete"), json!({}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/delete"), json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/delete"), json!({})).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
