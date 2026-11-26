@@ -2836,8 +2836,22 @@ async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证
     assert_eq!(admin(path, json!({"identities": []})).await.0, StatusCode::NO_CONTENT);
     assert_eq!(admin(delete, json!({})).await.0, StatusCode::NO_CONTENT);
 
+    // 账号类型（自然用户 / 投流用户）：来自参数配置，迁移已预置 natural / ad；只有管理员能改
+    let source_path = format!("/api/account-pool/{id}/source");
+    assert_eq!(json_body(&request(&app, Method::GET, "/api/account-pool", &[], "").await.2)[0]["source"], json!(null), "默认没标类型");
+    assert_eq!(post(source_path.clone(), json!({"source": "ad"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(source_path.clone(), json!({"source": "没有的类型"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(source_path.clone(), json!({"source": "ad"})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(json_body(&request(&app, Method::GET, "/api/account-pool", &[], "").await.2)[0]["source"], json!("ad"));
+    assert_eq!(admin(format!("/api/account-pool/{}/source", Uuid::new_v4()), json!({"source": null})).await.0, StatusCode::NOT_FOUND);
+    // 类型还被账号用着：不能删
+    let (_, _, bytes) = request(&app, Method::GET, "/api/configs/account_source", &[], "").await;
+    let ad_id = json_body(&bytes)["items"]["rows"].as_array().unwrap().iter().find(|r| r["code"] == "ad").unwrap()["id"].as_i64().unwrap();
+    assert_eq!(admin(format!("/api/configs/account_source/items/{ad_id}/delete"), json!({})).await.0, StatusCode::CONFLICT);
+    assert_eq!(admin(source_path, json!({"source": null})).await.0, StatusCode::NO_CONTENT);
+
     // 新增账号、改密码、删账号：只有管理员；密码只写不回显
-    let create = json!({"username": "guild-1@x.invalid", "password": "pw-new-1!", "identities": []});
+    let create = json!({"username": "guild-1@x.invalid", "password": "pw-new-1!", "identities": [], "source": "natural"});
     assert_eq!(post("/api/account-pool".into(), create.clone(), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
     assert_eq!(admin("/api/account-pool".into(), json!({"username": " ", "password": "x"})).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(admin("/api/account-pool".into(), json!({"username": "a@x.invalid", "password": "x", "identities": ["没有的身份"]})).await.0, StatusCode::BAD_REQUEST);
@@ -2849,6 +2863,7 @@ async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证
     let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
     let rows = json_body(&bytes);
     assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert!(rows.as_array().unwrap().iter().any(|r| r["username"] == json!("guild-1@x.invalid") && r["source"] == json!("natural")), "新增时可以直接选类型");
     assert!(!text(&bytes).contains("pw-new-1"));
     let new_id = rows.as_array().unwrap().iter().find(|r| r["username"] == json!("guild-1@x.invalid")).unwrap()["id"].as_str().unwrap().to_string();
     assert_eq!(post(format!("/api/account-pool/{new_id}/password"), json!({"password": "pw-2"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);

@@ -28,11 +28,13 @@ pub(crate) struct AccountView {
     status: String,
     /// 身份编码，可以有多个（主播兼公会长）；空 = 不区分身份
     identities: Vec<String>,
+    /// 账号类型编码（自然用户 / 投流用户，来自参数配置「账号类型」）；null = 没标
+    source: Option<String>,
 }
 
 pub(crate) async fn api_list_accounts(State(state): State<ApiState>) -> Result<Json<Vec<AccountView>>, ApiError> {
     let rows = sqlx::query(
-        "select a.id, p.name as project, a.username_enc, a.status, a.identities
+        "select a.id, p.name as project, a.username_enc, a.status, a.identities, a.source
          from test_accounts a join projects p on p.id = a.project_id
          order by p.name, a.created_at, a.id",
     )
@@ -45,7 +47,7 @@ pub(crate) async fn api_list_accounts(State(state): State<ApiState>) -> Result<J
             .map(|r| {
                 let id: Uuid = r.get("id");
                 let username = key.and_then(|key| decrypt(key, id, &r.get::<Vec<u8>, _>("username_enc")).ok());
-                AccountView { id, project: r.get("project"), username, password_set: true, status: r.get("status"), identities: r.get("identities") }
+                AccountView { id, project: r.get("project"), username, password_set: true, status: r.get("status"), identities: r.get("identities"), source: r.get("source") }
             })
             .collect(),
     ))
@@ -62,6 +64,7 @@ pub(crate) struct NewAccountInput {
     password: String,
     #[serde(default)]
     identities: Vec<String>,
+    source: Option<String>,
 }
 
 /// 新增账号（管理员）：用户名不能重复，已有同名账号直接拒绝（409），不会覆盖原账号的密码和身份。
@@ -74,6 +77,7 @@ pub(crate) async fn api_create_account(State(state): State<ApiState>, headers: H
         return Err((StatusCode::BAD_REQUEST, "账号和密码都必须填写，各不超过 200 个字符".to_string()));
     }
     let identities = clean_identities(&state, &input.identities).await?;
+    let source = clean_source(&state, input.source.as_deref()).await?;
     let project_id: Uuid = sqlx::query_scalar("select id from projects order by created_at, id limit 1")
         .fetch_optional(state.app.pool())
         .await
@@ -84,12 +88,12 @@ pub(crate) async fn api_create_account(State(state): State<ApiState>, headers: H
     let id = Uuid::new_v4();
     let cipher = |value: &str| encrypt(key, id, value).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "加密失败".to_string()));
     let inserted = sqlx::query(
-        "insert into test_accounts (id, project_id, env, username_hash, username_enc, password_enc, nickname, tags, identities)
-         values ($1, $2, $3, $4, $5, $6, '', '{}', $7)
+        "insert into test_accounts (id, project_id, env, username_hash, username_enc, password_enc, nickname, tags, identities, source)
+         values ($1, $2, $3, $4, $5, $6, '', '{}', $7, $8)
          on conflict (project_id, env, username_hash) do nothing",
     )
     .bind(id).bind(project_id).bind(&env).bind(username_hash(username))
-    .bind(cipher(username)?).bind(cipher(password)?).bind(&identities)
+    .bind(cipher(username)?).bind(cipher(password)?).bind(&identities).bind(&source)
     .execute(state.app.pool())
     .await
     .map_err(|e| internal("新增账号失败", e))?;
@@ -160,6 +164,54 @@ async fn clean_identities(state: &ApiState, raw: &[String]) -> Result<Vec<String
         }
     }
     Ok(identities)
+}
+
+/// 账号类型：空 = 清除；非空必须是参数配置「账号类型」里启用的配置项。
+async fn clean_source(state: &ApiState, raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(code) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let ok: bool = sqlx::query_scalar(
+        "select exists(select 1 from config_items i join config_types t on t.id = i.type_id
+         where t.code = 'account_source' and i.code = $1 and i.status = 'normal' and t.status = 'normal')",
+    )
+    .bind(code)
+    .fetch_one(state.app.pool())
+    .await
+    .map_err(|e| internal("校验账号类型失败", e))?;
+    if !ok {
+        return Err((StatusCode::BAD_REQUEST, "这个类型不在参数配置「账号类型」里，请先在参数配置里添加".to_string()));
+    }
+    Ok(Some(code.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceInput {
+    /// 空或 null = 清除类型
+    source: Option<String>,
+}
+
+/// 设置账号类型（管理员）：自然用户 / 投流用户。
+pub(crate) async fn api_set_account_source(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Result<Json<SourceInput>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "参数格式无效".to_string()))?;
+    let source = clean_source(&state, input.source.as_deref()).await?;
+    let done = sqlx::query("update test_accounts set source = $2 where id = $1")
+        .bind(id)
+        .bind(&source)
+        .execute(state.app.pool())
+        .await
+        .map_err(|e| internal("设置账号类型失败", e))?;
+    if done.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "没有这个账号".to_string()));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

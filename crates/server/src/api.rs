@@ -56,6 +56,7 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/configs/import", post(crate::configs::api_import).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
         // 账号池元数据（昵称、状态、身份）；不用 /api/accounts——那条路径有测试保证一直是 404，防止误开账号凭证接口
         .route("/api/account-pool", get(crate::account_api::api_list_accounts).post(crate::account_api::api_create_account))
+        .route("/api/account-pool/{id}/source", post(crate::account_api::api_set_account_source))
         .route("/api/account-pool/{id}/password", post(crate::account_api::api_set_account_password))
         .route("/api/account-pool/{id}/delete", post(crate::account_api::api_delete_account))
         .route("/api/account-pool/{id}/identities", post(crate::account_api::api_set_account_identities))

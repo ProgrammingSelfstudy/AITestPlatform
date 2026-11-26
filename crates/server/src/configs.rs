@@ -447,6 +447,17 @@ pub(crate) async fn api_update_item(State(state): State<ApiState>, headers: Head
 
 /// 「账号身份」类型下的身份还被账号或用例用着时，不允许删除或停用，否则账号和用例会悬空、永远领不到号。
 async fn guard_identity_in_use(state: &ApiState, type_code: &str, item_code: &str) -> Result<(), ApiError> {
+    if type_code == "account_source" {
+        let accounts: i64 = sqlx::query_scalar("select count(*) from test_accounts where source = $1")
+            .bind(item_code)
+            .fetch_one(state.app.pool())
+            .await
+            .map_err(|e| internal("查询账号类型引用失败", e))?;
+        if accounts > 0 {
+            return Err((StatusCode::CONFLICT, format!("这个类型还被 {accounts} 个账号使用，请先改掉它们再删除或停用")));
+        }
+        return Ok(());
+    }
     if type_code != "account_identity" {
         return Ok(());
     }

@@ -3,7 +3,7 @@ import type { TableColumnsType } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import { NEED_ADMIN_HINT } from "./ConfigsPage";
 import {
-  createPoolAccount, deletePoolAccount, fetchAccountIdentities, fetchPoolAccounts, setAccountIdentities, setPoolAccountPassword,
+  createPoolAccount, deletePoolAccount, fetchAccountIdentities, fetchAccountSources, fetchPoolAccounts, setAccountIdentities, setAccountSource, setPoolAccountPassword,
   type AccountIdentityOption, type PoolAccount,
 } from "./api";
 import { useRememberedUserName } from "./identity";
@@ -21,6 +21,7 @@ export const NO_IDENTITY = "none";
 interface Loaded {
   accounts: PoolAccount[];
   identities: AccountIdentityOption[];
+  sources: AccountIdentityOption[];
   canWrite: boolean;
 }
 
@@ -31,9 +32,9 @@ function useAccountData() {
   const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all([fetchPoolAccounts(controller.signal), fetchAccountIdentities(userName.trim(), controller.signal)])
-      .then(([accounts, ids]) => {
-        setData({ accounts, identities: ids.options, canWrite: ids.canWrite });
+    Promise.all([fetchPoolAccounts(controller.signal), fetchAccountIdentities(userName.trim(), controller.signal), fetchAccountSources(userName.trim(), controller.signal)])
+      .then(([accounts, ids, sources]) => {
+        setData({ accounts, identities: ids.options, sources: sources.options, canWrite: ids.canWrite });
         setError(null);
       })
       .catch((e: unknown) => { if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "加载失败"); });
@@ -61,7 +62,9 @@ function Overview({ data, error, reload }: PageState) {
     const known = new Set(data.identities.map((i) => i.code));
     const line = (code: string, name: string, group: string, orphan = false) => {
       const list = count(code === NO_IDENTITY ? null : code);
-      return { code, name: orphan ? `${name}（已不在配置里）` : name, group, total: list.length, idle: list.filter((a) => a.status === "idle").length, busy: list.filter((a) => a.status === "leased").length };
+      const bySource = data.sources.map((s) => ({ name: s.name, n: list.filter((a) => a.source === s.code).length })).filter((s) => s.n > 0);
+      const unmarked = list.filter((a) => !a.source || !data.sources.some((s) => s.code === a.source)).length;
+      return { code, name: orphan ? `${name}（已不在配置里）` : name, group, mix: [...bySource.map((s) => `${s.name} ${s.n}`), ...(unmarked > 0 ? [`未标类型 ${unmarked}`] : [])].join(" · "), total: list.length, idle: list.filter((a) => a.status === "idle").length, busy: list.filter((a) => a.status === "leased").length };
     };
     return [
       ...data.identities.map((i) => line(i.code, i.name, i.group)),
@@ -75,6 +78,7 @@ function Overview({ data, error, reload }: PageState) {
     { title: "分组", dataIndex: "group", width: 140, render: (v: string) => v || "—" },
     { title: "身份", dataIndex: "name", render: (name: string, row) => <a href={`#/configs/accounts/${row.code}`}>{name}</a> },
     { title: "账号数", dataIndex: "total", width: 100 },
+    { title: "类型分布", dataIndex: "mix", render: (v: string) => v || "—" },
     { title: "空闲", dataIndex: "idle", width: 100 },
     { title: "使用中", dataIndex: "busy", width: 100 },
     { title: "", width: 100, render: (_: unknown, row) => <a href={`#/configs/accounts/${row.code}`}>进入</a> },
@@ -101,7 +105,7 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
   const [busy, setBusy] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [passwordFor, setPasswordFor] = useState<PoolAccount | null>(null);
-  const [addForm] = Form.useForm<{ username: string; password: string; identities: string[] }>();
+  const [addForm] = Form.useForm<{ username: string; password: string; identities: string[]; source?: string }>();
   const [passwordForm] = Form.useForm<{ password: string }>();
 
   const isNone = identity === NO_IDENTITY;
@@ -133,7 +137,7 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
   async function submitAdd() {
     const values = await addForm.validateFields().catch(() => null);
     if (!values) return; // 校验没过，表单里已经标出哪项没填
-    const ok = await run("add", () => createPoolAccount({ username: values.username.trim(), password: values.password.trim(), identities: values.identities ?? [] }, userName));
+    const ok = await run("add", () => createPoolAccount({ username: values.username.trim(), password: values.password.trim(), identities: values.identities ?? [], source: values.source ?? null }, userName));
     if (ok) { setAdding(false); addForm.resetFields(); }
   }
 
@@ -157,6 +161,25 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
           <Tag color={row.password_set ? "green" : "red"}>{row.password_set ? "已配置" : "未配置"}</Tag>
           {gate(<Button size="small" disabled={!canWrite} onClick={() => setPasswordFor(row)} aria-label={`修改 ${row.username ?? "账号"} 的密码`}>修改密码</Button>)}
         </Space>
+      ),
+    },
+    {
+      title: "类型",
+      width: 170,
+      render: (_: unknown, row) => gate(
+        <Select<string>
+          aria-label={`账号 ${row.username ?? ""} 的类型`}
+          style={{ width: 130 }}
+          value={row.source ?? undefined}
+          allowClear
+          disabled={!canWrite || busy === row.id}
+          placeholder="没标类型"
+          onChange={(v) => void run(row.id, () => setAccountSource(row.id, v ?? null, userName))}
+          options={[
+            ...(data?.sources ?? []).map((s) => ({ value: s.code, label: s.name })),
+            ...(row.source && !data?.sources.some((s) => s.code === row.source) ? [{ value: row.source, label: `${row.source}（已不在配置里）` }] : []),
+          ]}
+        />,
       ),
     },
     { title: "状态", dataIndex: "status", width: 100, render: (s: PoolAccount["status"]) => <Tag color={STATUS_TEXT[s]?.color}>{STATUS_TEXT[s]?.text ?? s}</Tag> },
@@ -203,6 +226,7 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
         <Form form={addForm} layout="vertical" autoComplete="off">
           <Form.Item name="username" label="账号" rules={[{ required: true, whitespace: true, message: "请填写账号" }, { max: 200, message: "不超过 200 个字符" }, { validator: (_, value: string | undefined) => (value && data?.accounts.some((x) => x.username === value.trim()) ? Promise.reject(new Error("这个账号已经存在，用户名不能重复")) : Promise.resolve()) }]}><Input autoComplete="off" /></Form.Item>
           <Form.Item name="password" label="密码" extra="密码只写不回显，保存后页面不会再显示。" rules={[{ required: true, whitespace: true, message: "请填写密码" }, { max: 200, message: "不超过 200 个字符" }]}><Input.Password autoComplete="new-password" /></Form.Item>
+          <Form.Item name="source" label="类型" extra="自然用户或投流用户，和身份是两回事。"><Select<string> allowClear aria-label="新账号的类型" placeholder="没标类型" options={(data?.sources ?? []).map((s) => ({ value: s.code, label: s.name }))} /></Form.Item>
           <Form.Item name="identities" label="身份（可多选）" extra="一个账号可以同时有多个身份，比如主播兼公会长。"><Select<string[]> mode="multiple" aria-label="新账号的身份" placeholder="不区分身份" options={identityOptions([])} /></Form.Item>
         </Form>
       </Modal>

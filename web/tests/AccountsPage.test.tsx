@@ -7,14 +7,14 @@ import type { PoolAccount } from "../src/api";
 const fetchMock = vi.fn<typeof fetch>();
 
 const account = (over: Partial<PoolAccount> = {}): PoolAccount => ({
-  id: "11111111-1111-1111-1111-111111111111", project: "hafa", username: "guild-1@x.invalid", password_set: true, status: "idle", identities: [], ...over,
+  id: "11111111-1111-1111-1111-111111111111", project: "hafa", username: "guild-1@x.invalid", password_set: true, status: "idle", identities: [], source: null, ...over,
 });
 
 type Item = { code: string; name: string; group?: string; status?: string };
 
 /** 身份选项只来自参数配置「账号身份」这个类型下的配置项 */
-const identityConfig = (canWrite: boolean, items: Item[]) => ({
-  type: { id: 9, name: "账号身份", code: "account_identity", remark: "", status: "normal", item_count: items.length, updated_at: "2026-11-24T00:00:00Z", updated_by: null },
+const identityConfig = (canWrite: boolean, items: Item[], code = "account_identity") => ({
+  type: { id: 9, name: "账号身份", code, remark: "", status: "normal", item_count: items.length, updated_at: "2026-11-24T00:00:00Z", updated_by: null },
   items: {
     total: items.length, page: 1, page_size: 100, can_write: canWrite,
     rows: items.map((i, n) => ({ id: n + 1, name: i.name, code: i.code, value: i.code, label: "", group_name: i.group ?? "", sort: n, remark: "", status: i.status ?? "normal", updated_at: "2026-11-24T00:00:00Z", updated_by: null })),
@@ -26,6 +26,7 @@ function route(canWrite: boolean, items: Item[], accounts: PoolAccount[]) {
   fetchMock.mockImplementation(async (input) => {
     const url = String(input);
     if (url.includes("/api/account-pool")) return url.endsWith("/api/account-pool") && !url.includes("?x") ? Response.json(accounts) : new Response(null, { status: 204 });
+    if (url.includes("/api/configs/account_source")) return Response.json(identityConfig(canWrite, [{ code: "natural", name: "自然用户" }, { code: "ad", name: "投流用户" }], "account_source"));
     if (url.includes("/api/configs/account_identity")) return Response.json(identityConfig(canWrite, items));
     return new Response("{}", { status: 200 });
   });
@@ -92,7 +93,7 @@ test("管理员新增账号：把账号、密码和当前身份提交给接口",
   await user.type(await screen.findByLabelText("账号"), "g2@x.invalid");
   await user.type(screen.getByLabelText("密码"), "pw-secret-1");
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
-  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "g2@x.invalid", password: "pw-secret-1", identities: ["voice_guild_leader"] }));
+  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "g2@x.invalid", password: "pw-secret-1", identities: ["voice_guild_leader"], source: null }));
 });
 
 test("账号和密码都必填：空着不提交", async () => {
@@ -165,7 +166,7 @@ test("新增账号时可以一次选多个身份", async () => {
   await user.click(screen.getByRole("combobox", { name: "新账号的身份" }));
   await user.click(await screen.findByText("语聊公会长（voice_guild_leader）"));
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
-  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "hg@x.invalid", password: "pw-1", identities: ["voice_host", "voice_guild_leader"] }));
+  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "hg@x.invalid", password: "pw-1", identities: ["voice_host", "voice_guild_leader"], source: null }));
 });
 
 test("用户名不能重复：已有同名账号时提示并且不提交", async () => {
@@ -178,4 +179,41 @@ test("用户名不能重复：已有同名账号时提示并且不提交", async
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
   expect(await screen.findByText("这个账号已经存在，用户名不能重复")).toBeInTheDocument();
   expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+});
+
+test("账号类型：自然用户和投流用户可以单独选，和身份是两回事", async () => {
+  route(true, [{ code: "normal_user", name: "普通用户" }], [account({ identities: ["normal_user"] })]);
+  const user = userEvent.setup();
+  render(<AccountsPage identity="normal_user" />);
+  await screen.findByText("guild-1@x.invalid");
+  await user.click(screen.getByRole("combobox", { name: /的类型/ }));
+  await user.click(await screen.findByText("投流用户"));
+  await waitFor(() => expect(lastBody("/source")).toEqual({ source: "ad" }));
+  // 选了类型不会动身份
+  expect(lastBody("/identities")).toBeUndefined();
+});
+
+test("新增账号时可以直接选类型", async () => {
+  route(true, [{ code: "normal_user", name: "普通用户" }], []);
+  const user = userEvent.setup();
+  render(<AccountsPage identity="normal_user" />);
+  await user.click(await screen.findByRole("button", { name: "新增账号" }));
+  await user.type(await screen.findByLabelText("账号"), "ad1@x.invalid");
+  await user.type(screen.getByLabelText("密码"), "pw-1");
+  await user.click(screen.getByRole("combobox", { name: "新账号的类型" }));
+  await user.click(await screen.findByText("投流用户"));
+  await user.click(screen.getByRole("button", { name: /保\s*存/ }));
+  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "ad1@x.invalid", password: "pw-1", identities: ["normal_user"], source: "ad" }));
+});
+
+test("总览显示每个身份下各类型的账号数", async () => {
+  route(false, [{ code: "normal_user", name: "普通用户" }], [
+    account({ id: "a", identities: ["normal_user"], source: "ad" }),
+    account({ id: "b", identities: ["normal_user"], source: "ad" }),
+    account({ id: "c", identities: ["normal_user"], source: "natural" }),
+    account({ id: "d", identities: ["normal_user"], source: null }),
+  ]);
+  render(<AccountsPage />);
+  const row = (await screen.findByRole("link", { name: "普通用户" })).closest("tr")!;
+  expect(within(row).getByText("自然用户 1 · 投流用户 2 · 未标类型 1")).toBeInTheDocument();
 });
