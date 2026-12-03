@@ -10,6 +10,7 @@ test-support = []
 
 [dependencies]
 aes-gcm = "0.11.1"
+agent = { path = "../agent" }
 anyhow = "1.0.104"
 argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["ws"] }

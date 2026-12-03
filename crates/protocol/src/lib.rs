@@ -89,7 +89,7 @@ pub fn parse<B: DeserializeOwned>(text: &str) -> Result<Parsed<B>, serde_json::E
 
 // ---------------------------------------------------------------- 公共类型
 
-/// 模型来源。除 `DeepSeek` 外都是本机会员登录，**只有 DeepSeek 允许 API Key**（规则 1）。
+/// 模型来源。除 `DeepSeek` 和 `OpenAiApi` 外都是本机会员登录，**只有这两个允许 API Key**（规则 1）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
@@ -102,6 +102,9 @@ pub enum ModelSource {
     /// DeepSeek API（唯一允许 API Key 的来源，Key 只在发起人自己的节点本机）
     #[serde(rename = "deepseek")]
     DeepSeek,
+    /// OpenAI API。Key 只在服务端本机，只由服务端调用；节点上的角色不能用这个来源
+    #[serde(rename = "openai_api")]
+    OpenAiApi,
 }
 
 /// 角色所属岗位。

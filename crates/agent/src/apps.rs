@@ -118,6 +118,12 @@ pub async fn scan_with(source: ModelSource, bins: &Bins) -> AppScan {
         ModelSource::ClaudeCli => scan_claude(bins).await,
         ModelSource::CodexExec => scan_codex(bins).await,
         ModelSource::Agy => scan_agy(bins).await,
+        ModelSource::OpenAiApi => AppScan {
+            login: AppLogin::NotApplicable,
+            login_detail: "OpenAI API 的 Key 在服务端，节点上没有这个应用".into(),
+            models_note: "请在服务端角色里配置".into(),
+            ..base(source)
+        },
         ModelSource::DeepSeek => AppScan {
             login: AppLogin::NotApplicable,
             login_detail: "DeepSeek 用 API Key，没有本机登录；运行器还在开发中，暂时不能配置".into(),

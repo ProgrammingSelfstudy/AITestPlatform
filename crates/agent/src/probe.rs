@@ -48,6 +48,7 @@ pub async fn check_with(source: ModelSource, model: Option<&str>, claude: &claud
         ModelSource::Agy => check_agy(model, agy).await,
         ModelSource::CodexExec => check_codex(codex_bin, model).await,
         ModelSource::DeepSeek => probe(CheckStatus::Failed, "DeepSeek 的运行器还在开发中，暂时不能检测"),
+        ModelSource::OpenAiApi => probe(CheckStatus::Failed, "OpenAI API 的 Key 在服务端，节点不能检测；请在服务端角色里检测"),
     }
 }
 

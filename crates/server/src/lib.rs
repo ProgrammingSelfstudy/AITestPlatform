@@ -11,6 +11,8 @@ mod configs;
 mod evidence_sign;
 mod files;
 pub mod modules;
+pub mod openai;
+mod openai_routes;
 pub mod recording_retention;
 pub mod regress_requests;
 mod reviews;
@@ -92,6 +94,8 @@ struct Inner {
     apps: std::sync::Mutex<HashMap<Uuid, HashMap<protocol::ModelSource, protocol::AppScan>>>,
     /// 还没回答的管理员提问（问出去、节点还没回）。只在内存里
     admin_asks: admin::PendingAsks,
+    /// OpenAI 接口地址和 Key 文件位置（不含 Key 本身）
+    openai: std::sync::RwLock<openai::OpenAiSettings>,
 }
 
 #[derive(Clone)]
@@ -155,7 +159,18 @@ impl AppState {
             roles: Default::default(),
             apps: Default::default(),
             admin_asks: Default::default(),
+            openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
         })))
+    }
+
+    pub(crate) fn openai_settings(&self) -> openai::OpenAiSettings {
+        self.0.openai.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 测试里指向假的接口和临时 Key 文件。
+    #[cfg(test)]
+    pub(crate) fn set_openai_settings(&self, settings: openai::OpenAiSettings) {
+        *self.0.openai.write().unwrap_or_else(|e| e.into_inner()) = settings;
     }
 
     /// 把节点上报的设备同步进库：上报的 upsert；这次没报的（拔了）置离线。
@@ -882,6 +897,7 @@ mod credential_auth_tests {
             roles: Default::default(),
             apps: Default::default(),
             admin_asks: Default::default(),
+            openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
         }));
         let lease = Uuid::new_v4().to_string();
         for (authorization, status) in [

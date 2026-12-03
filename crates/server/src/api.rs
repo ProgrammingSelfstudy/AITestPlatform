@@ -60,6 +60,13 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/account-pool/{id}/password", post(crate::account_api::api_set_account_password))
         .route("/api/account-pool/{id}/delete", post(crate::account_api::api_delete_account))
         .route("/api/account-pool/{id}/identities", post(crate::account_api::api_set_account_identities))
+        // OpenAI 服务端角色、每月上限、按人用量；任何接口都不返回 Key
+        .route("/api/openai", get(crate::openai_routes::api_overview))
+        .route("/api/openai/cap", post(crate::openai_routes::api_set_cap).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles", post(crate::openai_routes::api_create_role).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles/{id}/update", post(crate::openai_routes::api_update_role).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles/{id}/delete", post(crate::openai_routes::api_delete_role).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles/{id}/check", post(crate::openai_routes::api_check_role).route_layer(authorize_write.clone()))
         .route("/api/configs/{code}", get(crate::configs::api_type_detail))
         // 写入全用 POST：浏览器写入守卫（来源、Content-Type、X-Requested-With）只管 POST
         .route("/api/configs/{code}/update", post(crate::configs::api_update_type))
@@ -289,7 +296,8 @@ fn source_name(source: ModelSource) -> &'static str {
         ModelSource::ClaudeCli => "Claude",
         ModelSource::CodexExec => "Codex",
         ModelSource::Agy => "Gemini（agy）",
-        _ => "DeepSeek",
+        ModelSource::DeepSeek => "DeepSeek",
+        ModelSource::OpenAiApi => "OpenAI API（只能配在服务端角色上）",
     }
 }
 
@@ -1386,6 +1394,7 @@ mod evidence_tests {
                 roles: Default::default(),
                 apps: Default::default(),
                 admin_asks: Default::default(),
+                openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
             })),
             Paths {
                 models: PathBuf::new(),

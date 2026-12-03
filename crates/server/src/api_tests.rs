@@ -68,6 +68,7 @@ fn lazy_state() -> AppState {
         roles: Default::default(),
         apps: Default::default(),
         admin_asks: Default::default(),
+        openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
     }))
 }
 
@@ -3319,4 +3320,122 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     assert!(!text(&proj_bytes).contains("PROF-02"));
     let (run_status, _, _) = request(&world.app, Method::GET, &format!("/api/runs/{}", run_ids[0]), &[], "").await;
     assert_eq!(run_status, StatusCode::OK, "归档用例不能损坏历史执行记录");
+}
+
+/// 假的 OpenAI 接口：按顺序返回给定的状态码和正文，并记下收到的次数。
+async fn fake_openai(replies: Vec<(u16, Value)>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let router = Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = replies[n.min(replies.len() - 1)].clone();
+            async move { (StatusCode::from_u16(status).unwrap(), axum::Json(body)) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, hits)
+}
+
+#[tokio::test]
+async fn openai角色_只有管理员能改_到上限不调用_按人记账_任何地方不出现密钥() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+    const KEY: &str = "sk-test-synthetic0000000000";
+    let temp = TempPaths::with_config();
+    let state = crate::test_support::test_state(config()).await;
+    let app = temp.app(state.clone());
+    let password = Uuid::new_v4().to_string();
+    for name in ["root", "other"] {
+        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+    }
+    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
+    let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
+    let post = |path: String, body: Value, name: &'static str, token: String| {
+        let app = app.clone();
+        async move {
+            let mut headers = WRITE_HEADERS.to_vec();
+            headers.push(("x-user-name", name));
+            headers.push(("x-user-token", token.as_str()));
+            let (status, _, bytes) = request(&app, Method::POST, &path, &headers, body.to_string()).await;
+            (status, text(&bytes).to_string())
+        }
+    };
+    let admin = |path: String, body: Value| post(path, body, "root", admin_token.clone());
+    let overview = || async {
+        let (status, _, bytes) = request(&app, Method::GET, "/api/openai", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!text(&bytes).contains("sk-"), "总览不能带出 Key");
+        json_body(&bytes)
+    };
+
+    let usage = json!({"input_tokens": 1000, "output_tokens": 500});
+    let ok = json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}], "usage": usage});
+    let quota = json!({"error": {"code": "insufficient_quota", "message": format!("quota exceeded for {KEY}")}});
+    let (url, hits) = fake_openai(vec![(200, ok), (429, quota)]).await;
+    let key_file = temp.root.join("openai.key");
+    state.set_openai_settings(crate::openai::OpenAiSettings { base_url: url, key_file: key_file.clone() });
+
+    let role = json!({"name": "组长", "slot": "planner", "model": "test-model", "input_usd_per_m": 2.0, "output_usd_per_m": 10.0, "max_output_tokens": 1000});
+    assert_eq!(post("/api/openai/roles".into(), role.clone(), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post("/api/openai/cap".into(), json!({"monthly_cap_usd": 5}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    let mut pasted = role.clone();
+    pasted["model"] = json!(KEY);
+    assert_eq!(admin("/api/openai/roles".into(), pasted).await.0, StatusCode::BAD_REQUEST, "Key 不能贴进模型名");
+    let (status, body) = admin("/api/openai/roles".into(), role).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let check = format!("/api/openai/roles/{id}/check");
+
+    // 没有 Key 文件、权限太宽、没设上限：都不发请求
+    assert_eq!(overview().await["key_configured"], json!(false));
+    assert_eq!(admin(check.clone(), json!({})).await.0, StatusCode::CONFLICT);
+    std::fs::write(&key_file, format!("{KEY}\n")).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::CONFLICT && body.contains("chmod 600"), "{body}");
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(overview().await["key_configured"], json!(true));
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::CONFLICT && body.contains("上限"), "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 设了上限后真的调用一次，费用记在发起人名下：1000×2/百万 + 500×10/百万 = 0.007
+    assert_eq!(admin("/api/openai/cap".into(), json!({"monthly_cap_usd": 1})).await.0, StatusCode::NO_CONTENT);
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::OK && body.contains("\"ok\""), "{body}");
+    let view = overview().await;
+    assert_eq!(view["month_spent_usd"], json!(0.007));
+    assert_eq!(view["by_user"][0]["name"], json!("root"));
+    assert_eq!(view["roles"][0]["check_status"], json!("ok"));
+
+    // 额度用完：如实记下，不重试、不扣费，错误里没有 Key
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::OK && body.contains("quota_exhausted") && !body.contains("sk-"), "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(overview().await["month_spent_usd"], json!(0.007));
+    let stored: String = sqlx::query_scalar("select coalesce(string_agg(error, ''), '') || (select check_detail from server_roles) from api_usage").fetch_one(state.pool()).await.unwrap();
+    assert!(stored.contains("quota") && !stored.contains("sk-"), "{stored}");
+
+    // 上限快到了：这次最多要花的超过剩余，就不发请求
+    assert_eq!(admin("/api/openai/cap".into(), json!({"monthly_cap_usd": 0.008})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(check.clone(), json!({})).await.0, StatusCode::CONFLICT);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 群上限单独卡
+    assert_eq!(admin("/api/openai/cap".into(), json!({"monthly_cap_usd": 100})).await.0, StatusCode::NO_CONTENT);
+    let role = crate::openai::load_role(state.pool(), id.parse().unwrap()).await.unwrap().unwrap();
+    let user_id = crate::users::user_by_name(state.pool(), "other").await.unwrap().unwrap();
+    let call = crate::openai::Call { user_id, role: &role, group: Some(crate::openai::GroupCap { group_id: Uuid::new_v4(), cap_micro: 1 }), instructions: "a", input: "b", max_output_tokens: 256 };
+    let settings = state.openai_settings();
+    assert!(matches!(crate::openai::call(state.pool(), &settings, call).await, Err(crate::openai::CallError::Refused(m)) if m.contains("本群")));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 删除后不能再检测
+    assert_eq!(admin(format!("/api/openai/roles/{id}/delete"), json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(check, json!({})).await.0, StatusCode::NOT_FOUND);
 }

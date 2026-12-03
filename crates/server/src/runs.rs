@@ -98,6 +98,7 @@ fn src_str(s: ModelSource) -> &'static str {
         ModelSource::CodexExec => "codex_exec",
         ModelSource::Agy => "agy",
         ModelSource::DeepSeek => "deepseek",
+        ModelSource::OpenAiApi => "openai_api",
     }
 }
 

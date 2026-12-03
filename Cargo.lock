@@ -54,6 +54,7 @@ dependencies = [
  "mcp-device",
  "protocol",
  "regex-automata",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2254,6 +2255,7 @@ name = "server"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "agent",
  "anyhow",
  "argon2",
  "axum",
