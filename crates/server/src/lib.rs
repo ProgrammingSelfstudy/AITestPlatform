@@ -490,6 +490,11 @@ impl AppState {
                 tracing::warn!(%node_id, run_id = %n.run_id, kind = ?n.kind, "run 需要人工：{}", n.reason);
                 Ok(())
             }
+            // 群发言的调度器在第 2 步接入；这之前不会有人下发 GroupTurn，收到就忽略并留日志
+            NodeMsg::GroupTurnDone(done) => {
+                tracing::warn!(%node_id, turn_id = %done.turn_id, "收到群发言结果，但调度器还没接入，忽略");
+                Ok(())
+            }
             NodeMsg::AdminAnswer(answer) => admin::on_answer(pool, &self.0.admin_asks, node_id, answer).await.map_err(Into::into),
             NodeMsg::AppsReport(report) => {
                 let mut all = self.0.apps.lock().unwrap();

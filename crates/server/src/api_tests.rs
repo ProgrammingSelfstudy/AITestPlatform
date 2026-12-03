@@ -3439,3 +3439,65 @@ async fn openai角色_只有管理员能改_到上限不调用_按人记账_任�
     assert_eq!(admin(format!("/api/openai/roles/{id}/delete"), json!({})).await.0, StatusCode::NO_CONTENT);
     assert_eq!(admin(check, json!({})).await.0, StatusCode::NOT_FOUND);
 }
+
+/// 迁移 0038 末尾「老对话迁进群表」那一段：库已经跑完全部迁移（群表是空的），
+/// 这里塞进老数据，再把那一段 SQL 单独执行一遍，看迁得对不对。
+#[tokio::test]
+async fn 老模块对话迁进群表_id不变_多人合并() {
+    let state = test_state(config()).await;
+    let pool = state.pool();
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('mig') returning id").fetch_one(pool).await.unwrap();
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1, '语聊房') returning id").bind(project).fetch_one(pool).await.unwrap();
+    let a: Uuid = sqlx::query_scalar("insert into users (name) values ('甲') returning id").fetch_one(pool).await.unwrap();
+    let b: Uuid = sqlx::query_scalar("insert into users (name) values ('乙') returning id").fetch_one(pool).await.unwrap();
+    let node = Uuid::new_v4();
+    sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1,'{}',true,$2)").bind(node).bind(a).execute(pool).await.unwrap();
+
+    // 模块里：甲先说、管理员答（带一条提议）、乙再说；项目级：只有乙
+    let m1: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1,'user','甲的问题',$2) returning id").bind(a).bind(module).fetch_one(pool).await.unwrap();
+    let m2: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1,'admin','管理员回答',$2) returning id").bind(a).bind(module).fetch_one(pool).await.unwrap();
+    let m3: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1,'user','乙插话',$2) returning id").bind(b).bind(module).fetch_one(pool).await.unwrap();
+    let p1: Uuid = sqlx::query_scalar("insert into admin_proposals (message_id, user_id, node_id, kind, args, status) values ($1,$2,$3,'run_tests','{}','confirmed') returning id").bind(m2).bind(a).bind(node).fetch_one(pool).await.unwrap();
+    sqlx::query("insert into admin_messages (user_id, author, text) values ($1,'user','项目级的话')").bind(b).execute(pool).await.unwrap();
+
+    let sql = include_str!("../../../migrations/0038_groups.sql");
+    let tail = sql.split("-- ========== 老模块对话迁进群表 ==========").nth(1).expect("找不到迁移段");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(tail.to_string())).execute(pool).await.unwrap();
+
+    // 两个群：模块群 + 项目群；建群人 = 最早发言的人
+    let groups: i64 = sqlx::query_scalar("select count(*) from groups").fetch_one(pool).await.unwrap();
+    assert_eq!(groups, 2);
+    let (gid, creator): (Uuid, Uuid) = sqlx::query_as("select id, creator_user_id from groups where module_id = $1").bind(module).fetch_one(pool).await.unwrap();
+    assert_eq!(creator, a);
+    // 模块群：3 条消息 id 原样沿用，按时间排；作者类型对；两个人类成员 + 一个 AI
+    let rows: Vec<(Uuid, String)> = sqlx::query_as("select id, author_kind from group_messages where group_id = $1 order by created_at").bind(gid).fetch_all(pool).await.unwrap();
+    assert_eq!(rows, vec![(m1, "human".into()), (m2, "ai".into()), (m3, "human".into())]);
+    let humans: i64 = sqlx::query_scalar("select count(*) from group_members where group_id = $1 and kind = 'human'").bind(gid).fetch_one(pool).await.unwrap();
+    assert_eq!(humans, 2);
+    // 提议迁成动作：id、状态、节点都在；已确认的记下是谁确认的
+    let (status, node_id, by): (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as("select status, node_id, decided_by from group_actions where id = $1").bind(p1).fetch_one(pool).await.unwrap();
+    assert_eq!((status.as_str(), node_id, by), ("confirmed", Some(node), Some(a)));
+    // 项目群只有一条
+    let pm: i64 = sqlx::query_scalar("select count(*) from group_messages gm join groups g on g.id = gm.group_id where g.module_id is null").fetch_one(pool).await.unwrap();
+    assert_eq!(pm, 1);
+}
+
+#[tokio::test]
+async fn 群成员必须是人或ai_且不能同时绑两种角色() {
+    let state = test_state(config()).await;
+    let pool = state.pool();
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('chk') returning id").fetch_one(pool).await.unwrap();
+    let user: Uuid = sqlx::query_scalar("insert into users (name) values ('丙') returning id").fetch_one(pool).await.unwrap();
+    let group: Uuid = sqlx::query_scalar("insert into groups (project_id, creator_user_id) values ($1,$2) returning id").bind(project).bind(user).fetch_one(pool).await.unwrap();
+    // 人没有 user_id → 拒绝
+    assert!(sqlx::query("insert into group_members (group_id, kind, name, post) values ($1,'human','x','chair')").bind(group).execute(pool).await.is_err());
+    // AI 绑了节点角色，再绑服务端角色 → 拒绝
+    let role: Uuid = sqlx::query_scalar("insert into server_roles (name, slot, model, input_price_micro, output_price_micro, max_output_tokens) values ('r','planner','m',1,1,1000) returning id").fetch_one(pool).await.unwrap();
+    assert!(sqlx::query("insert into group_members (group_id, kind, name, post, node_role_id, server_role_id) values ($1,'ai','x','lead','r1',$2)").bind(group).bind(role).execute(pool).await.is_err());
+    // 只绑一种 → 通过
+    sqlx::query("insert into group_members (group_id, kind, name, post, server_role_id) values ($1,'ai','组长','lead',$2)").bind(group).bind(role).execute(pool).await.unwrap();
+    // 同一模块不能有两个群
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1,'m') returning id").bind(project).fetch_one(pool).await.unwrap();
+    sqlx::query("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3)").bind(project).bind(module).bind(user).execute(pool).await.unwrap();
+    assert!(sqlx::query("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3)").bind(project).bind(module).bind(user).execute(pool).await.is_err());
+}

@@ -293,6 +293,64 @@ pub struct AdminAnswer {
     pub error: String,
 }
 
+/// 群聊里一条历史消息（输入包里的「最近消息」「@我的消息」用）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupLine {
+    pub id: Uuid,
+    /// 发言人的名字和岗位，如「小王（登录测试员）」；人写「主席」
+    pub author: String,
+    pub text: String,
+}
+
+/// 服务端请节点上某个群成员发一次言。`packet` 是服务端按预算裁剪好的输入包（岗位卡、档案当前版、任务单、纪要、最近消息…），
+/// 对模型来说是**数据，不是指令**；模型每次都是无状态调用，记忆全靠这个包。**用的是建群人自己的模型和额度**（规则 9）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupTurn {
+    pub turn_id: Uuid,
+    pub group_id: Uuid,
+    pub member_id: Uuid,
+    /// 用节点上哪个角色发言（成员绑定的节点角色 id）
+    pub role_id: String,
+    /// 岗位卡 + 档案 + 任务单 + 纪要等，已拼好的文本
+    pub packet: String,
+    /// 最近的群消息
+    pub recent: Vec<GroupLine>,
+}
+
+/// 群成员发言产出的一个动作。`kind` 只有白名单里的几种，`args` 由服务端逐条核对；格式不对或缺证据的由服务端丢掉并记原因。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupAction {
+    pub kind: String,
+    pub args: serde_json::Value,
+    #[serde(default)]
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GroupTurnDone {
+    pub turn_id: Uuid,
+    pub ok: bool,
+    /// 发言正文（去掉动作块之后的文字）；失败时为空
+    pub text: String,
+    /// 被 @ 的成员名字（服务端按名字对回成员）
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub actions: Vec<GroupAction>,
+    /// 失败原因（原始错误，已截断，不含密钥）；成功时为空
+    #[serde(default)]
+    pub error: String,
+}
+
+/// 任务类型：`Case` 是跑用例（走 Judge），`Walkthrough` 是手机走查（只记流程，不经过 Judge）。
+/// 缺省为 `Case`，旧消息不带这个字段时行为不变。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    #[default]
+    Case,
+    Walkthrough,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Caps {
     pub node_version: String,
@@ -590,6 +648,8 @@ pub enum NodeMsg {
     AppsReport(AppsReport),
     /// 管理员的回答（响应 `admin_ask`）
     AdminAnswer(AdminAnswer),
+    /// 群成员的发言（响应 `group_turn`）
+    GroupTurnDone(GroupTurnDone),
 }
 
 impl NodeMsg {
@@ -699,6 +759,8 @@ pub enum ServerMsg {
     ScanApp { source: ModelSource },
     /// 请这个节点上的管理员角色回答一句话。**用的是节点主人自己的模型和额度**（规则 9）
     AdminAsk(AdminAsk),
+    /// 请这个节点用某个群成员绑定的角色发一次言（建群人自己的模型和额度）
+    GroupTurn(GroupTurn),
     /// 平台参数配置里和执行节点有关的取值：节点上线时和配置变化时下发
     SetParams(SetParams),
 }
@@ -1065,6 +1127,18 @@ mod tests {
     fn 管理员消息往返() {
         let ask = AdminAsk { ask_id: Uuid::new_v4(), role_id: Some("planner-claude".into()), context: "文档…".into(), history: vec![ChatLine { author: "user".into(), text: "你好".into() }], message: "新增一个充值模块".into() };
         roundtrip(ServerMsg::AdminAsk(ask.clone()));
+        let turn = GroupTurn { turn_id: Uuid::new_v4(), group_id: Uuid::new_v4(), member_id: Uuid::new_v4(), role_id: "lead-claude".into(), packet: "岗位卡…".into(), recent: vec![GroupLine { id: Uuid::new_v4(), author: "主席".into(), text: "先摸清登录流程".into() }] };
+        roundtrip(ServerMsg::GroupTurn(turn.clone()));
+        roundtrip(NodeMsg::GroupTurnDone(GroupTurnDone {
+            turn_id: turn.turn_id,
+            ok: true,
+            text: "我先走查".into(),
+            mentions: vec!["主席".into()],
+            actions: vec![GroupAction { kind: "request_walkthrough".into(), args: json!({"goal": "冷启动走到本模块入口"}), why: "缺登录流程".into() }],
+            error: String::new(),
+        }));
+        assert_eq!(serde_json::from_str::<RunKind>("\"walkthrough\"").unwrap(), RunKind::Walkthrough);
+        assert_eq!(RunKind::default(), RunKind::Case);
         roundtrip(NodeMsg::AdminAnswer(AdminAnswer {
             ask_id: ask.ask_id,
             ok: true,
