@@ -6,3 +6,11 @@ members = ["crates/protocol", "crates/server", "crates/node", "crates/device", "
 edition = "2024"
 version = "0.1.0"
 publish = false
+
+# 编译产物瘦身：macOS 默认把调试信息留在目标文件里，旧文件不会自动回收，target 曾涨到 100G 以上。
+# 自己的代码只保留行号（报错和回溯仍能定位），第三方依赖不带调试信息。需要单步调试时临时改成 debug = true。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
