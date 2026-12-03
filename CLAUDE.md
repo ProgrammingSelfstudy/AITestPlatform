@@ -10,7 +10,7 @@
 
 ## 必须遵守的规则
 
-1. **只有 DeepSeek 和 OpenAI API 允许使用 API Key**，其余只用本机会员登录：Claude 走 `claude` 命令行，GPT 走 `codex exec`，Gemini 走 `agy` 命令行（只接受个人账号登录，不用 API Key、不用应用默认凭据、不用企业网关）。**例外只有两个：DeepSeek，以及 OpenAI API（来源 `openai_api`，服务端统一一把 Key）。Claude、Gemini 一律不得使用 API Key；`codex exec` 仍然只用 ChatGPT 会员登录。**额度用完暂停并告知用户，不自动换来源、不自动换计费方式。
+1. **只有 DeepSeek 和 OpenAI API 允许使用 API Key**，其余只用本机会员登录：Claude 走 `claude` 命令行，GPT 走 `codex exec`，Gemini 走 `agy` 命令行（只接受个人账号登录，不用 API Key、不用应用默认凭据、不用企业网关）。**例外只有两个：DeepSeek，以及 OpenAI API（来源 `openai_api`，服务端统一一把 Key；接口地址可在服务器本机文件里改成用户指定的中转服务）。Claude、Gemini 一律不得使用 API Key；`codex exec` 仍然只用 ChatGPT 会员登录。**额度用完暂停并告知用户，不自动换来源、不自动换计费方式。
 2. **凭证安全**：测试账号密码不得出现在日志、轨迹、报告、提交记录里，统一占位符 `{{account.xxx}}`，只在执行节点运行时注入；服务端不把明文密码发给前端。DeepSeek 的 API Key 只存在发起人自己执行节点的本机文件里（权限仅本人可读），服务端、前端、日志、轨迹、报告、提交记录里都不出现；页面只显示「已配置」，不回显。OpenAI 的 API Key 只存在服务端本机文件里（权限仅本人可读），节点、前端、日志、轨迹、报告、提交记录里都不出现，页面同样只显示「已配置」。
 3. **模型按角色配置**：所有模型调用经角色配置解析，代码里不写死模型名。
 4. **卡住检测、步数上限、轨迹记录放在设备 MCP 服务里**，不依赖模型自觉。评审员越出证据工具范围的评审不可信，转「待人工确认」。

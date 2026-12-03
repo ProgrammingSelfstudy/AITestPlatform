@@ -15,11 +15,16 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 /// 记账锁（`pg_advisory_xact_lock` 的键，只在这里用）
 const LEDGER_LOCK: i64 = 0x4f50_4149;
 const KEY_FILE_ENV: &str = "HAFA_OPENAI_KEY_FILE";
+/// 接口地址文件和 Key 文件放在同一个目录
+const BASE_URL_FILE: &str = "openai.base_url";
 
 #[derive(Debug, Clone)]
 pub struct OpenAiSettings {
+    /// 没有地址文件时用的接口地址
     pub base_url: String,
     pub key_file: PathBuf,
+    /// 本机的接口地址文件（用中转服务时写在这里）。只能在服务器本机改，页面改不了，免得 Key 被引到别处
+    pub base_url_file: Option<PathBuf>,
 }
 
 impl OpenAiSettings {
@@ -27,7 +32,19 @@ impl OpenAiSettings {
         let key_file = std::env::var_os(KEY_FILE_ENV).map(PathBuf::from).unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/hafa/openai.key")
         });
-        Self { base_url: openai_api::DEFAULT_BASE_URL.into(), key_file }
+        let base_url_file = Some(key_file.with_file_name(BASE_URL_FILE));
+        Self { base_url: openai_api::DEFAULT_BASE_URL.into(), key_file, base_url_file }
+    }
+
+    /// 实际使用的接口地址。地址文件存在但写错时直接报错，**不退回官方地址**（会把 Key 发到别处）。
+    pub fn endpoint(&self) -> Result<String, String> {
+        let Some(file) = &self.base_url_file else { return Ok(self.base_url.clone()) };
+        let raw = match std::fs::read_to_string(file) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self.base_url.clone()),
+            Err(_) => return Err("OpenAI 接口地址文件读不出来".into()),
+        };
+        check_base_url(raw.trim())
     }
 
     /// 每次调用时现读：填好或换掉 Key 不用重启。错误信息里不带文件内容。
@@ -44,6 +61,25 @@ impl OpenAiSettings {
         let raw = std::fs::read_to_string(&self.key_file).map_err(|_| "OpenAI Key 文件读不出来".to_string())?;
         OpenAiKey::new(&raw).ok_or_else(|| "OpenAI Key 文件是空的，或者内容不是单独一个 Key".to_string())
     }
+}
+
+/// 地址必须是 https（本机调试允许 http://127.0.0.1 和 localhost），不能带用户名、参数。
+fn check_base_url(url: &str) -> Result<String, String> {
+    let wrong = || "OpenAI 接口地址不对：要写成 https://域名/v1 这样的单独一行".to_string();
+    let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (_, Some(rest)) => (false, rest),
+        _ => return Err(wrong()),
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || url.chars().any(|c| c.is_whitespace() || matches!(c, '@' | '?' | '#' | '\\')) {
+        return Err(wrong());
+    }
+    let name = host.split(':').next().unwrap_or_default();
+    if !secure && name != "127.0.0.1" && name != "localhost" {
+        return Err("OpenAI 接口地址必须用 https，否则 Key 和内容是明文传输".into());
+    }
+    Ok(url.trim_end_matches('/').to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +188,7 @@ async fn reserve(pool: &PgPool, call: &Call<'_>) -> Result<Uuid, CallError> {
 
 pub async fn call(pool: &PgPool, settings: &OpenAiSettings, call: Call<'_>) -> Result<Reply, CallError> {
     let key = settings.load_key().map_err(CallError::Refused)?;
+    let endpoint = settings.endpoint().map_err(CallError::Refused)?;
     let usage_id = reserve(pool, &call).await?;
     let ask = Ask {
         model: &call.role.model,
@@ -160,7 +197,7 @@ pub async fn call(pool: &PgPool, settings: &OpenAiSettings, call: Call<'_>) -> R
         input: call.input,
         max_output_tokens: call.max_output_tokens,
     };
-    let result = openai_api::respond(&settings.base_url, &key, &ask, TIMEOUT).await;
+    let result = openai_api::respond(&endpoint, &key, &ask, TIMEOUT).await;
     let (status, spent, usage, error) = match &result {
         Ok(reply) => ("done", Some(cost(call.role, reply.usage)), Some(reply.usage), ""),
         Err(failure) => match failure.billing {
@@ -179,4 +216,26 @@ pub async fn call(pool: &PgPool, settings: &OpenAiSettings, call: Call<'_>) -> R
         .execute(pool)
         .await?;
     result.map_err(CallError::Failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 接口地址只收_https_和本机_http_写错不退回官方地址() {
+        assert_eq!(check_base_url("https://relay.example/v1/").unwrap(), "https://relay.example/v1");
+        assert!(check_base_url("http://127.0.0.1:9000/v1").is_ok());
+        for bad in ["http://relay.example/v1", "http://127.0.0.1.evil.example/v1", "relay.example", "https://", "https://u:p@relay.example/v1", "https://relay.example/v1?k=1", "https://a.example/v1\nhttps://b.example"] {
+            assert!(check_base_url(bad).is_err(), "{bad}");
+        }
+        let dir = std::env::temp_dir().join(format!("openai-url-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(BASE_URL_FILE);
+        let settings = OpenAiSettings { base_url: openai_api::DEFAULT_BASE_URL.into(), key_file: dir.join("k"), base_url_file: Some(file.clone()) };
+        assert_eq!(settings.endpoint().unwrap(), openai_api::DEFAULT_BASE_URL);
+        std::fs::write(&file, "写错了\n").unwrap();
+        assert!(settings.endpoint().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

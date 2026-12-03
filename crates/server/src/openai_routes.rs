@@ -52,6 +52,8 @@ struct Overview {
     key_configured: bool,
     /// 没配好时说明原因
     key_problem: Option<String>,
+    /// 请求实际发到哪里（用中转时让大家看得到内容发给了谁）；地址文件写错时为空
+    endpoint: Option<String>,
     monthly_cap_usd: f64,
     month_spent_usd: f64,
     by_user: Vec<UserSpend>,
@@ -96,10 +98,12 @@ pub(crate) async fn api_overview(State(state): State<ApiState>) -> Result<impl I
             checked_at: r.get("checked_at"),
         })
         .collect();
-    let key = state.app.openai_settings().load_key();
+    let settings = state.app.openai_settings();
+    let (key, endpoint) = (settings.load_key(), settings.endpoint());
     let body = Overview {
         key_configured: key.is_ok(),
-        key_problem: key.err(),
+        key_problem: key.err().or_else(|| endpoint.as_ref().err().cloned()),
+        endpoint: endpoint.ok(),
         monthly_cap_usd: to_usd(cap),
         month_spent_usd: to_usd(spent),
         by_user,

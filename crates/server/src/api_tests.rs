@@ -3378,7 +3378,7 @@ async fn openai角色_只有管理员能改_到上限不调用_按人记账_任�
     let quota = json!({"error": {"code": "insufficient_quota", "message": format!("quota exceeded for {KEY}")}});
     let (url, hits) = fake_openai(vec![(200, ok), (429, quota)]).await;
     let key_file = temp.root.join("openai.key");
-    state.set_openai_settings(crate::openai::OpenAiSettings { base_url: url, key_file: key_file.clone() });
+    state.set_openai_settings(crate::openai::OpenAiSettings { base_url: url, key_file: key_file.clone(), base_url_file: None });
 
     let role = json!({"name": "组长", "slot": "planner", "model": "test-model", "input_usd_per_m": 2.0, "output_usd_per_m": 10.0, "max_output_tokens": 1000});
     assert_eq!(post("/api/openai/roles".into(), role.clone(), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
