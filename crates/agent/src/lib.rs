@@ -6,6 +6,7 @@
 //! 不自动换计费方式；卡住要能被检测并杀掉，不依赖模型自觉。
 
 pub mod admin;
+pub mod group;
 pub mod agy_cli;
 pub mod agy_exec;
 pub mod apps;

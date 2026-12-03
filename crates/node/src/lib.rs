@@ -513,6 +513,13 @@ async fn session<D: Devices, E: RunExecutor>(cfg: &NodeConfig, devices: &D, runn
                                 let _ = tx.send(NodeMsg::AdminAnswer(admin_answer(&roles, ask).await));
                             });
                         }
+                        ServerMsg::GroupTurn(turn) => {
+                            // 群成员发言：后台跑，用成员绑定的本机角色、本机模型和额度（规则 9）
+                            let (roles, tx) = (roles.clone(), role_tx.clone());
+                            tokio::spawn(async move {
+                                let _ = tx.send(NodeMsg::GroupTurnDone(group_turn_done(&roles, turn).await));
+                            });
+                        }
                         ServerMsg::Ping | ServerMsg::Welcome(_) => {}
                         // 人工处理结果、画面订阅还没接入：明确记一笔，不能假装收到了
                         other => tracing::warn!("这类消息还不处理，已忽略：{other:?}"),
@@ -542,6 +549,27 @@ async fn admin_answer(roles: &roles::RoleStore, ask: protocol::AdminAsk) -> prot
         Err((reason, quota)) => {
             if quota {
                 tracing::warn!("管理员角色额度用完，已停止，不换计费方式");
+            }
+            fail(reason)
+        }
+    }
+}
+
+/// 群成员发一次言：用服务端指定的本机角色；角色不存在就如实说没有，不换别的角色（规则 1、9）。只是说话，没有任何工具。
+async fn group_turn_done(roles: &roles::RoleStore, turn: protocol::GroupTurn) -> protocol::GroupTurnDone {
+    let fail = |error: String| protocol::GroupTurnDone { turn_id: turn.turn_id, ok: false, text: String::new(), mentions: vec![], actions: vec![], error };
+    let configs = roles.configs();
+    let Some(role) = configs.iter().find(|r| r.id == turn.role_id) else {
+        return fail(format!("这个节点没有角色「{}」，请先在「角色与模型」页配置并检测", turn.role_id));
+    };
+    match agent::group::take_turn(role.source, Some(role.default.model.clone()), role.default.effort.clone(), &turn).await {
+        Ok(p) => {
+            let text = if p.dropped > 0 { format!("{}\n\n（有 {} 处点名或动作格式不对、不在允许的范围内，已忽略。）", p.text, p.dropped) } else { p.text };
+            protocol::GroupTurnDone { turn_id: turn.turn_id, ok: true, text, mentions: p.mentions, actions: p.actions, error: String::new() }
+        }
+        Err((reason, quota)) => {
+            if quota {
+                tracing::warn!("群成员的角色额度用完，已停止，不换计费方式");
             }
             fail(reason)
         }
