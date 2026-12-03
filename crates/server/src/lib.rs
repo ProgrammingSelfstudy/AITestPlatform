@@ -19,6 +19,8 @@ pub mod runs;
 pub mod scripts;
 mod scripts_api;
 pub mod triage;
+pub mod trials;
+mod trials_api;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
@@ -141,6 +143,8 @@ impl AppState {
         runs::all_nodes_lost(&mut tx).await.map_err(run_err)?;
         // 服务重启前领走的回归请求，结果已经无从得知（节点回报时会被拒），不能让它们一直占着设备
         regress_requests::fail_running(&mut tx, None, None, "服务重启，这次回归的结果没有回报").await?;
+        // 试跑同理：结果已经无从得知，放回占着的账号和手机
+        trials::fail_running(&mut tx, None, "服务重启，这次试跑的结果没有回报").await?;
         tx.commit().await?;
         Ok(Self(Arc::new(Inner {
             cfg,
@@ -169,6 +173,7 @@ impl AppState {
                      when excluded.status = 'offline' then 'offline'
                      when exists (select 1 from runs r where r.device_id = devices.id and r.status in ('assigned','running','judging','node_lost')) then 'busy'
                      when exists (select 1 from regression_requests q where q.node_id = devices.node_id and q.serial = devices.serial and q.status = 'running') then 'busy'
+                     when exists (select 1 from trial_runs t where t.node_id = devices.node_id and t.serial = devices.serial and t.status = 'running') then 'busy'
                      else excluded.status end,
                    last_seen = now()",
             )
@@ -378,6 +383,11 @@ impl AppState {
                     Ok(_) => {}
                     Err(e) => tracing::error!("清理超时的回归请求失败：{e}"),
                 }
+                match trials::expire_stale(&pool, None).await {
+                    Ok(n) if n > 0 => tracing::warn!("{n} 个试跑领走后超时没回报，已作废并放回账号和手机"),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("清理超时的试跑失败：{e}"),
+                }
                 match accounts::expire_leases(&pool, grace).await {
                     Ok(n) if n > 0 => tracing::warn!("已回收 {n} 个到期账号租约"),
                     Ok(_) => {}
@@ -499,6 +509,11 @@ impl AppState {
             self.dispatch(node_id, conn_id).await; // 设备刚空出来，马上派下一个，不等下一轮轮询
         }
         Ok(response)
+    }
+
+    /// 账号加密密钥：没配置时为空（需要账号的 run 和试跑取不到凭证）。
+    pub(crate) fn account_key(&self) -> Option<&accounts::AccountKey> {
+        self.0.accounts.as_ref().map(|a| &a.key)
     }
 
     pub fn pool(&self) -> &PgPool {

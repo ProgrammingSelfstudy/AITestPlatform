@@ -1,0 +1,14 @@
+{
+  "code": "TC-REC-01",
+  "title": "退出登录账号",
+  "preconditions": [],
+  "steps": [
+    "点击「Party / Party」",
+    "点击「Mine / Mine」",
+    "点击「Settings」",
+    "点击「Log out」",
+    "点击「Confirm」"
+  ],
+  "expected": [],
+  "data": {}
+}

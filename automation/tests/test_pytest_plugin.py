@@ -64,7 +64,12 @@ def setup_process(command, *, input, capture_output, encoding, errors, env):
         device.active = False
         return SimpleNamespace(returncode=0, stdout="", stderr="")
     assert args[0] == "--case"
-    if env.get("HAFA_ACCOUNT_ID"):
+    if args[2:] == ["--logout"]:
+        assert input == "", "未登录起步：setup 不登录，不能把凭证发给 setup"
+        event("准备（退出登录）", args[1])
+        device.active = True
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    if env.get("HAFA_ACCOUNT_ID") and env.get("HAFA_START_STATE", "logged_in") == "logged_in":
         assert args[2:] == ["--account-id", env["HAFA_ACCOUNT_ID"], "--credentials-stdin"]
         assert json.loads(input) == {"username": USER, "password": PASSWORD}
     else:
@@ -98,7 +103,7 @@ def _write_script(directory: Path, script: str) -> None:
 
 def _pytest(directory: Path, *args: str, stdin: str = "", **overrides: str) -> subprocess.CompletedProcess:
     env = os.environ.copy()
-    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "HAFA_ACCOUNT_ID", "HAFA_ACCOUNT_DISPLAY_NAME", "HAFA_ARTIFACT_DIR"):
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "HAFA_ACCOUNT_ID", "HAFA_ACCOUNT_DISPLAY_NAME", "HAFA_ARTIFACT_DIR", "HAFA_START_STATE"):
         env.pop(key, None)
     env.update(PYTHONPATH=str(AUTOMATION_ROOT), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", **overrides)
     return subprocess.run([sys.executable, "-m", "pytest", "-q", "--strict-markers", *args, "generated"],
@@ -108,6 +113,28 @@ def _pytest(directory: Path, *args: str, stdin: str = "", **overrides: str) -> s
 
 def _events(directory: Path) -> list[list]:
     return [json.loads(line) for line in (directory.parent / "事件.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_节点固定入口只执行已验证的录制指令(脚本目录, invalid):
+    from xml.etree import ElementTree
+
+    root = 脚本目录.parent
+    shutil.copy(AUTOMATION_ROOT / "hafa_automation/recorder/trial_case.py", 脚本目录 / "test_recording.py")
+    source = 'import pytest\n@pytest.mark.case("TC-REC")\ndef test_case(ui):\n    assert ui.has("失败页面")\n'
+    if invalid:
+        source += "    import math\n"
+    (root / "recording.txt").write_text(source, encoding="utf-8")
+    result = _pytest(脚本目录, "--junitxml=trial-result.xml", HAFA_TRIAL_CASE="TC-REC",
+                     HAFA_START_STATE="any")
+    if invalid:
+        assert result.returncode != 0 and "只支持 UI 动作" in result.stdout
+        assert not (root / "事件.jsonl").exists(), "收集阶段拒绝，无设备操作"
+    else:
+        assert result.returncode == 0, result.stdout
+        case, = ElementTree.parse(root / "trial-result.xml").iter("testcase")
+        assert case.get("name") == "test_recorded_case" and len(case) == 0
+        assert ["准备", "TC-REC"] in _events(脚本目录) and ["关房"] in _events(脚本目录)
 
 
 def test_插件按标记准备和关房且会话夹具只暴露租约资料(脚本目录):
@@ -223,3 +250,37 @@ def test_复制PoC的TC04到临时目录可只收集不执行(脚本目录):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "generated/test_tc04.py::test_tc04_swipe_find_and_add_song" in result.stdout
     assert not (脚本目录.parent / "事件.jsonl").exists()
+
+
+def test_未登录起步_setup只退出登录不拿凭证_脚本里的占位符在运行时换成真值(脚本目录):
+    _write_script(脚本目录, f'''
+        import pytest
+        from hafa_automation import runtime
+
+        @pytest.mark.case("TC-REC-01")
+        def test_登录(ui):
+            assert runtime.resolve_input("{{{{account.username}}}}") == {USER!r}
+            assert runtime.resolve_input("{{{{account.password}}}}") == {PASSWORD!r}
+    ''')
+    result = _pytest(脚本目录, stdin=json.dumps({"username": USER, "password": PASSWORD}),
+                     HAFA_ACCOUNT_ID="trial-1", HAFA_START_STATE="logged_out")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _events(脚本目录) == [["创建 Ui"], ["准备（退出登录）", "TC-REC-01"], ["关房"]]
+    assert USER not in result.stdout + result.stderr and PASSWORD not in result.stdout + result.stderr
+
+
+def test_用例结束后凭证清空(脚本目录):
+    _write_script(脚本目录, '''
+        import pytest
+        from hafa_automation import runtime
+
+        @pytest.mark.case("TC-REC-01")
+        def test_一(ui):
+            assert runtime._credentials is not None
+
+        def test_二_无标记():
+            assert runtime._credentials is None
+    ''')
+    result = _pytest(脚本目录, stdin=json.dumps({"username": USER, "password": PASSWORD}),
+                     HAFA_ACCOUNT_ID="trial-1", HAFA_START_STATE="logged_out")
+    assert result.returncode == 0, result.stdout + result.stderr

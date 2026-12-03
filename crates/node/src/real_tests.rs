@@ -491,6 +491,7 @@ async fn 有租约时用节点身份取凭证并在恢复环境后经_stdin_交�
     let (lease, node, account) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     f.assign.lease_id = Some(lease);
     f.assign.needs_cleanup = true;
+    f.assign.case.preconditions = vec!["已进入本人房间".into()];
     let body = json!({"account_id": account, "username": TEST_USER, "password": TEST_PASSWORD}).to_string();
     let http = FakeHttp::new(lease, node, StatusCode::OK, body).await;
     let calls = http.calls.clone();
@@ -507,7 +508,9 @@ test "$1" = '--case'
 test "$3" = '--account-id'
 test "$4" = '{account}'
 test "$5" = '--credentials-stdin'
-test "$#" -eq 5
+test "$6" = '--open-room'
+test "$7" = '--force-login'
+test "$#" -eq 7
 input=$(cat)
 case "$input" in *'"username":"{TEST_USER}"'*) ;; *) exit 91 ;; esac
 case "$input" in *'"password":"{TEST_PASSWORD}"'*) ;; *) exit 92 ;; esac
@@ -559,7 +562,8 @@ async fn 无租约时跳过登录且不请求凭证() {
     let msgs = f.setup_messages(Uuid::new_v4(), None, r#"set -eu
 test "$1" = '--case'
 test "$3" = '--skip-login'
-test "$#" -eq 3
+test "$4" = '--force-login'
+test "$#" -eq 4
 test -z "$(cat)"
 echo '{"type":"done","phase":"setup"}'
 "#).await;
@@ -879,6 +883,30 @@ async fn 录屏只在登录后到teardown前运行且索引日志不含凭证() 
     let uploads = uploads.lock().unwrap();
     assert_eq!(uploads.files, ["rec_01.mp4"]);
     assert_eq!(uploads.indexes, [serde_json::from_str::<serde_json::Value>(&index).unwrap()]);
+}
+
+#[tokio::test]
+async fn 关房失败仍判定并标记账号需要清理() {
+    let mut fixture = Fixture::new();
+    let execution = fixture.recording_executor(ModelEnd::Success).await;
+    let script = fixture.dir.join("hafa_automation");
+    let setup = fs::read_to_string(&script).unwrap();
+    let failure = format!(r#"if [ "$1" = '--teardown' ]; then
+    echo '{{"type":"error","msg":"关房失败","page":["{TEST_USER}","{TEST_PASSWORD}"]}}'
+    exit 1
+fi
+"#);
+    fs::write(script, failure + &setup).unwrap();
+
+    let node = execution.node;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let runner = Runner::new(execution, tx);
+    runner.spawn(node, fixture.assign.clone());
+    let messages = run_messages(&mut rx).await;
+    let result = fixture.judge_done(&messages);
+    assert_eq!(result.final_result, FinalResult::Passed);
+    assert!(result.cleanup_failed);
+    不含凭证(&serde_json::to_string(&messages).unwrap());
 }
 
 #[tokio::test]

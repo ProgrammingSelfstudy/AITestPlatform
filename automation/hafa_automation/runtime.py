@@ -8,6 +8,27 @@ from .device.base import Element, Locator
 
 LIST_TOP, LIST_BOTTOM = 163, 1487
 
+# 账号占位符：脚本里只写它，真实值只在平台执行时由 pytest 插件（从执行节点经 stdin 拿到）注入，用完即清。
+_PLACEHOLDER = re.compile(r"^\{\{account\.(username|password)\}\}$")
+_credentials: dict[str, str] | None = None
+
+
+def use_credentials(credentials: dict[str, str] | None) -> None:
+    """pytest 插件在领到账号租约时设置、用例结束时清空。其它地方不要调用。"""
+    global _credentials
+    _credentials = dict(credentials) if credentials else None
+
+
+def resolve_input(text: str) -> str:
+    """把 {{account.username}} / {{account.password}} 换成真实值；没有凭证时报错（不猜、不留空）。
+    报错信息里只出现占位符，不出现真实值。"""
+    match = _PLACEHOLDER.match(text)
+    if match is None:
+        return text
+    if not _credentials or not _credentials.get(match.group(1)):
+        raise AssertionError(f"这一步要输入 {text}，但当前没有注入账号凭证：只有在平台执行、领到账号租约时才会注入，本地回放做不了这一步")
+    return _credentials[match.group(1)]
+
 
 class Ui:
     """Page Object 共用的设备操作和断言等待。"""
@@ -82,18 +103,14 @@ class Ui:
         self._ui.tap_xy(int(x), int(y), wait, device=self.dev)
 
     def tap(self, text: str, *, xy: tuple[int, int] | None = None, exact: bool = True,
-            scroll: bool = False, wait: float = 1.0) -> None:
+            scroll: bool = False, wait: float = 1.0, offset: tuple[float, float] | None = None) -> None:
         """先按描述定位。原坐标还在命中范围内时点原坐标，否则点元素中心。
 
         找不到描述才用坐标；两者都没有时，text 为显式路径（以 / 或 .// 开头）才尝试 XPath。
         """
         target = self.scroll_to(text, exact=exact) if scroll else self.find(text, exact=exact)
-        if target is not None:
-            left, top, right, bottom = target.bounds
-            if xy is None or not (left <= xy[0] <= right and top <= xy[1] <= bottom):
-                xy = target.center
-        if xy is not None:
-            self.tap_xy(*xy, wait=wait)
+        if target is not None or xy is not None:
+            self._tap_found(target, xy, wait, f"「{text}」", offset)
             return
         if text.startswith(("/", ".//")):
             try:
@@ -104,6 +121,95 @@ class Ui:
                 self.wait(wait)
                 return
         raise AssertionError(f"找不到「{text}」。当前页面文字：{self.labels()[:15]}")
+
+    def _tap_found(self, target, xy, wait: float, what: str, offset: tuple[float, float] | None = None) -> None:
+        """有录制触点时按元素内比例还原；手写脚本仍可用 xy 或元素中心。"""
+        if target is not None:
+            left, top, right, bottom = target.bounds
+            if offset is not None:
+                rx, ry = offset
+                if not (0 <= rx <= 1 and 0 <= ry <= 1):
+                    raise ValueError("控件内触点比例必须在 0～1 之间")
+                x = min(left + round(rx * (right - left)), max(left, right - 1))
+                y = min(top + round(ry * (bottom - top)), max(top, bottom - 1))
+                xy = (x, y)
+            elif xy is None or not (left <= xy[0] <= right and top <= xy[1] <= bottom):
+                xy = target.center
+        if xy is None:
+            raise AssertionError(f"找不到{what}。当前页面文字：{self.labels()[:15]}")
+        self.tap_xy(*xy, wait=wait)
+
+    def tap_id(self, resource_id: str, *, xy: tuple[int, int] | None = None, wait: float = 1.0,
+               offset: tuple[float, float] | None = None) -> None:
+        """按控件 ID（resource-id）点击，同 ID 有多个时点第一个可点击的；找不到时用 xy 兜底。"""
+        found = [e for e in self.elements() if e.resource_id == resource_id]
+        target = next((e for e in found if e.clickable), found[0] if found else None)
+        self._tap_found(target, xy, wait, f"控件 ID「{resource_id}」", offset)
+
+    def tap_text(self, text: str, *, xy: tuple[int, int] | None = None, exact: bool = True, wait: float = 1.0,
+                 offset: tuple[float, float] | None = None) -> None:
+        """按控件文字（text 属性，原生控件和系统界面常见）点击；找不到时用 xy 兜底。"""
+        want = self._ui.normalize_label(text).strip()
+        found = [e for e in self.elements()
+                 if e.text and ((self._ui.normalize_label(e.text).strip() == want) if exact else want in self._ui.normalize_label(e.text))]
+        target = next((e for e in found if e.clickable), found[0] if found else None)
+        self._tap_found(target, xy, wait, f"文字「{text}」", offset)
+
+    def _by_hint(self, hint: str):
+        want = self._ui.normalize_label(hint).strip()
+        return next((e for e in self.elements() if self._ui.normalize_label(e.hint).strip() == want), None)
+
+    def tap_hint(self, hint: str, *, xy: tuple[int, int] | None = None, wait: float = 1.0,
+                 offset: tuple[float, float] | None = None) -> None:
+        """按输入框的提示文字（hint，如「Enter your email」）点击；找不到时用 xy 兜底。"""
+        self._tap_found(self._by_hint(hint), xy, wait, f"提示文字为「{hint}」的输入框", offset)
+
+    def type_hint(self, hint: str, text: str, *, xy: tuple[int, int] | None = None) -> None:
+        """在提示文字为 hint 的输入框里输入；清空旧值并收起键盘。找不到时用 xy 兜底聚焦。"""
+        target = self._by_hint(hint)
+        if target is not None:
+            self.dev.tap_input(target)
+        elif xy is not None:
+            self.tap_xy(*xy, wait=0)
+        else:
+            raise AssertionError(f"找不到提示文字为「{hint}」的输入框。当前页面文字：{self.labels()[:15]}")
+        self.wait(0.6)
+        self.dev.input_text(resolve_input(text))
+
+    def tap_near(self, anchor: str, dx: float, dy: float, *, by: str = "desc",
+                 xy: tuple[int, int] | None = None, wait: float = 1.0) -> None:
+        """点没有标签的图标（如弹窗的 X）：先找有标签的锚点控件，再按相对它中心的偏移点击。
+        by 是锚点的找法：desc（描述）/ id（控件 ID）/ text（文字）/ hint（提示文字）。
+        dx、dy 以屏幕宽度为单位（0.1 = 屏宽的 10%），720 和 1080 宽的手机都适用；找不到锚点时用 xy 兜底。"""
+        norm = self._ui.normalize_label
+        want = norm(anchor).strip()
+        field = {"desc": "description", "id": "resource_id", "text": "text", "hint": "hint"}.get(by)
+        if field is None:
+            raise ValueError(f"不支持的锚点找法：{by}")
+        target = next((e for e in self.elements() if norm(getattr(e, field, "") or "").strip() == want), None)
+        if target is not None:
+            width = self.dev.window_size()[0] if hasattr(self.dev, "window_size") else 720
+            cx, cy = target.center
+            xy = (round(cx + dx * width), round(cy + dy * width))
+        if xy is None:
+            raise AssertionError(f"找不到锚点「{anchor}」。当前页面文字：{self.labels()[:15]}")
+        self.tap_xy(*xy, wait=wait)
+
+    def _screen(self) -> tuple[int, int]:
+        return tuple(self.dev.window_size()) if hasattr(self.dev, "window_size") else (720, 1600)
+
+    def tap_ratio(self, rx: float, ry: float, *, wait: float = 1.0) -> None:
+        """点没有任何标签、附近也没有锚点的位置：按屏幕比例（0～1）点，不写像素坐标，分辨率不同的手机也对得上。
+        只是比写死像素好，界面一改版还是会点偏：这类控件要让研发补语义标签或 ID。"""
+        if not (0 <= rx <= 1 and 0 <= ry <= 1):
+            raise ValueError(f"屏幕比例要在 0～1 之间：({rx}, {ry})")
+        w, h = self._screen()
+        self.tap_xy(round(rx * w), round(ry * h), wait=wait)
+
+    def type_at(self, rx: float, ry: float, text: str) -> None:
+        """在没有任何标签的输入框里输入：按屏幕比例点它聚焦，再输入（清空旧值并收起键盘）。"""
+        self.tap_ratio(rx, ry, wait=0.6)
+        self.dev.input_text(resolve_input(text))
 
     def scroll_to(self, text: str, *, exact: bool = True, max_swipes: int = 10):
         """向上滑动，直到描述匹配的元素完整可见、页面不动或达到上限。"""
@@ -145,7 +251,7 @@ class Ui:
         else:
             raise AssertionError(f"找不到「{prev_label}」后面的输入框。当前页面文字：{self._labels(elements)[:15]}")
         self.wait(0.6)
-        self.dev.input_text(text)
+        self.dev.input_text(resolve_input(text))
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, duration: float = 0.8, wait: float = 1.0) -> None:
         """按住拖动；滑块的起点和终点应远离屏幕边缘。"""

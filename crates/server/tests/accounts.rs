@@ -875,6 +875,23 @@ async fn 派发消息包含租约和清理标志且不含凭证() {
 }
 
 #[tokio::test]
+async fn 关房失败时保留判定并冷却账号() {
+    let (w, c) = World::with_lease().await;
+    runs::mark_started(w.pool(), w.node, c.run_id).await.unwrap();
+    let execution = ExecutorDone { run_id: c.run_id, result: Verdict::Passed, reason: "已执行".into(), cost: None };
+    runs::executor_done(w.pool(), w.node, &execution).await.unwrap();
+    let judge = JudgeDone {
+        run_id: c.run_id,
+        judge_status: JudgeStatus::Completed,
+        final_result: FinalResult::Passed,
+        items: vec![protocol::JudgeItem { idx: 1, verdict: Verdict::Passed, evidence: "页面已显示".into(), file_refs: vec![] }],
+        cleanup_failed: true,
+    };
+    assert_eq!(runs::judge_done(w.pool(), w.node, &judge).await.unwrap().final_result, FinalResult::Passed);
+    w.assert_released(c.lease_id.unwrap(), true).await;
+}
+
+#[tokio::test]
 async fn 判定完成干净释放_受阻和取消按脏释放() {
     let (w, c) = World::with_lease().await;
     runs::mark_started(w.pool(), w.node, c.run_id).await.unwrap();
@@ -894,6 +911,7 @@ async fn 判定完成干净释放_受阻和取消按脏释放() {
         w.pool(),
         w.node,
         &JudgeDone {
+            cleanup_failed: false,
             run_id: c.run_id,
             judge_status: JudgeStatus::NotRun,
             final_result: FinalResult::Uncertain,

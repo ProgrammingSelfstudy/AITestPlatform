@@ -35,6 +35,7 @@ struct Fake {
     fail_input_cmd: AtomicBool,
     fail_dump_after_tap: AtomicBool,
     empty_dump: Mutex<Option<String>>,
+    focus: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -43,7 +44,7 @@ impl Fake {
             pages, cur: AtomicUsize::new(0), next,
             taps: Mutex::new(vec![]), swipes: Mutex::new(vec![]), typed: Mutex::new(vec![]), calls: Mutex::new(vec![]),
             fail_tap: AtomicBool::new(false), fail_input_unsupported: AtomicBool::new(false), fail_input_cmd: AtomicBool::new(false),
-            fail_dump_after_tap: AtomicBool::new(false), empty_dump: Mutex::new(None),
+            fail_dump_after_tap: AtomicBool::new(false), empty_dump: Mutex::new(None), focus: Mutex::new(None),
         })
     }
     /// 点击后页面不变的单页设备
@@ -102,6 +103,12 @@ impl DeviceApi for Fake {
     }
     async fn screen_size(&self) -> device::Result<(i32, i32)> {
         Ok((720, 1600))
+    }
+    async fn shell(&self, cmd: &str) -> device::Result<String> {
+        match (cmd, self.focus.lock().unwrap().clone()) {
+            ("dumpsys window", Some(pkg)) => Ok(format!("  mCurrentFocus=Window{{1a u0 {pkg}/.MainActivity}}\n")),
+            _ => Err(DeviceError::Unsupported("shell".into())),
+        }
     }
     async fn input_text(&self, text: &str, clear: bool) -> device::Result<()> {
         if self.fail_input_unsupported.load(Ordering::SeqCst) {
@@ -721,4 +728,23 @@ async fn 输入文字指定高危元素被拦截() {
     assert_need_human(&reply, "Pay Now");
     assert!(fake.taps().is_empty() && fake.typed.lock().unwrap().is_empty(), "命中高危绝不能点击或输入");
     assert_eq!(status(&s).await["steps"], 0);
+}
+
+#[tokio::test]
+async fn 前台是浏览器时拒绝触摸并转人工_回到被测app后人工处理才放行() {
+    let dev = Fake::still(vec![el("按钮", true, 100, 100, 300, 200)]);
+    *dev.focus.lock().unwrap() = Some("com.android.chrome".into());
+    let d = run_dir();
+    let mut c = cfg(&d, 10);
+    c.package = Some("com.hafa".into());
+    let srv = DeviceServer::new(dev.clone(), c).unwrap();
+    let r = srv.tap_xy(Parameters(TapXyArgs { x: 150, y: 150 })).await.unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert!(txt(&r).contains("need_human") && txt(&r).contains("浏览器"), "{}", txt(&r));
+    assert!(dev.taps().is_empty(), "离开被测 App 后不能再点");
+    // 已锁住：即使前台回到被测 App，也要等人工处理
+    *dev.focus.lock().unwrap() = Some("com.hafa".into());
+    let r = srv.tap_xy(Parameters(TapXyArgs { x: 150, y: 150 })).await.unwrap();
+    assert!(txt(&r).contains("need_human") || r.is_error == Some(true), "{}", txt(&r));
+    assert!(dev.taps().is_empty());
 }

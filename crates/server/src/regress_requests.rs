@@ -92,7 +92,8 @@ async fn release_devices(conn: &mut sqlx::PgConnection, node: Option<Uuid>) -> R
         "update devices d set status = 'idle'
          where d.status = 'busy' and ($1::uuid is null or d.node_id = $1)
            and not exists (select 1 from runs r where r.device_id = d.id and r.status in ('assigned','running','judging','node_lost'))
-           and not exists (select 1 from regression_requests q where q.node_id = d.node_id and q.serial = d.serial and q.status = 'running')",
+           and not exists (select 1 from regression_requests q where q.node_id = d.node_id and q.serial = d.serial and q.status = 'running')
+           and not exists (select 1 from trial_runs t where t.node_id = d.node_id and t.serial = d.serial and t.status = 'running')",
     )
     .bind(node)
     .execute(conn)
@@ -154,7 +155,8 @@ pub async fn claim(pool: &PgPool, node_id: Uuid, serial: &str) -> Result<Option<
     }
     let occupied: bool = sqlx::query_scalar(
         "select exists (select 1 from runs where device_id = $1 and status in ('assigned','running','judging','node_lost'))
-             or exists (select 1 from regression_requests where node_id = $2 and serial = $3 and status = 'running')",
+             or exists (select 1 from regression_requests where node_id = $2 and serial = $3 and status = 'running')
+             or exists (select 1 from trial_runs where node_id = $2 and serial = $3 and status = 'running')",
     )
     .bind(device_id)
     .bind(node_id)

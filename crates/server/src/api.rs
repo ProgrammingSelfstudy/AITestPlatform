@@ -164,6 +164,20 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/scripts/{id}/approve", post(crate::scripts_api::approve).route_layer(authorize_write.clone()))
         .route("/api/scripts/{id}/retire", post(crate::scripts_api::retire).route_layer(authorize_write.clone()))
         .route("/api/scripts/{id}/reject", post(crate::scripts_api::reject).route_layer(authorize_write.clone()))
+        // 录制用例和试跑
+        .route("/api/projects/{project}/recorded-cases", get(crate::trials_api::list).post(crate::trials_api::save).route_layer(authorize_write.clone()))
+        .route("/api/projects/{project}/trial-accounts", get(crate::trials_api::accounts))
+        .route("/api/recorded-cases/{id}", get(crate::trials_api::detail))
+        .route("/api/recorded-cases/{id}/start-state", post(crate::trials_api::set_start_state).route_layer(authorize_write.clone()))
+        .route("/api/recorded-cases/{id}/delete", post(crate::trials_api::delete).route_layer(authorize_write.clone()))
+        .route("/api/recorded-cases/{id}/versions", get(crate::trials_api::versions))
+        .route("/api/recorded-cases/{id}/restore", post(crate::trials_api::restore).route_layer(authorize_write.clone()))
+        .route("/api/recorded-cases/{id}/trials", post(crate::trials_api::create_trial).route_layer(authorize_write.clone()))
+        .route("/api/trial-runs/{id}/cancel", post(crate::trials_api::cancel_trial).route_layer(authorize_write.clone()))
+        .route("/api/node/trial-runs/claim", put(crate::trials_api::claim))
+        .route("/api/node/trial-runs/abandon", put(crate::trials_api::abandon))
+        .route("/api/node/trial-runs/{id}/credentials", get(crate::trials_api::credentials))
+        .route("/api/node/trial-runs/{id}/result", put(crate::trials_api::result))
         .with_state(ApiState {
             app,
             paths,
@@ -1077,6 +1091,14 @@ struct RunDetail {
     recordings: Vec<SignedRecording>,
     evidence_expires_at: i64,
     evidence_key_id: Uuid,
+    /// 这次运行用的是哪类测试账号（只有身份和来源，不带用户名、密码和账号编号）；没租账号的运行为 null
+    account: Option<RunAccount>,
+}
+
+#[derive(Serialize)]
+struct RunAccount {
+    identities: Vec<String>,
+    source: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1093,11 +1115,26 @@ async fn run_detail(
     let id: Uuid = id
         .parse()
         .map_err(|_| (StatusCode::NOT_FOUND, "没有这个 run".into()))?;
-    let detail = load_run(state.app.pool(), id, state.evidence_signer)
+    let mut detail = load_run(state.app.pool(), id, state.evidence_signer)
         .await
         .map_err(|e| internal("查询 run 详情失败", e))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "没有这个 run".into()))?;
+    detail.account = load_run_account(&state, id).await.map_err(|e| internal("查询运行用的账号失败", e))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(detail)))
+}
+
+/// 这次运行租的账号的身份和来源。运行详情等同于报告，不放任何能认出具体账号的内容（规则 2）。
+async fn load_run_account(state: &ApiState, run_id: Uuid) -> Result<Option<RunAccount>, sqlx::Error> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "select a.identities, a.source
+         from account_leases l join test_accounts a on a.id = l.account_id
+         where l.run_id = $1 order by l.acquired_at desc limit 1",
+    )
+    .bind(run_id)
+    .fetch_optional(state.app.pool())
+    .await?;
+    Ok(row.map(|r| RunAccount { identities: r.get("identities"), source: r.get("source") }))
 }
 
 async fn load_run(
@@ -1229,6 +1266,7 @@ async fn load_run(
         recordings,
         evidence_expires_at,
         evidence_key_id: signer.id,
+        account: None, // 由 run_detail 处理函数再填
     }))
 }
 

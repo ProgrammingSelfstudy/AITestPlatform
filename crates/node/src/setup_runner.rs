@@ -50,10 +50,26 @@ pub struct SetupSpec {
     pub account: Option<AccountArg>,
     pub teardown: bool,
     pub keep_room: bool,
+    /// 用例要求手机已在本人房间里：登录后先开播（见 `needs_own_room`）
+    pub open_room: bool,
     pub force_login: bool,
     pub timeout: Duration,
     /// 传给脚本的基础环境变量（HOME、PATH 等），其余一概不传
     pub base_env: Vec<(String, String)>,
+}
+
+/// 只为明确要求本人已在自己房间的通用用例开播。旧语聊房用例仍按 Python 的规格表准备。
+pub fn needs_own_room(preconditions: &[String]) -> bool {
+    let rooms = ["本人房间", "自己的房间", "本人直播间", "自己的直播间"];
+    let states = ["已进入", "已登录并进入", "已经进入", "已在", "已位于", "当前在", "当前位于"];
+    preconditions.iter().flat_map(|condition| condition.split(['，', '。', '；', ',', ';', '\n'])).any(|clause| {
+        let state = clause.trim().trim_end_matches(['中', '内', '里']);
+        let Some(prefix) = rooms.iter().find_map(|room| state.strip_suffix(room)) else { return false };
+        // 别把“确认是否已在本人房间”或“并非已进入本人房间”等描述当成开播授权。
+        states.iter().any(|verb| prefix.strip_suffix(verb).is_some_and(|subject| {
+            matches!(subject.trim(), "" | "用户" | "房主" | "主播" | "{{account.username}}" | "房主 {{account.username}}" | "主播 {{account.username}}")
+        }))
+    })
 }
 
 impl SetupSpec {
@@ -73,6 +89,7 @@ impl SetupSpec {
             account: None,
             teardown: false,
             keep_room: false,
+            open_room: false,
             force_login: false,
             timeout: Duration::from_secs(600),
             base_env: std::env::vars().filter(|(k, _)| keep.contains(&k.as_str())).collect(),
@@ -94,6 +111,9 @@ impl SetupSpec {
             }
             if self.keep_room {
                 a.push("--keep-room".into());
+            }
+            if self.open_room {
+                a.push("--open-room".into());
             }
             if self.force_login {
                 a.push("--force-login".into());
@@ -256,5 +276,31 @@ pub async fn run_setup(spec: &SetupSpec, mut on_event: impl FnMut(&Event)) -> Se
         (Some(3), Some(e)) => SetupResult::NeedHuman { reason: e.msg },
         (Some(4), _) => SetupResult::NeedCredentials,
         (c, e) => SetupResult::Crashed { code: c, detail: e.map(|e| e.msg).filter(|m| !m.is_empty()).unwrap_or(stderr_tail) },
+    }
+}
+
+#[cfg(test)]
+mod needs_room_tests {
+    use super::*;
+
+    fn p(s: &str) -> Vec<String> {
+        vec![s.to_string()]
+    }
+
+    #[test]
+    fn 明确在本人房间才开播() {
+        assert!(needs_own_room(&p("房主 {{account.username}} 已登录并进入本人房间；参与资格已生效。")));
+        assert!(!needs_own_room(&p("已用房主账号登录，当前位于主播中心。")));
+        assert!(!needs_own_room(&p("用户未登录，停在欢迎页。")));
+        assert!(!needs_own_room(&p("已在本人房间入口")));
+        assert!(!needs_own_room(&p("确认是否已在本人房间")));
+        assert!(!needs_own_room(&[]));
+    }
+
+    #[test]
+    fn 房间外_管理员_公会长不开播() {
+        assert!(!needs_own_room(&p("已使用房主账号登录，当前在房间外，可见本人房间入口。")));
+        assert!(!needs_own_room(&p("A 机是目标房间的当前管理员而非房主。")));
+        assert!(!needs_own_room(&p("已使用公会长账号登录，当前位于数据中心。")));
     }
 }

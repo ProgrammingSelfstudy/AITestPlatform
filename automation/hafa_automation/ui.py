@@ -65,6 +65,16 @@ def wait_for(text: str, timeout: float = 10) -> bool:
     return False
 
 
+def wait_for_any(texts: list[str] | tuple[str, ...], timeout: float = 10) -> bool:
+    """页面上出现任意一个文字就算到了（同一个页面不同账号看到的文字可能不一样，不能只认一个）。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        if any(has(t) for t in texts):
+            return True
+        time.sleep(1)
+    return False
+
+
 def find(text: str, exact: bool = False, *, candidates: list[Element] | None = None,
          clickable: bool | None = None, description_only: bool = False) -> Element | None:
     """返回第一个 content-desc 命中的元素；优先可点击的。"""
@@ -91,6 +101,30 @@ def tap_text(text: str, exact: bool = False, wait: float = 1.5):
     dev.tap(*e.center)
     time.sleep(wait)
     return e
+
+
+REF_W, REF_H = 720, 1600   # 写死的坐标都是在这台尺寸的主测试机（OPPO）上量的
+
+
+def scale(x: int, y: int, *, device: Device | None = None) -> tuple[int, int]:
+    """把主测试机（720×1600）上量的坐标按当前手机的屏幕尺寸等比换算。取不到尺寸就原样返回。"""
+    source = dev if device is None else device
+    try:
+        w, h = source.window_size()
+    except Exception:  # noqa: BLE001  假设备、取尺寸失败：按原坐标
+        return x, y
+    return round(x * w / REF_W), round(y * h / REF_H)
+
+
+def tap_ref(x: int, y: int, wait: float = 1.5, *, device: Device | None = None):
+    """点没有标签的图标：坐标是在主测试机上量的，按当前手机等比换算后再点（换手机不会点偏到别处）。"""
+    tap_xy(*scale(x, y, device=device), wait, device=device)
+
+
+def find_hint(hint: str, candidates: list[Element] | None = None) -> Element | None:
+    """按输入框的提示文字（hint）找输入框，如「Enter your email」。"""
+    items = elements() if candidates is None else candidates
+    return next((e for e in items if normalize_label(getattr(e, "hint", "")).strip() == hint), None)
 
 
 def tap_xy(x: int, y: int, wait: float = 1.5, *, device: Device | None = None):

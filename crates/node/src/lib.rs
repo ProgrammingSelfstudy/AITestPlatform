@@ -15,6 +15,7 @@ pub mod regress_poll;
 pub mod regress_run;
 pub mod selfcheck_run;
 pub mod setup_runner;
+pub mod trial_poll;
 mod uploader;
 
 use std::collections::{HashMap, HashSet, VecDeque};

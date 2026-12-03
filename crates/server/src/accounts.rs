@@ -278,7 +278,7 @@ impl Default for PoolSettings {
 }
 
 impl PoolSettings {
-    fn from_env() -> Option<Self> {
+    pub(crate) fn from_env() -> Option<Self> {
         let mut settings = Self::default();
         match std::env::var("HAFA_ACCOUNTS_ENV") {
             Ok(env) if valid_env(&env) => settings.env = env,

@@ -1003,3 +1003,122 @@ export async function fetchText(path: string, signal?: AbortSignal): Promise<str
   const response = await request(path, { signal });
   return response.text();
 }
+
+// ---------------------------------------------------------------- 录制用例和试跑
+
+export type StartState = "logged_in" | "logged_out" | "any";
+export type TrialStatus = "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
+
+export interface TrialRun {
+  id: string;
+  case_version: number;
+  node_id: string;
+  serial: string;
+  account_mode: "none" | "identity" | "account";
+  account_identity: string | null;
+  /** 用到的账号的昵称（页面只看到昵称） */
+  account_nickname: string | null;
+  start_state: StartState;
+  status: TrialStatus;
+  detail: string;
+  output: string;
+  duration_ms: number | null;
+  requested_by: string | null;
+  requested_at: string;
+  finished_at: string | null;
+}
+
+export interface RecordedCase {
+  id: string;
+  code: string;
+  title: string;
+  preconditions: string[];
+  steps: string[];
+  expected: { idx: number; text: string }[];
+  script: string;
+  start_state: StartState;
+  version: number;
+  updated_by: string | null;
+  updated_at: string;
+  last_trial: TrialRun | null;
+}
+
+export interface NewRecordedCase {
+  code: string;
+  title: string;
+  preconditions: string[];
+  steps: string[];
+  expected: { idx: number; text: string }[];
+  script: string;
+  start_state: StartState;
+  /** 编号已存在时是否覆盖（旧版本会进历史）。不给就不覆盖 */
+  overwrite?: boolean;
+}
+
+export interface RecordedVersion {
+  version: number;
+  title: string;
+  preconditions: string[];
+  steps: string[];
+  expected: { idx: number; text: string }[];
+  script: string;
+  start_state: StartState;
+  saved_by: string | null;
+  saved_at: string;
+}
+
+export interface NewTrial {
+  node_id: string;
+  serial: string;
+  account_mode: "none" | "identity" | "account";
+  account_identity?: string;
+  account_id?: string;
+}
+
+/** 选账号用：只有昵称、用户类型、状态，没有账号本身和密码 */
+export interface TrialAccount {
+  id: string;
+  nickname: string;
+  identities: string[];
+  status: string;
+  device_serial: string | null;
+}
+
+export const fetchRecordedCases = (project: string, signal?: AbortSignal) =>
+  get<RecordedCase[]>(`/api/projects/${encodeURIComponent(project)}/recorded-cases`, signal);
+export const fetchRecordedCase = (id: string, signal?: AbortSignal) =>
+  get<{ case: RecordedCase; trials: TrialRun[] }>(`/api/recorded-cases/${encodeURIComponent(id)}`, signal);
+export const fetchTrialAccounts = (project: string, signal?: AbortSignal) =>
+  get<TrialAccount[]>(`/api/projects/${encodeURIComponent(project)}/trial-accounts`, signal);
+
+export async function saveRecordedCase(project: string, body: NewRecordedCase, token: string, userName: string): Promise<{ id: string; version: number }> {
+  const response = await post(`/api/projects/${encodeURIComponent(project)}/recorded-cases`, body, token, userHeaders(userName));
+  return (await response.json()) as { id: string; version: number };
+}
+
+export async function setRecordedStartState(id: string, startState: StartState, token: string, userName: string): Promise<void> {
+  await post(`/api/recorded-cases/${encodeURIComponent(id)}/start-state`, { start_state: startState }, token, userHeaders(userName));
+}
+
+export async function deleteRecordedCase(id: string, token: string, userName: string): Promise<void> {
+  await post(`/api/recorded-cases/${encodeURIComponent(id)}/delete`, {}, token, userHeaders(userName));
+}
+
+/** 在自己的节点上排一次试跑。服务端校验节点是发起人的（谁发起谁用自己的手机）。 */
+export async function createTrial(caseId: string, body: NewTrial, token: string, userName: string): Promise<{ id: string }> {
+  const response = await post(`/api/recorded-cases/${encodeURIComponent(caseId)}/trials`, body, token, userHeaders(userName));
+  return (await response.json()) as { id: string };
+}
+
+export const fetchRecordedVersions = (id: string, signal?: AbortSignal) =>
+  get<RecordedVersion[]>(`/api/recorded-cases/${encodeURIComponent(id)}/versions`, signal);
+
+/** 恢复成某个历史版本：存成新版本（版本号继续往上），当前版本进历史。 */
+export async function restoreRecordedVersion(id: string, version: number, token: string, userName: string): Promise<{ version: number }> {
+  const response = await post(`/api/recorded-cases/${encodeURIComponent(id)}/restore`, { version }, token, userHeaders(userName));
+  return (await response.json()) as { version: number };
+}
+
+export async function cancelTrial(id: string, token: string, userName: string): Promise<void> {
+  await post(`/api/trial-runs/${encodeURIComponent(id)}/cancel`, {}, token, userHeaders(userName));
+}

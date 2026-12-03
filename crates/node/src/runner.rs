@@ -39,6 +39,7 @@ pub struct Reporter {
     node_id: Uuid,
     tx: mpsc::UnboundedSender<NodeMsg>,
     start_confirmed: bool,
+    cleanup_failed: bool,
     /// 是否已经给出最终结果（判定完成或受阻）
     terminal: Arc<AtomicBool>,
 }
@@ -70,10 +71,14 @@ impl Reporter {
         self.send(NodeMsg::ExecutorDone(ExecutorDone { run_id: self.run_id, result, reason, cost }));
     }
 
+    pub(crate) fn mark_cleanup_failed(&mut self) {
+        self.cleanup_failed = true;
+    }
+
     /// 判定完成：这是最终结果之一。Judge 没跑成时 `status` 不是 `Completed`，最终结果必须是 `Uncertain`。
     pub fn judge_done(&self, status: JudgeStatus, final_result: FinalResult, items: Vec<JudgeItem>) {
         self.terminal.store(true, Ordering::SeqCst);
-        self.send(NodeMsg::JudgeDone(JudgeDone { run_id: self.run_id, judge_status: status, final_result, items }));
+        self.send(NodeMsg::JudgeDone(JudgeDone { cleanup_failed: self.cleanup_failed, run_id: self.run_id, judge_status: status, final_result, items }));
     }
 
     /// 多个判定员时，每个人各自的评审结果；在 `judge_done` 之前上报，服务端按「一致才采用」汇总。
@@ -104,7 +109,7 @@ impl Reporter {
 
     #[cfg(test)]
     pub(crate) fn for_test(node_id: Uuid, run_id: Uuid, tx: mpsc::UnboundedSender<NodeMsg>) -> Self {
-        Self { run_id, node_id, tx, start_confirmed: false, terminal: Arc::new(AtomicBool::new(false)) }
+        Self { run_id, node_id, tx, start_confirmed: false, cleanup_failed: false, terminal: Arc::new(AtomicBool::new(false)) }
     }
 }
 
@@ -151,7 +156,7 @@ impl<E: RunExecutor> Runner<E> {
             tracing::warn!(%run_id, "这个 run 已经在执行，忽略重复下发");
             return;
         }
-        let rep = Reporter { run_id, node_id, tx: self.out.clone(), start_confirmed, terminal: Arc::new(AtomicBool::new(false)) };
+        let rep = Reporter { run_id, node_id, tx: self.out.clone(), start_confirmed, cleanup_failed: false, terminal: Arc::new(AtomicBool::new(false)) };
         let (exec, rep2) = (self.exec.clone(), rep.clone());
         let handle = tokio::spawn(async move {
             let inner = AbortOnDrop(tokio::spawn(async move { exec.execute(assign, rep).await }));

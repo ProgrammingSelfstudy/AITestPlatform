@@ -2277,6 +2277,7 @@ async fn run详情返回有序步骤与逐条证据并过滤凭证字段() {
         pool,
         world.node,
         &JudgeDone {
+            cleanup_failed: false,
             run_id,
             final_result: FinalResult::Passed,
             judge_status: JudgeStatus::Completed,

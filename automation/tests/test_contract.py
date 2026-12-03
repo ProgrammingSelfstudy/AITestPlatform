@@ -6,6 +6,7 @@ import pytest
 
 from hafa_automation import case_setup, setup_env
 from hafa_automation.setup_env import EXIT_CREDS, EXIT_HUMAN, EXIT_STEP, EXIT_USAGE
+from hafa_automation.device.base import Element
 from tests.conftest import FakeDev, el
 
 USER, PWD = "tester@example.com", "S3cretPassw0rd!"
@@ -23,6 +24,11 @@ def login_pages(typed_into_field: bool = False):
     def email_page(dev):
         fields = [el("Enter your email and password", (0, 100, 720, 160), False)]
         fields += [el(t, (40, 480, 680, 560)) for t in dev.typed]   # 输入框内容出现在页面文字里
+        # 真机上 Flutter 的输入框只有提示文字（hint），没有 content-desc
+        fields += [Element(index=90, description="", text="", resource_id="", class_name="android.widget.EditText",
+                           clickable=True, bounds=(40, 330, 680, 400), hint="Enter your email"),
+                   Element(index=91, description="", text="", resource_id="", class_name="android.widget.EditText",
+                           clickable=True, bounds=(40, 420, 680, 470), hint="Password")]
         fields.append(el("Login", (40, 800, 680, 900)))
         return fields
 
@@ -188,6 +194,25 @@ def test_登录态缓存按设备分开():
     assert "TESTSERIAL" in setup_env.STATE_FILE.name
 
 
+@pytest.mark.parametrize("case", ["TC-REC-01", "TC-01"])
+def test_未登录起始状态切到调试环境并清除旧账号缓存(case, install, monkeypatch):
+    dev = install(FakeDev({"release": [el("Welcome to Hafa"), el("Switch to debug environment")],
+                           "debug": [el("Welcome to Hafa"), el("Switch to release environment")]},
+                          "release", on_tap=lambda *args: "debug"))
+    monkeypatch.setattr(setup_env, "ensure_awake", lambda: None)
+    setup_env._write_state(account="old")
+    assert setup_env.main(["--case", case, "--logout"]) == 0
+    assert dev.cur == "debug" and not dev.typed and setup_env._read_state()["account"] is None
+
+
+def test_未登录起始状态无法确认调试环境时报错(install, monkeypatch):
+    dev = install(FakeDev({"welcome": [el("Welcome to Hafa"), el("Switch to debug environment")]}, "welcome"))
+    monkeypatch.setattr(setup_env, "ensure_awake", lambda: None)
+    with pytest.raises(SystemExit) as failure:
+        setup_env.main(["--case", "TC-REC-01", "--logout"])
+    assert failure.value.code == EXIT_STEP and not dev.typed
+
+
 # ---------------------------------------------------------------- 用例规格
 
 def test_用例规格():
@@ -211,3 +236,42 @@ def test_新模块用例走通用准备_不要求音频也不开语聊房(instal
     ev = events(capsys)
     assert ev[-1] == {"type": "done", "phase": "setup", "case": "GEN-abc123-1", "generic": True}
     assert dev.launched, "通用准备应启动被测应用"
+
+
+def test_登录不靠坐标_换成1080宽的手机也能找到输入框和登录按钮(install, capsys):
+    # 三星 1080×2340 上实测的位置：和 720 宽的 OPPO 完全不同
+    class Big(FakeDev):
+        def window_size(self):
+            return (1080, 2340)
+
+        def elements(self):
+            if self.cur == "email":
+                return [el("Enter your email and password to log in", (126, 374, 929, 439), False),
+                        Element(0, "", "", "", "android.widget.EditText", True, (129, 673, 951, 821), hint="Enter your email"),
+                        Element(1, "", "", "", "android.widget.EditText", True, (129, 859, 841, 1008), hint="Password"),
+                        el("Login", (483, 1199, 597, 1263))]
+            return list(self.pages[self.cur])
+
+    def on_tap(cur, x, y, dev):
+        if cur == "welcome" and 1198 <= y <= 1298:
+            return "email"
+        if cur == "email" and 1199 <= y <= 1263:
+            return "home" if dev.typed == [USER, PWD] else "email"
+        return cur
+
+    pages = {"welcome": [el("Welcome to Hafa", (195, 702, 525, 750), False), el("Switch to release environment", (48, 814, 672, 886)),
+                         el("Email Login", (48, 1198, 672, 1298))], "home": HOME}
+    dev = install(Big(pages, "welcome", on_tap))
+    setup_env.CREDS = {"username": USER, "password": PWD}
+    setup_env.login()
+    assert dev.typed == [USER, PWD] and dev.cur == "home"
+
+
+def test_没标签的图标按屏幕等比换算():
+    from hafa_automation import ui
+
+    class D:
+        def window_size(self):
+            return (1080, 2400)
+    assert ui.scale(360, 800, device=D()) == (540, 1200)
+    assert ui.scale(360, 800, device=object()) == (360, 800), "取不到尺寸就按原坐标"

@@ -88,7 +88,7 @@ fn item(idx: u32, v: Verdict) -> JudgeItem {
 }
 
 fn judge(run: Uuid, fin: FinalResult, items: Vec<JudgeItem>) -> JudgeDone {
-    JudgeDone { run_id: run, judge_status: JudgeStatus::Completed, final_result: fin, items }
+    JudgeDone { cleanup_failed: false, run_id: run, judge_status: JudgeStatus::Completed, final_result: fin, items }
 }
 
 /// 把一个 run 推进到 running。
@@ -343,7 +343,7 @@ async fn judge没跑成_最终结果一律待确认_不用执行员自评顶替(
     let t = task(&w, &["A"]).await;
     runs::claim_next(w.st.pool(), w.node).await.unwrap();
     to_judging(&w, t.run_ids[0]).await; // 执行员自评是 passed
-    let j = JudgeDone { run_id: t.run_ids[0], judge_status: JudgeStatus::Failed, final_result: FinalResult::Passed, items: vec![item(1, Verdict::Passed), item(2, Verdict::Passed)] };
+    let j = JudgeDone { cleanup_failed: false, run_id: t.run_ids[0], judge_status: JudgeStatus::Failed, final_result: FinalResult::Passed, items: vec![item(1, Verdict::Passed), item(2, Verdict::Passed)] };
     let out = runs::judge_done(w.st.pool(), w.node, &j).await.unwrap();
     assert_eq!(out.final_result, FinalResult::Uncertain, "Judge 没跑成时，执行员的 passed 绝不能变成最终结果");
     let n: i64 = sqlx::query_scalar("select count(*) from judge_items where run_id = $1").bind(t.run_ids[0]).fetch_one(w.st.pool()).await.unwrap();

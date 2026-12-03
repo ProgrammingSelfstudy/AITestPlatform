@@ -340,6 +340,7 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
                    and ($2::text is null or d.serial > $2)
                    and not exists (select 1 from runs x where x.device_id = d.id and x.status in ('assigned','running','judging','node_lost'))
                    and not exists (select 1 from regression_requests q where q.node_id = d.node_id and q.serial = d.serial and q.status = 'running')
+                   and not exists (select 1 from trial_runs t where t.node_id = d.node_id and t.serial = d.serial and t.status = 'running')
                  order by d.serial for update of d skip locked limit 1",
             )
             .bind(node_id)
@@ -678,7 +679,7 @@ pub async fn judge_done(pool: &PgPool, node_id: Uuid, j: &JudgeDone) -> Res<Judg
         .bind(final_str(computed))
         .execute(&mut *tx)
         .await?;
-    release_resources(&mut tx, j.run_id, false).await?;
+    release_resources(&mut tx, j.run_id, j.cleanup_failed).await?;
     tx.commit().await?;
     Ok(JudgeOutcome { final_result: computed, overridden })
 }

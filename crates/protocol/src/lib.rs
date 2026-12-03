@@ -481,6 +481,9 @@ pub struct ExecutorDone {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JudgeDone {
     pub run_id: Uuid,
+    /// 执行后环境清理失败，归还账号时要冷却并标记下次清理。旧节点默认为干净。
+    #[serde(default)]
+    pub cleanup_failed: bool,
     pub judge_status: JudgeStatus,
     /// Judge 没跑成时必须是 `Uncertain`，不得用执行员自评顶替
     pub final_result: FinalResult,
@@ -844,6 +847,7 @@ mod tests {
         }));
         roundtrip(NodeMsg::ExecutorDone(ExecutorDone { run_id, result: Verdict::Uncertain, reason: "r".into(), cost: None }));
         roundtrip(NodeMsg::JudgeDone(JudgeDone {
+            cleanup_failed: false,
             run_id, judge_status: JudgeStatus::Failed, final_result: FinalResult::Uncertain, items: vec![],
         }));
         roundtrip(NodeMsg::NeedHuman(NeedHuman { run_id, kind: HumanKind::Danger, reason: "支付页".into() }));
@@ -991,9 +995,15 @@ mod tests {
     }
 
     #[test]
+    fn 旧节点的判定结果默认收尾成功() {
+        let old = json!({"run_id": Uuid::nil(), "judge_status": "not_run", "final_result": "uncertain", "items": []});
+        assert!(!serde_json::from_value::<JudgeDone>(old).unwrap().cleanup_failed);
+    }
+
+    #[test]
     fn judge没跑成时最终结果是待确认() {
         // 固定这个语义：Judge 失败时 final_result 只能是 Uncertain，不能由调用方改成 Passed。
-        let done = JudgeDone { run_id: Uuid::nil(), judge_status: JudgeStatus::Failed, final_result: FinalResult::Uncertain, items: vec![] };
+        let done = JudgeDone { cleanup_failed: false, run_id: Uuid::nil(), judge_status: JudgeStatus::Failed, final_result: FinalResult::Uncertain, items: vec![] };
         assert_eq!(done.final_result, FinalResult::Uncertain);
     }
 

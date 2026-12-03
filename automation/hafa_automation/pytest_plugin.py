@@ -116,10 +116,22 @@ def _case_env(request):
         pytest.fail('请用 @pytest.mark.case("TC-xx") 指定一个有效的用例号', pytrace=False)
 
     lease_id = os.environ.get("HAFA_ACCOUNT_ID")
+    # 起始状态：logged_in（默认，setup 用租到的账号登录）/ logged_out（退出到欢迎页，登录类用例）/ any（不处理登录）
+    start = os.environ.get("HAFA_START_STATE", "logged_in")
     args = ["--case", case]
+    send_credentials = False
     if lease_id:
         _read_credentials(request.config)
+        # 脚本里输入 {{account.xxx}} 时由运行时换成真实值；用例结束立即清掉
+        from . import runtime
+
+        runtime.use_credentials(request.config.stash[_CREDENTIALS])
+        request.addfinalizer(partial(runtime.use_credentials, None))
+    if start == "logged_out":
+        args.append("--logout")
+    elif lease_id and start == "logged_in":
         args.extend(["--account-id", lease_id, "--credentials-stdin"])
+        send_credentials = True
     else:
         args.append("--skip-login")
     if os.environ.get("HAFA_ARTIFACT_DIR"):
@@ -127,7 +139,7 @@ def _case_env(request):
 
     # 即使前置失败，也要在失败采集完成后尝试关掉可能已经打开的房间。
     request.addfinalizer(partial(_run_setup, request.config, ["--teardown"]))
-    _run_setup(request.config, args, send_credentials=bool(lease_id))
+    _run_setup(request.config, args, send_credentials=send_credentials)
 
 
 def _save_failure(item, report, credentials: dict[str, str] | None) -> None:

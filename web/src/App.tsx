@@ -8,6 +8,8 @@ import ModulesPage from "./ModulesPage";
 import ConfigsPage from "./ConfigsPage";
 import ConfigDetailPage from "./ConfigDetailPage";
 import AccountsPage from "./AccountsPage";
+import RecorderPage from "./RecorderPage";
+import RecordedCasesPage from "./RecordedCasesPage";
 import ModuleDetailPage from "./ModuleDetailPage";
 import RunPage from "./RunPage";
 import { TaskPage, TasksPage } from "./TasksPage";
@@ -15,7 +17,7 @@ import "./styles.css";
 import "./configs.css";
 
 type Mode = "light" | "dark";
-type Route = { page: "nodes" | "tasks" | "scripts" | "roles" | "modules" | "configs" | "accounts" | "missing" } | { page: "task" | "run" | "module" | "config" | "account_identity"; id: string };
+type Route = { page: "nodes" | "tasks" | "scripts" | "roles" | "modules" | "configs" | "accounts" | "recorder" | "recorded" | "missing" } | { page: "task" | "run" | "module" | "config" | "account_identity"; id: string };
 
 function readRoute(): Route {
   const hash = window.location.hash;
@@ -24,6 +26,8 @@ function readRoute(): Route {
   if (hash === "#/scripts") return { page: "scripts" };
   if (hash === "#/roles") return { page: "roles" };
   if (hash === "#/modules") return { page: "modules" };
+  if (hash === "#/recorder") return { page: "recorder" };
+  if (hash === "#/recorded") return { page: "recorded" };
   if (hash === "#/configs") return { page: "configs" };
   if (hash === "#/configs/accounts") return { page: "accounts" };
   // 某个身份下的账号；「none」= 没选身份的账号
@@ -60,6 +64,8 @@ const BREADCRUMB: Record<Route["page"], string> = {
   configs: "参数配置",
   config: "配置详情",
   accounts: "账号",
+  recorder: "录制测试",
+  recorded: "录制用例",
   account_identity: "用户类型下的账号",
   module: "模块详情",
   task: "任务详情",
@@ -143,7 +149,9 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
   const roles = route.page === "roles";
   const modules = route.page === "modules" || route.page === "module";
   const configs = route.page === "configs" || route.page === "config";
-  const tasks = !nodes && !scripts && !roles && !modules && !configs && route.page !== "missing";
+  const recorder = route.page === "recorder";
+  const recorded = route.page === "recorded";
+  const tasks = !nodes && !scripts && !roles && !modules && !configs && !recorder && !recorded && route.page !== "missing";
 
   return (
     <div className="app-shell">
@@ -186,6 +194,19 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
                 <polyline points="8 6 2 12 8 18" />
               </svg>
               <span>回归脚本</span>
+            </a>
+            <a href="#/recorder" aria-current={recorder ? "page" : undefined}>
+              <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <circle cx="12" cy="12" r="3" fill="currentColor" />
+              </svg>
+              <span>录制测试</span>
+            </a>
+            <a href="#/recorded" aria-current={recorded ? "page" : undefined}>
+              <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4" />
+              </svg>
+              <span>录制用例</span>
             </a>
             <a href="#/roles" aria-current={roles ? "page" : undefined}>
               <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -252,6 +273,8 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
           {route.page === "nodes" && <NodesPage />}
           {route.page === "tasks" && <TasksPage />}
           {route.page === "scripts" && <ScriptsPage />}
+          {route.page === "recorder" && <RecorderPage />}
+          {route.page === "recorded" && <RecordedCasesPage />}
           {route.page === "roles" && <RolesPage />}
           {route.page === "modules" && <ModulesPage />}
           {route.page === "configs" && <ConfigsPage />}

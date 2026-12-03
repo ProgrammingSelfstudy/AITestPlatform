@@ -1477,6 +1477,7 @@ dependencies = [
  "protocol",
  "rand 0.10.4",
  "reqwest",
+ "roxmltree",
  "serde",
  "serde_json",
  "serde_yaml_ng",

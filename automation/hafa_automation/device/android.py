@@ -131,8 +131,10 @@ class AndroidDevice(Device):
             desc = node.get("content-desc") or ""
             text = node.get("text") or ""
             rid = node.get("resource-id") or ""
+            hint = node.get("hint") or ""
+            password = node.get("password") == "true"
             # 只保留有信息或可点击的节点
-            if not (desc or text or rid or node.get("clickable") == "true"):
+            if not (desc or text or rid or hint or password or node.get("clickable") == "true"):
                 continue
             out.append(
                 Element(
@@ -143,6 +145,9 @@ class AndroidDevice(Device):
                     class_name=node.get("class") or "",
                     clickable=node.get("clickable") == "true",
                     bounds=_parse_bounds(node.get("bounds", "")),
+                    hint=hint,
+                    package=node.get("package") or "",
+                    sensitive_input=password,
                 )
             )
         return out

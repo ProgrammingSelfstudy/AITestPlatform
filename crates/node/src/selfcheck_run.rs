@@ -111,6 +111,12 @@ pub(crate) fn describe(passed: bool, code: Option<i32>, output: &str, case_code:
 
 /// 跑 pytest，返回（退出码，合并后的输出）。超时杀整个进程组并报错。
 pub(crate) async fn run_pytest(cfg: &CheckConfig, root: &Path) -> anyhow::Result<(Option<i32>, String)> {
+    run_pytest_with(cfg, root, &[], None).await
+}
+
+/// 同 [`run_pytest`]，可以多给几个环境变量，以及一段经 stdin 交给 pytest 插件的内容（账号凭证 JSON）。
+/// 凭证只走 stdin：不进命令行、不进环境变量（会出现在进程列表里）。
+pub(crate) async fn run_pytest_with(cfg: &CheckConfig, root: &Path, extra_env: &[(String, String)], stdin: Option<&str>) -> anyhow::Result<(Option<i32>, String)> {
     let mut spec = SetupSpec::new(&cfg.python, &cfg.automation_dir, &cfg.serial, &cfg.package, &cfg.activity);
     spec.bottom_shift = cfg.bottom_shift;
     spec.audio_dir = cfg.audio_dir.clone();
@@ -122,18 +128,25 @@ pub(crate) async fn run_pytest(cfg: &CheckConfig, root: &Path) -> anyhow::Result
         ("PYTEST_DISABLE_PLUGIN_AUTOLOAD".into(), "1".into()),
         ("HAFA_ARTIFACT_DIR".into(), root.join("artifacts").to_string_lossy().into_owned()),
     ]);
+    env.extend(extra_env.iter().cloned());
     let mut command = Command::new(&cfg.python);
     command
         .args(["-m", "pytest", "-p", "hafa_automation.pytest_plugin", "-p", "no:cacheprovider", "-q", "--strict-markers", "generated"])
         .current_dir(root)
         .env_clear()
         .envs(env)
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
     let mut child = command.spawn().with_context(|| format!("无法启动 {}", cfg.python))?;
+    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        use tokio::io::AsyncWriteExt;
+        // 写完立即关掉：插件读到 EOF 才往下走
+        pipe.write_all(text.as_bytes()).await.context("无法把凭证交给 pytest")?;
+        drop(pipe);
+    }
     let mut out = child.stdout.take().expect("已配置 piped");
     let mut err = child.stderr.take().expect("已配置 piped");
     let collect = async {

@@ -173,6 +173,9 @@ impl RealExecutor {
         let serial = &a.device_serial;
         let mut s = self.spec(serial);
         s.case = Some(a.case.code.clone());
+        s.open_room = crate::setup_runner::needs_own_room(&a.case.preconditions);
+        // 每条用例都重新登录：登录态缓存（只记账号 id）不知道手机上实际停在哪个账号、哪个身份，跳过登录常导致前置不成立
+        s.force_login = true;
         if let Some(lease_id) = a.lease_id {
             match self.fetch_account(lease_id, rep.node_id(), send).await {
                 Ok(account) => s.account = Some(account),
@@ -239,7 +242,7 @@ fn write_secrets_file(runs_dir: &Path, run_id: uuid::Uuid, secrets: &[(String, S
 
 impl RealExecutor {
     async fn execute_with<F, R>(
-        &self, a: RunAssign, rep: Reporter, adb: impl Adb,
+        &self, a: RunAssign, mut rep: Reporter, adb: impl Adb,
         execute: impl FnOnce(CodexOpts, String, PathBuf) -> F + Send,
         send: impl Fn(reqwest::RequestBuilder) -> R + Send + Sync + 'static,
         judge_opts: ClaudeOpts,
@@ -352,8 +355,10 @@ impl RealExecutor {
         let teardown = self.teardown(&serial).await;
         drop(device);
         recorder.wait_for_upload().await;
-        if teardown != SetupResult::Ok && a.lease_id.is_some() && !sum.quota_exhausted {
-            return rep.blocked(BlockedReason::Setup, "执行后恢复环境失败".into());
+        if teardown != SetupResult::Ok {
+            rep.mark_cleanup_failed();
+            // 收尾失败的页面和 stderr 可能带账号信息。只发固定文案，独立判定仍使用执行证据。
+            rep.log("warn", "执行后恢复环境失败，账号需要清理。".into());
         }
         self.report_execution(&a, rep, &run_dir, execution, judge_opts).await;
     }

@@ -67,6 +67,7 @@ async fn finish(world: &World, run: Uuid, item: JudgeItem) {
         pool,
         world.node,
         &JudgeDone {
+            cleanup_failed: false,
             run_id: run,
             final_result: FinalResult::Uncertain,
             judge_status: JudgeStatus::Completed,

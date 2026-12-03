@@ -89,6 +89,35 @@ fn check_config(serial: Option<String>) -> anyhow::Result<node::selfcheck_run::C
     })
 }
 
+/// 试跑的配置：真实执行配置，手机不固定（每次用领到的那台），带上设备白名单和各手机的底部偏移。
+fn trial_config() -> anyhow::Result<node::trial_poll::TrialConfig> {
+    let allow: Vec<String> = std::env::var("HAFA_DEVICE_ALLOW").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let token = std::env::var("NODE_TOKEN").unwrap_or_default();
+    if token.is_empty() {
+        bail!("请先设置环境变量 NODE_TOKEN（和服务端一致的节点接入令牌）");
+    }
+    let ws = std::env::var("PLATFORM_WS").unwrap_or_else(|_| "ws://127.0.0.1:8080/ws/node".into());
+    let state_dir = PathBuf::from(std::env::var("NODE_STATE_DIR").unwrap_or_else(|_| "data/node".into()));
+    let node_id = node::load_node_id(&state_dir).context("还没有 node_id：节点还没有连过服务端")?;
+    node::load_node_secret(&state_dir);
+    let real = real_config(&NodeConfig::new(ws, token, state_dir))?.context("需要 HAFA_PYTHON 等真实执行配置")?;
+    Ok(node::trial_poll::TrialConfig {
+        platform_http: real.platform_http.clone(),
+        node_token: real.node_token.clone(),
+        node_id,
+        python: real.python.clone(),
+        automation_dir: real.automation_dir.clone(),
+        audio_dir: real.audio_dir.clone(),
+        state_dir: real.state_dir.clone(),
+        package: real.package.clone(),
+        activity: real.activity.clone(),
+        bottom_shift: real.bottom_shift.clone().into_iter().collect(),
+        allow,
+        timeout: std::time::Duration::from_secs(15 * 60),
+        work_dir: std::env::temp_dir().join("hafa_trial"),
+    })
+}
+
 /// `node self-check <脚本编号> [--serial <设备序列号>]`：在本节点的真机上自检一条候选脚本。
 /// 不花模型额度，但会占用这台手机：先确认节点没有正在这台手机上跑任务。
 /// 没有账号租约，手机上要已经登录好目标账号。
@@ -249,6 +278,22 @@ async fn main() -> anyhow::Result<()> {
     match real_config(&cfg)? {
         Some(rc) => {
             tracing::info!("真实执行器已启用（模式：{:?}，应用：{}/{}）", rc.setup_mode, rc.package, rc.activity);
+            // 配置了 Python 自动化脚本就接页面发起的试跑（录制用例）：手机由页面指定，不要求只有一台
+            if !rc.python.is_empty() {
+                tokio::spawn(async {
+                    let trial = loop {
+                        match trial_config() {
+                            Ok(trial) => break trial,
+                            Err(error) => {
+                                tracing::info!("暂时不能接收页面发起的试跑，稍后重试：{error:#}");
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            }
+                        }
+                    };
+                    tracing::info!("接收页面发起的试跑（录制用例）");
+                    node::trial_poll::serve(trial, std::time::Duration::from_secs(3)).await;
+                });
+            }
             // 只有一台确定的设备且配置了 Python 自动化脚本时才接页面发起的回归
             if allow.len() == 1 && !rc.python.is_empty() {
                 // node_id 要等节点第一次连上服务端才有，所以配置拿不到时隔几秒重试，而不是放弃
