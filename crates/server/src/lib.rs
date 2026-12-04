@@ -95,6 +95,8 @@ struct Inner {
     apps: std::sync::Mutex<HashMap<Uuid, HashMap<protocol::ModelSource, protocol::AppScan>>>,
     /// 还没回答的管理员提问（问出去、节点还没回）。只在内存里
     admin_asks: admin::PendingAsks,
+    /// 正在进行中的群发言。只在内存里
+    group_turns: groups::engine::Turns,
     /// OpenAI 接口地址和 Key 文件位置（不含 Key 本身）
     openai: std::sync::RwLock<openai::OpenAiSettings>,
 }
@@ -160,6 +162,7 @@ impl AppState {
             roles: Default::default(),
             apps: Default::default(),
             admin_asks: Default::default(),
+            group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
         })))
     }
@@ -305,6 +308,8 @@ impl AppState {
         runs::node_lost(&mut tx, node_id).await.map_err(run_err)?;
         tx.commit().await?;
         conns.remove(&node_id);
+        drop(conns);
+        groups::engine::node_gone(self, node_id).await?;
         Ok(())
     }
 
@@ -386,9 +391,13 @@ impl AppState {
     /// 后台定时处理掉线 run 与到期租约。进程里只需要起一个。
     pub fn spawn_housekeeping(&self, every: Duration) -> tokio::task::JoinHandle<()> {
         let (pool, grace) = (self.0.pool.clone(), self.0.cfg.lost_grace);
+        let app = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
+                if let Err(e) = groups::engine::expire_stale(&app, groups::engine::TURN_TIMEOUT).await {
+                    tracing::error!("清理超时的群发言失败：{e}");
+                }
                 match runs::expire_node_lost(&pool, grace).await {
                     Ok(n) if n > 0 => tracing::warn!("{n} 个 run 因节点掉线超过宽限期，已判受阻"),
                     Ok(_) => {}
@@ -491,11 +500,7 @@ impl AppState {
                 tracing::warn!(%node_id, run_id = %n.run_id, kind = ?n.kind, "run 需要人工：{}", n.reason);
                 Ok(())
             }
-            // 群发言的调度器在第 2 步接入；这之前不会有人下发 GroupTurn，收到就忽略并留日志
-            NodeMsg::GroupTurnDone(done) => {
-                tracing::warn!(%node_id, turn_id = %done.turn_id, "收到群发言结果，但调度器还没接入，忽略");
-                Ok(())
-            }
+            NodeMsg::GroupTurnDone(done) => groups::engine::on_node_done(self, node_id, done).await.map_err(Into::into),
             NodeMsg::AdminAnswer(answer) => admin::on_answer(pool, &self.0.admin_asks, node_id, answer).await.map_err(Into::into),
             NodeMsg::AppsReport(report) => {
                 let mut all = self.0.apps.lock().unwrap();
@@ -903,6 +908,7 @@ mod credential_auth_tests {
             roles: Default::default(),
             apps: Default::default(),
             admin_asks: Default::default(),
+            group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
         }));
         let lease = Uuid::new_v4().to_string();

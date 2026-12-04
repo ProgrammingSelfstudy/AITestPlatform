@@ -19,6 +19,18 @@ const REDACTION_UNAVAILABLE: ApiError = (StatusCode::SERVICE_UNAVAILABLE, "无�
 
 pub(crate) struct Redactor(Vec<String>);
 
+/// 下一个形状规矩的账号占位符 `{{account.字母数字下划线}}` 的起止位置。里面塞了别的东西的不算占位符。
+fn next_placeholder(text: &str) -> Option<(usize, usize)> {
+    const OPEN: &str = "{{account.";
+    text.match_indices(OPEN).find_map(|(start, _)| {
+        let body = &text[start + OPEN.len()..];
+        let len = body.find("}}")?;
+        let name = &body[..len];
+        let ok = matches!(name, "username" | "password" | "xxx");
+        ok.then_some((start, start + OPEN.len() + len + 2))
+    })
+}
+
 impl Redactor {
     fn new(mut secrets: Vec<String>) -> Self {
         secrets.retain(|value| !value.is_empty());
@@ -60,7 +72,24 @@ impl Redactor {
     }
 
     pub(crate) fn text(&self, text: &str) -> String {
-        let mut text = public_text(text);
+        self.replace(&public_text(text))
+    }
+
+    /// 只把已知的明文换掉，`{{account.xxx}}` 占位符原样保留（占位符里的字样可能和某个账号昵称撞上，不能替换进去）。
+    pub(crate) fn mask(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((start, end)) = next_placeholder(rest) {
+            out.push_str(&self.replace(&rest[..start]));
+            out.push_str(&rest[start..end]);
+            rest = &rest[end..];
+        }
+        out.push_str(&self.replace(rest));
+        out
+    }
+
+    fn replace(&self, text: &str) -> String {
+        let mut text = text.to_string();
         for secret in &self.0 {
             if text.contains(secret) {
                 text = text.replace(secret, MASK);

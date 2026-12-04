@@ -138,7 +138,7 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
     let mentioned = sqlx::query(
         "select m.id, m.author_kind, m.author_id, m.text from group_messages m
          where m.group_id = $1 and $2 = any(m.mentions) and not m.is_error
-           and m.created_at > coalesce((select max(created_at) from group_messages where group_id = $1 and author_id = $2), '-infinity'::timestamptz)
+           and m.created_at > coalesce((select max(coalesce(seen_until, created_at)) from group_messages where group_id = $1 and author_id = $2 and not is_error), '-infinity'::timestamptz)
          order by m.created_at",
     )
     .bind(group)

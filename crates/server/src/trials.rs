@@ -105,7 +105,7 @@ fn valid_code(code: &str) -> bool {
 }
 
 /// 账号占位符之外，不允许出现「password = "值"」「密码：'值'」这类明文写法（纵深防御：录制工具本来就不碰明文）。
-fn looks_like_secret(text: &str) -> bool {
+pub(crate) fn looks_like_secret(text: &str) -> bool {
     let lower = text.to_lowercase();
     ["password", "passwd", "pwd", "username", "账号", "密码"].iter().any(|key| {
         lower.match_indices(key).any(|(at, _)| {

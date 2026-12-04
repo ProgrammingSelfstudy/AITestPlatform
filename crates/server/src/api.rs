@@ -60,6 +60,13 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/account-pool/{id}/password", post(crate::account_api::api_set_account_password))
         .route("/api/account-pool/{id}/delete", post(crate::account_api::api_delete_account))
         .route("/api/account-pool/{id}/identities", post(crate::account_api::api_set_account_identities))
+        // 模块群聊：查看公开；组建、绑角色、开停、发言只有建群人能做（群里 AI 用的是他的节点和额度）
+        .route("/api/groups", get(crate::groups::api::api_list).post(crate::groups::api::api_create).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}", get(crate::groups::api::api_view))
+        .route("/api/groups/{id}/members/{member}/bind", post(crate::groups::api::api_bind).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/control", post(crate::groups::api::api_control).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/messages", post(crate::groups::api::api_post).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/actions/{action}/answer", post(crate::groups::api::api_answer).route_layer(authorize_write.clone()))
         // OpenAI 服务端角色、每月上限、按人用量；任何接口都不返回 Key
         .route("/api/openai", get(crate::openai_routes::api_overview))
         .route("/api/openai/cap", post(crate::openai_routes::api_set_cap).route_layer(authorize_write.clone()))
@@ -1394,6 +1401,7 @@ mod evidence_tests {
                 roles: Default::default(),
                 apps: Default::default(),
                 admin_asks: Default::default(),
+                group_turns: Default::default(),
                 openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
             })),
             Paths {

@@ -214,7 +214,11 @@ pub(crate) fn looks_secret(text: &str) -> bool {
     if WORDS.iter().any(|w| lower.contains(w)) {
         return true;
     }
-    // sk-xxxxxxxx…（常见的 API Key 形态）和 AWS 的 AKIA…
+    has_key_shape(text)
+}
+
+/// 只认密钥的形态：sk-xxxxxxxx…（常见的 API Key）和 AWS 的 AKIA…。给聊天这类会正常提到「密码」二字的内容用。
+pub(crate) fn has_key_shape(text: &str) -> bool {
     let bytes = text.as_bytes();
     let run = |start: usize, ok: fn(u8) -> bool| bytes[start..].iter().take_while(|b| ok(**b)).count();
     (0..bytes.len()).any(|i| {

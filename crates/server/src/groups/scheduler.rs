@@ -54,7 +54,7 @@ pub async fn next(pool: &PgPool, group: Uuid) -> Result<Decision, sqlx::Error> {
          join lateral (
              select min(m.created_at) as t from group_messages m
              where m.group_id = mem.group_id and mem.id = any(m.mentions) and not m.is_error
-               and m.created_at > coalesce((select max(created_at) from group_messages where group_id = mem.group_id and author_id = mem.id), '-infinity'::timestamptz)
+               and m.created_at > coalesce((select max(coalesce(seen_until, created_at)) from group_messages where group_id = mem.group_id and author_id = mem.id and not is_error), '-infinity'::timestamptz)
          ) x on true
          where mem.group_id = $1 and mem.kind = 'ai' and (mem.node_role_id is not null or mem.server_role_id is not null) and x.t is not null
          order by x.t limit 1",
@@ -78,7 +78,7 @@ pub async fn next(pool: &PgPool, group: Uuid) -> Result<Decision, sqlx::Error> {
     };
     let fresh: bool = sqlx::query_scalar(
         "select exists(select 1 from group_messages where group_id = $1 and not is_error and author_kind <> 'system' and author_id is distinct from $2
-           and created_at > coalesce((select max(created_at) from group_messages where group_id = $1 and author_id = $2), '-infinity'::timestamptz))",
+           and created_at > coalesce((select max(coalesce(seen_until, created_at)) from group_messages where group_id = $1 and author_id = $2 and not is_error), '-infinity'::timestamptz))",
     )
     .bind(group)
     .bind(owner)

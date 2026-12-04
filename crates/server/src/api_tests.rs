@@ -68,6 +68,7 @@ fn lazy_state() -> AppState {
         roles: Default::default(),
         apps: Default::default(),
         admin_asks: Default::default(),
+        group_turns: Default::default(),
         openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
     }))
 }
@@ -3500,4 +3501,53 @@ async fn 群成员必须是人或ai_且不能同时绑两种角色() {
     let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1,'m') returning id").bind(project).fetch_one(pool).await.unwrap();
     sqlx::query("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3)").bind(project).bind(module).bind(user).execute(pool).await.unwrap();
     assert!(sqlx::query("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3)").bind(project).bind(module).bind(user).execute(pool).await.is_err());
+}
+
+#[tokio::test]
+async fn 模块群接口_只有建群人能操作_消息带密钥不保存_查看公开() {
+    let temp = TempPaths::with_config();
+    let state = test_state(config()).await;
+    let app = temp.app(state.clone());
+    let password = Uuid::new_v4().to_string();
+    for name in ["owner", "other"] {
+        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+    }
+    let (owner, other) = (login_token(&app, "owner", &password).await, login_token(&app, "other", &password).await);
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('g') returning id").fetch_one(state.pool()).await.unwrap();
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1,'登录') returning id").bind(project).fetch_one(state.pool()).await.unwrap();
+    let post = |path: String, body: Value, name: &'static str, token: String| {
+        let app = app.clone();
+        async move {
+            let mut headers = WRITE_HEADERS.to_vec();
+            headers.push(("x-user-name", name));
+            headers.push(("x-user-token", token.as_str()));
+            let (status, _, bytes) = request(&app, Method::POST, &path, &headers, body.to_string()).await;
+            (status, text(&bytes).to_string())
+        }
+    };
+
+    let (status, body) = post("/api/groups".into(), json!({"module_id": module}), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    // 再组一次不重复建人；别人不能接管
+    assert_eq!(post("/api/groups".into(), json!({"module_id": module}), "owner", owner.clone()).await.0, StatusCode::CREATED);
+    assert_eq!(post("/api/groups".into(), json!({"module_id": module}), "other", other.clone()).await.0, StatusCode::CONFLICT);
+    let (status, _, bytes) = request(&app, Method::GET, &format!("/api/groups/{id}"), &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let view = json_body(&bytes);
+    assert_eq!(view["members"].as_array().unwrap().len(), 5);
+
+    let say = format!("/api/groups/{id}/messages");
+    let control = format!("/api/groups/{id}/control");
+    assert_eq!(post(say.clone(), json!({"text": "开始"}), "other", other.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(control.clone(), json!({"run": true, "budget_turns": 5}), "other", other.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(say.clone(), json!({"text": "用 sk-abcdefghijklmnopqrstuvwx 调一下"}), "owner", owner.clone()).await.0, StatusCode::BAD_REQUEST);
+    let (status, body) = post(say, json!({"text": "账号用 {{account.password}}，先摸清登录密码流程"}), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // 还没设预算：不自动推进
+    assert!(body.contains("还没设"), "{body}");
+    // 成员都没绑模型：如实说没人能说话
+    let (status, body) = post(control, json!({"run": true, "budget_turns": 5}), "owner", owner).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("没有绑好模型"), "{body}");
 }

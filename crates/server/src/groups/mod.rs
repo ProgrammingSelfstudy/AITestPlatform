@@ -4,8 +4,13 @@
 //! - [`scheduler`]：数据库状态机，决定下一个谁说话；每次只有一个 AI 在发言。
 //! - 发言用建群人自己节点上的角色（会员来源，规则 9），或服务端角色（OpenAI API，按发起人记账）。
 
+pub(crate) mod api;
 pub mod context;
+pub mod engine;
 pub mod scheduler;
+
+#[cfg(test)]
+mod engine_tests;
 
 #[cfg(test)]
 mod tests;
