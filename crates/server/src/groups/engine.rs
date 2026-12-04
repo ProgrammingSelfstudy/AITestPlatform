@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::context::{self, Member};
 use super::scheduler::{self, Decision};
-use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label};
+use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label, walkthrough};
 use crate::reviews::Redactor;
 use crate::{AppState, openai};
 
@@ -79,7 +79,7 @@ pub(crate) async fn clean(app: &AppState, text: &str) -> Result<String, sqlx::Er
     Ok(clean_with(&redactor, text))
 }
 
-fn clean_with(redactor: &Redactor, text: &str) -> String {
+pub(crate) fn clean_with(redactor: &Redactor, text: &str) -> String {
     if crate::configs::has_key_shape(text) || crate::trials::looks_like_secret(text) {
         DROPPED_SECRET.into()
     } else {
@@ -327,6 +327,15 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
     let project: Uuid = sqlx::query_scalar("select project_id from groups where id = $1").bind(group).fetch_one(pool).await?;
     let doc = requirements::latest_doc(pool, project).await?;
 
+    // 走查要看节点在不在线，得在开事务之前查
+    let host = if done.actions.iter().any(|a| a.kind == "request_walkthrough") {
+        let creator: Uuid = sqlx::query_scalar("select creator_user_id from groups where id = $1").bind(group).fetch_one(pool).await?;
+        walkthrough::find_host(app, creator).await?
+    } else {
+        Err(String::new())
+    };
+    let has_accounts = app.account_key().is_some();
+
     let mut tx = pool.begin().await?;
     // 这一轮的输入包里已经带上了之前要查的内容
     sqlx::query("update group_actions set status = 'confirmed', result = '结果已带给提问人', decided_at = clock_timestamp() where group_id = $1 and member_id = $2 and kind = any($3) and status = 'pending' and created_at <= $4")
@@ -343,11 +352,11 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         .bind(pending.seen)
         .fetch_one(&mut *tx)
         .await?;
-    let turn = Turn { group, message, me, members: &members, doc };
+    let turn = Turn { group, message, me, members: &members, doc, host, has_accounts };
     let mut notes = vec![];
     let mut evidence: Vec<Value> = vec![];
     let mut blocking = false;
-    let mut closed = None;
+    let mut stop = None;
     for (i, action) in done.actions.iter().enumerate() {
         let mut action = action.clone();
         clean_value(&redactor, &mut action.args);
@@ -368,8 +377,20 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
                 mentions.extend(applied.mention);
                 evidence.extend(applied.evidence);
                 blocking |= applied.blocking;
-                closed = closed.or(applied.closed);
-                store_action(&mut tx, &turn, &action, applied.status, "").await?;
+                stop = stop.or(applied.stop);
+                let id = store_action(&mut tx, &turn, &action, applied.status, "").await?;
+                if let Some(w) = applied.walk {
+                    sqlx::query("insert into walkthroughs (run_id, group_id, requested_by, action_id, goal, self_login) values ($1,$2,$3,$4,$5,$6)")
+                        .bind(w.run_id)
+                        .bind(group)
+                        .bind(me.id)
+                        .bind(id)
+                        .bind(w.goal)
+                        .bind(w.self_login)
+                        .execute(&mut *tx)
+                        .await?;
+                    system_message(&mut tx, group, "手机走查已排队，结束后流程记录会发到群里。", false).await?;
+                }
             }
             Err(why) => {
                 // 白名单之外的类型库里存不了，只在消息里记原因
@@ -395,9 +416,8 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
     if blocking {
         system_message(&mut tx, group, "有阻塞问题在等主席回答，回答之前不再自动推进。", false).await?;
     }
-    if let Some(stage) = closed {
-        let reason = format!("组长认为「{}」阶段可以结束了，纪要已存档；要不要进入下一阶段由主席决定", stage_label(&stage));
-        let done = sqlx::query("update groups set status = 'paused', pause_reason = $2 where id = $1 and status = 'active'").bind(group).bind(&reason).execute(&mut *tx).await?;
+    if let Some(reason) = stop {
+        let done = sqlx::query("update groups set status = 'paused', pause_reason = $2 where id = $1 and status = 'active'").bind(group).bind(clip(&reason, 600)).execute(&mut *tx).await?;
         if done.rows_affected() > 0 {
             system_message(&mut tx, group, &format!("已停住：{reason}"), false).await?;
         }
@@ -421,6 +441,9 @@ struct Turn<'a> {
     members: &'a [Member],
     /// 项目最新一版需求文档
     doc: Option<Uuid>,
+    /// 能跑走查的节点；本次没人申请走查时是空的错误
+    host: Result<walkthrough::Host, String>,
+    has_accounts: bool,
 }
 
 struct Applied {
@@ -428,18 +451,20 @@ struct Applied {
     mention: Vec<Uuid>,
     evidence: Vec<Value>,
     blocking: bool,
-    /// 结束了哪个阶段
-    closed: Option<String>,
+    /// 要停住群的原因
+    stop: Option<String>,
+    /// 新排队的走查
+    walk: Option<walkthrough::Created>,
 }
 
 impl Applied {
     fn done() -> Self {
-        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, closed: None }
+        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, stop: None, walk: None }
     }
 }
 
-async fn store_action(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction, status: &str, result: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("insert into group_actions (group_id, message_id, member_id, kind, args, why, status, result, decided_at) values ($1,$2,$3,$4,$5,$6,$7,$8, case when $7 = 'pending' then null else clock_timestamp() end)")
+async fn store_action(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction, status: &str, result: &str) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar("insert into group_actions (group_id, message_id, member_id, kind, args, why, status, result, decided_at) values ($1,$2,$3,$4,$5,$6,$7,$8, case when $7 = 'pending' then null else clock_timestamp() end) returning id")
         .bind(turn.group)
         .bind(turn.message)
         .bind(turn.me.id)
@@ -448,9 +473,8 @@ async fn store_action(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAc
         .bind(&action.why)
         .bind(status)
         .bind(clip(result, 2000))
-        .execute(conn)
-        .await?;
-    Ok(())
+        .fetch_one(conn)
+        .await
 }
 
 fn arg<'a>(action: &'a GroupAction, key: &str) -> &'a str {
@@ -545,8 +569,20 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
                 .bind(turn.me.id)
                 .execute(conn)
                 .await?;
-            applied.closed = Some(stage);
+            applied.stop = Some(format!("组长认为「{}」阶段可以结束了，纪要已存档；要不要进入下一阶段由主席决定", stage_label(&stage)));
         }
+        "request_walkthrough" => match walkthrough::create(conn, turn.group, &action.args, &turn.host, turn.has_accounts).await? {
+            Ok(created) => {
+                applied.status = "pending";
+                applied.walk = Some(created);
+            }
+            Err(walkthrough::Refused::Bad(why)) => return Ok(Err(why)),
+            Err(walkthrough::Refused::Stop(why)) => {
+                applied.status = "failed";
+                applied.stop = Some(why);
+                applied.mention = turn.members.iter().filter(|m| m.post == "chair").map(|m| m.id).collect();
+            }
+        },
         other => return Ok(Err(format!("动作「{other}」现在没有开放"))),
     }
     Ok(Ok(applied))

@@ -10,7 +10,7 @@ use protocol::{GroupAction, GroupTurn, ModelSource};
 use crate::casegen::{Outcome, run_text};
 
 /// 现在开放的动作。
-pub const KINDS: [&str; 7] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage"];
+pub const KINDS: [&str; 8] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage", "request_walkthrough"];
 pub const MAX_ACTIONS: usize = 4;
 pub const MAX_MENTIONS: usize = 5;
 const MAX_FIELD_CHARS: usize = 80;
@@ -35,6 +35,7 @@ pub const GROUP_SYSTEM: &str = r#"你是测试平台模块群里的一名成员�
   5. read_req：读需求正文。输入包里只有需求条目的编号和标题，下结论前要看正文。args：{"codes":["REQ-03"]}（一次最多 5 个），或 {"query":"关键词"} 找条目。结果在你下一轮的输入包里。
   6. search_chat：找旧群消息。args：{"query":"关键词"} 或 {"message_id":"消息 id"}。结果在你下一轮的输入包里。
   7. close_stage：结束当前阶段（只有组长、总监可用）。args：{"summary":"阶段纪要：定下了什么、还缺什么"}。纪要会代替旧聊天记录进以后的输入包；是否进入下一阶段由主席决定。
+  8. request_walkthrough：申请用真手机走查一段流程（组长、总监、测试员可用）。args：{"goal":"从哪里走到哪里、要记录什么","account":"setup|self|none","identity":"用户类型编码，可不填","open_room":true|false}。account：setup = 平台先把账号登录好（默认）；self = 要摸清登录流程时由走查员自己登录；none = 不用账号。open_room 只在 setup 时有效。走查次数有限，目标要具体；结束后流程记录会发到群里，档案里的登录流程、开房流程、入口路径要以它为依据。支付、删除账号、注销类操作会被拒绝，不要写进目标。
 查东西会多占一轮发言预算，只查需要的。
 - 没有要做的动作就不要写动作块。"#;
 
@@ -82,6 +83,12 @@ pub fn shape_ok(action: &GroupAction) -> bool {
         }
         "search_chat" => short_str(a, "query", MAX_QUERY_CHARS).is_some() || short_str(a, "message_id", MAX_FIELD_CHARS).is_some(),
         "close_stage" => short_str(a, "summary", MAX_VALUE_CHARS).is_some(),
+        "request_walkthrough" => {
+            short_str(a, "goal", MAX_TEXT_ARG).is_some()
+                && a.get("account").is_none_or(|v| matches!(v.as_str(), Some("setup" | "self" | "none")))
+                && a.get("identity").is_none_or(|v| v.as_str().is_some_and(|s| s.chars().count() <= MAX_FIELD_CHARS))
+                && a.get("open_room").is_none_or(|v| v.is_boolean())
+        }
         _ => false,
     }
 }
@@ -200,7 +207,7 @@ mod tests {
           {"kind":"rebut","args":{"target":"m1","reason":"不对","evidence":[]}},
           {"kind":"rebut","args":{"target":"m1","reason":"不对","evidence":["  "]}},
           {"kind":"approve_case","args":{"code":"GEN-1"}},
-          {"kind":"request_walkthrough","args":{"goal":"x"}},
+          {"kind":"delete_account","args":{"goal":"x"}},
           {"kind":"rebut","args":{"target":"m1","reason":"登录页有邮箱入口","evidence":["REQ-03","步骤 4 截图"]}}
         ]</actions>"#;
         let p = parse_turn(out);
@@ -222,6 +229,8 @@ mod tests {
         assert!(shape_ok(&act("read_req", json!({"codes": ["REQ-01"]}))) && shape_ok(&act("read_req", json!({"query": "时长"}))));
         assert!(!shape_ok(&act("read_req", json!({"codes": []}))) && !shape_ok(&act("read_req", json!({"codes": ["1", "2", "3", "4", "5", "6"]}))));
         assert!(shape_ok(&act("search_chat", json!({"query": "登录"}))) && !shape_ok(&act("search_chat", json!({}))));
+        assert!(shape_ok(&act("request_walkthrough", json!({"goal": "走到开房页", "account": "self"}))));
+        assert!(!shape_ok(&act("request_walkthrough", json!({"goal": "x", "account": "root"}))) && !shape_ok(&act("request_walkthrough", json!({}))));
         assert!(shape_ok(&act("close_stage", json!({"summary": "定了"}))) && !shape_ok(&act("close_stage", json!({}))));
     }
 

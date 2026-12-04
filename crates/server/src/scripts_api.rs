@@ -53,7 +53,7 @@ pub(crate) async fn put(State(state): State<ApiState>, RoutePath(id): RoutePath<
     // 先认证、先查归属，再读请求体：不让没有资格的调用方白白占用解析资源。
     let node_id = crate::node_identity(&state.app, request.headers()).await.map_err(|status| (status, String::new()))?;
     let run_id: Uuid = id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, "没有这次执行"))?;
-    let owner: Option<(Uuid, Uuid)> = sqlx::query_as("select node_id, case_id from runs where id = $1").bind(run_id).fetch_optional(state.app.pool()).await.map_err(|e| internal(&e))?;
+    let owner: Option<(Uuid, Uuid)> = sqlx::query_as("select node_id, case_id from runs where id = $1 and case_id is not null").bind(run_id).fetch_optional(state.app.pool()).await.map_err(|e| internal(&e))?;
     let (owner, case_id) = owner.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这次执行"))?;
     if owner != node_id {
         return Err(fail(StatusCode::FORBIDDEN, "只能为自己节点上的执行归档脚本"));
@@ -106,7 +106,7 @@ pub(crate) async fn source(State(state): State<ApiState>, RoutePath(id): RoutePa
     let pool = state.app.pool();
     let row = sqlx::query(
         "select r.node_id, r.case_id, r.case_version, r.status, r.final_result, r.judge_status, r.case_spec, t.judge
-         from runs r join tasks t on t.id = r.task_id where r.id = $1",
+         from runs r join tasks t on t.id = r.task_id where r.id = $1 and r.case_id is not null",
     )
     .bind(run_id)
     .fetch_optional(pool)

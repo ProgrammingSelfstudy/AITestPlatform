@@ -223,6 +223,11 @@ impl State {
 
     fn block_risk(&mut self, labels: &str) -> Option<Refusal> {
         let keyword = self.trace.redact(self.guard.risk(labels)?);
+        // 高危拦截在轨迹里留一步：上层（比如群里的走查记录）要能看到并叫人，不能只靠模型自己说
+        let step = TraceStep { action: "risk_blocked".into(), at_ms: now_ms(), value: Some(keyword.clone()), ..Default::default() };
+        if let Err(e) = self.trace.add_step(step) {
+            tracing::warn!("记录高危拦截失败：{e}");
+        }
         Some(self.guard.block_for_human(&keyword))
     }
 

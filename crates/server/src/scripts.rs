@@ -244,7 +244,7 @@ pub(crate) async fn create_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     }
 
     // 来源执行：同一用例、用例版本没变、Judge 已完成且整体通过、每条预期都有通过项。
-    let run = sqlx::query("select case_id, case_version, final_result, judge_status, case_spec -> 'expected' as expected from runs where id = $1")
+    let run = sqlx::query("select case_id, case_version, final_result, judge_status, case_spec -> 'expected' as expected from runs where id = $1 and case_id is not null")
         .bind(new.source_run_id)
         .fetch_optional(&mut **tx)
         .await?;

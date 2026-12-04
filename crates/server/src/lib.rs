@@ -385,6 +385,9 @@ impl AppState {
         if let Some(n) = node {
             self.send_to(n, ServerMsg::RunCancel { run_id }).await;
         }
+        if let Err(e) = groups::walkthrough::report_finished(self).await {
+            tracing::error!("走查记录发回群里失败：{e}");
+        }
         Ok(())
     }
 
@@ -395,6 +398,9 @@ impl AppState {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
+                if let Err(e) = groups::walkthrough::report_finished(&app).await {
+                    tracing::error!("走查记录发回群里失败：{e}");
+                }
                 if let Err(e) = groups::engine::expire_stale(&app, groups::engine::TURN_TIMEOUT).await {
                     tracing::error!("清理超时的群发言失败：{e}");
                 }
@@ -434,8 +440,13 @@ impl AppState {
             let Some(conn) = conns.get(&node_id).filter(|conn| conn.conn_id == conn_id) else { break };
             match self.claim_next(node_id).await {
                 Ok(Some(c)) => {
-                    let limits = limits_for(&c.case);
+                    let limits = if c.kind == protocol::RunKind::Walkthrough {
+                        protocol::Limits { max_steps: groups::walkthrough::MAX_STEPS, timeout_s: groups::walkthrough::TIMEOUT_S }
+                    } else {
+                        limits_for(&c.case)
+                    };
                     let assign = RunAssign {
+                        kind: c.kind, self_login: c.self_login,
                         run_id: c.run_id, case: c.case, device_serial: c.device_serial, executor: c.executor, judge: c.judge, extra_judges: c.extra_judges,
                         lease_id: c.lease_id, needs_cleanup: c.needs_cleanup, limits,
                     };
@@ -532,6 +543,9 @@ impl AppState {
             tracing::error!(%node_id, "刷新存活时间失败：{e}");
         }
         if freed {
+            if let Err(e) = groups::walkthrough::report_finished(self).await {
+                tracing::error!("走查记录发回群里失败：{e}");
+            }
             self.dispatch(node_id, conn_id).await; // 设备刚空出来，马上派下一个，不等下一轮轮询
         }
         Ok(response)

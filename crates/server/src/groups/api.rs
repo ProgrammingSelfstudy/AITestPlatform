@@ -19,6 +19,7 @@ use crate::internal;
 type ApiError = (StatusCode, String);
 const MAX_MESSAGE_CHARS: usize = 4000;
 const MAX_BUDGET_TURNS: i32 = 500;
+const MAX_WALKTHROUGHS: i32 = 50;
 const MAX_BUDGET_USD: f64 = 10_000.0;
 
 /// 模块群的默认编制：(岗位, 职责)。名字用岗位名。
@@ -136,7 +137,7 @@ pub(crate) async fn api_create(State(state): State<ApiState>, headers: HeaderMap
 pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>) -> Result<impl IntoResponse, ApiError> {
     let pool = state.app.pool();
     let g = sqlx::query(
-        "select g.module_id, u.name as creator, g.stage, g.status, g.pause_reason, g.budget_turns, g.used_turns, g.budget_api_micro,
+        "select g.module_id, u.name as creator, g.stage, g.status, g.pause_reason, g.budget_turns, g.used_turns, g.budget_api_micro, g.budget_walkthroughs, g.used_walkthroughs,
                 (select coalesce(sum(coalesce(cost_micro, reserved_micro)), 0)::bigint from api_usage where group_id = g.id) as api_micro
          from groups g join users u on u.id = g.creator_user_id where g.id = $1",
     )
@@ -193,7 +194,17 @@ pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>
         .iter()
         .map(|r| json!({ "stage": r.get::<String, _>("stage"), "text": r.get::<String, _>("text"), "created_at": r.get::<DateTime<Utc>, _>("created_at") }))
         .collect();
+    let walkthroughs: Vec<Value> = sqlx::query("select w.run_id, w.goal, r.status from walkthroughs w join runs r on r.id = w.run_id where w.group_id = $1 order by w.created_at")
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| json!({ "run_id": r.get::<Uuid, _>("run_id"), "goal": r.get::<String, _>("goal"), "status": r.get::<String, _>("status") }))
+        .collect();
     let body = json!({
+        "walkthroughs": walkthroughs,
+        "budget_walkthroughs": g.get::<i32, _>("budget_walkthroughs"), "used_walkthroughs": g.get::<i32, _>("used_walkthroughs"),
         "summaries": summaries,
         "id": id, "module_id": g.get::<Option<Uuid>, _>("module_id"), "creator": g.get::<String, _>("creator"),
         "stage": g.get::<String, _>("stage"), "status": g.get::<String, _>("status"), "pause_reason": g.get::<String, _>("pause_reason"),
@@ -256,6 +267,9 @@ pub(crate) struct ControlBody {
     /// 主席切换阶段
     #[serde(default)]
     stage: Option<String>,
+    /// 手机走查次数预算
+    #[serde(default)]
+    budget_walkthroughs: Option<i32>,
 }
 
 pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(body): Json<ControlBody>) -> Result<Json<Value>, ApiError> {
@@ -265,6 +279,9 @@ pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uu
     }
     if body.budget_api_usd.is_some_and(|b| !(0.0..=MAX_BUDGET_USD).contains(&b)) {
         return Err(bad(format!("群的 OpenAI 上限要在 0 到 {MAX_BUDGET_USD} 美元之间")));
+    }
+    if body.budget_walkthroughs.is_some_and(|b| !(0..=MAX_WALKTHROUGHS).contains(&b)) {
+        return Err(bad(format!("走查次数预算要在 0 到 {MAX_WALKTHROUGHS} 之间")));
     }
     if let Some(stage) = &body.stage {
         if !STAGES.contains(&stage.as_str()) {
@@ -277,12 +294,13 @@ pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uu
         }
         tx.commit().await.map_err(db)?;
     }
-    sqlx::query("update groups set status = $2, pause_reason = $3, budget_turns = coalesce($4, budget_turns), budget_api_micro = coalesce($5, budget_api_micro) where id = $1")
+    sqlx::query("update groups set status = $2, pause_reason = $3, budget_turns = coalesce($4, budget_turns), budget_api_micro = coalesce($5, budget_api_micro), budget_walkthroughs = coalesce($6, budget_walkthroughs) where id = $1")
         .bind(id)
         .bind(if body.run { "active" } else { "paused" })
         .bind(if body.run { "" } else { "主席暂停了" })
         .bind(body.budget_turns)
         .bind(body.budget_api_usd.map(|b| (b * 1e6).round() as i64))
+        .bind(body.budget_walkthroughs)
         .execute(state.app.pool())
         .await
         .map_err(db)?;

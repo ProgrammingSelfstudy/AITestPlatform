@@ -307,6 +307,9 @@ pub struct Claimed {
     pub extra_judges: Vec<RoleModel>,
     pub lease_id: Option<Uuid>,
     pub needs_cleanup: bool,
+    pub kind: protocol::RunKind,
+    /// 走查时由执行员自己登录，setup 不代劳
+    pub self_login: bool,
 }
 
 /// 给节点领取最早可派发的 run，设备和所需的账号一起分配。
@@ -320,7 +323,8 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
     'queued: loop {
         let mut tx = pool.begin().await?;
         let run = sqlx::query(
-            "select r.id, r.task_id, r.case_version, r.case_spec, r.seq, t.executor, t.judge, t.extra_judges,
+            "select r.id, r.task_id, r.case_version, r.case_spec, r.seq, t.executor, t.judge, t.extra_judges, r.kind,
+                    coalesce((select w.self_login from walkthroughs w where w.run_id = r.id), false) as self_login,
                     (strpos(r.case_spec::text, '{{account.') > 0 or r.account_identity is not null) as needs_account
              from runs r join tasks t on t.id = r.task_id
              where r.node_id = $1 and r.status = 'queued' and r.seq > $2
@@ -396,6 +400,8 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
             extra_judges: serde_json::from_value(run.get::<Value, _>("extra_judges")).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
             lease_id,
             needs_cleanup: lease.is_some_and(|l| l.needs_cleanup),
+            kind: if run.get::<String, _>("kind") == "walkthrough" { protocol::RunKind::Walkthrough } else { protocol::RunKind::Case },
+            self_login: run.get("self_login"),
         };
         tx.commit().await?;
         return Ok(Some(claimed));

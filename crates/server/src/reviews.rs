@@ -150,7 +150,7 @@ pub(crate) async fn submit(
     review.validate()?;
     let mut tx = state.app.pool().begin().await.map_err(db_error)?;
     let (status, final_result): (String, Option<String>) =
-        sqlx::query_as("select status, final_result from runs where id = $1 for update")
+        sqlx::query_as("select status, final_result from runs where id = $1 and kind = 'case' for update")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await

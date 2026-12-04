@@ -83,6 +83,8 @@ impl Fixture {
             extra_judges: vec![],
             lease_id: None,
             needs_cleanup: false,
+            kind: Default::default(),
+            self_login: false,
             limits: Limits {
                 max_steps: 5,
                 timeout_s: 10,
@@ -1109,4 +1111,32 @@ async fn 通用模式前置准备唤醒解锁并启动自定义应用_锁屏时�
     let msgs: Vec<NodeMsg> = std::iter::from_fn(|| rx2.try_recv().ok()).collect();
     assert!(blocked_reason(&msgs).contains("屏幕仍然锁定"));
     assert!(!locked.calls.lock().unwrap().iter().any(|c| c.starts_with("launch:")));
+}
+
+#[tokio::test]
+async fn 走查不经过判定员() {
+    let mut f = Fixture::new();
+    f.assign.kind = protocol::RunKind::Walkthrough;
+    let msgs = f.messages("exit 99", "mcp-evidence".into()).await;
+    let judge = f.judge_done(&msgs);
+    assert_eq!((judge.judge_status, judge.final_result), (JudgeStatus::NotRun, FinalResult::Uncertain));
+    assert!(!f.dir.join("claude.sh.prompt").exists(), "没有调过判定员");
+}
+
+#[tokio::test]
+async fn 走查自己登录时_setup_不拿账号() {
+    let mut f = Fixture::new();
+    let (lease, node) = (Uuid::new_v4(), Uuid::new_v4());
+    f.assign.lease_id = Some(lease);
+    f.assign.kind = protocol::RunKind::Walkthrough;
+    f.assign.self_login = true;
+    let body = json!({"account_id": Uuid::new_v4(), "username": TEST_USER, "password": TEST_PASSWORD}).to_string();
+    let http = FakeHttp::new(lease, node, StatusCode::OK, body).await;
+    let msgs = f.setup_messages(node, Some(http), r#"set -eu
+if [ "$1" = '--teardown' ]; then echo '{"type":"done","phase":"teardown"}'; exit 0; fi
+test "$3" = '--skip-login'
+test -z "$(cat)"
+echo '{"type":"done","phase":"setup"}'
+"#).await;
+    assert!(matches!(msgs.last(), Some(NodeMsg::JudgeDone(_))), "{msgs:?}");
 }

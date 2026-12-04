@@ -14,9 +14,9 @@ use agent::claude_cli::ClaudeOpts;
 use agent::codex_exec::command::DeviceMcp;
 use agent::codex_exec::{run_executor, CodexOpts};
 use agent::judge::{run_judge, run_judge_agy};
-use agent::prompts::{build_task_prompt, device_hints, generic_device_hints, AppKnowledge, DEVICE_TOOLS, SYSTEM_PROMPT};
+use agent::prompts::{WALKTHROUGH_NOTE, build_task_prompt, device_hints, generic_device_hints, AppKnowledge, DEVICE_TOOLS, SYSTEM_PROMPT};
 use device::api::DeviceApi;
-use protocol::{BlockedReason, FinalResult, JudgeOpinion, JudgeStatus, LeaseCredentials, ModelSource, RoleModel, RunAssign, Verdict};
+use protocol::{BlockedReason, FinalResult, JudgeOpinion, JudgeStatus, LeaseCredentials, ModelSource, RoleModel, RunAssign, RunKind, Verdict};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -176,8 +176,11 @@ impl RealExecutor {
         s.open_room = crate::setup_runner::needs_own_room(&a.case.preconditions);
         // 每条用例都重新登录：登录态缓存（只记账号 id）不知道手机上实际停在哪个账号、哪个身份，跳过登录常导致前置不成立
         s.force_login = true;
+        // 走查要自己摸登录流程时：账号不交给 setup，只留作脱敏和注入清单
+        let mut held = None;
         if let Some(lease_id) = a.lease_id {
             match self.fetch_account(lease_id, rep.node_id(), send).await {
+                Ok(account) if a.self_login => held = Some(account),
                 Ok(account) => s.account = Some(account),
                 Err(detail) => {
                     rep.blocked(BlockedReason::Setup, detail);
@@ -191,14 +194,14 @@ impl RealExecutor {
         }
         rep.log("info", format!("setup 开始：{}", a.case.code));
         // setup_runner 会脱敏至少三个字符的值。更短的凭证只上报固定消息。
-        let show_details = s.account.as_ref().is_none_or(|a| a.username.chars().count() >= 3 && a.password.chars().count() >= 3);
+        let show_details = s.account.as_ref().or(held.as_ref()).is_none_or(|a| a.username.chars().count() >= 3 && a.password.chars().count() >= 3);
         let r = run_setup(&s, |e| {
             if show_details {
                 rep.log("info", format!("[setup] {}", e.msg));
             }
         }).await;
         // 留下需要脱敏的值，交给设备 MCP 写轨迹和回显时替换成占位符
-        let secrets: Vec<(String, String)> = s.account.take().map_or_else(Vec::new, |acc| {
+        let secrets: Vec<(String, String)> = s.account.take().or(held).map_or_else(Vec::new, |acc| {
             vec![(acc.username, "{{account.username}}".into()), (acc.password, "{{account.password}}".into())]
         });
         if r != SetupResult::Ok {
@@ -268,7 +271,8 @@ impl RealExecutor {
         let Some((bottom_shift, secrets)) = self.setup(&a, &rep, &*send).await else { return };
 
         // 通用模式的前置准备不处理登录：领到账号的用例，让执行员先退出手机上已有的登录，再用邮箱登录本次的账号
-        let login_first = c.setup_mode == SetupMode::Generic && !secrets.is_empty();
+        let walkthrough = a.kind == RunKind::Walkthrough;
+        let login_first = c.setup_mode == SetupMode::Generic && !secrets.is_empty() && !a.self_login;
         let case = if login_first { agent::prompts::with_email_login(&a.case) } else { a.case.clone() };
         let mut limits = a.limits.clone();
         if login_first {
@@ -326,7 +330,10 @@ impl RealExecutor {
         } else {
             generic_device_hints(c.screen.0, c.screen.1, bottom_shift)
         };
-        let prompt = build_task_prompt(&case, &know, &hints);
+        let mut prompt = build_task_prompt(&case, &know, &hints);
+        if walkthrough {
+            prompt.push_str(WALKTHROUGH_NOTE);
+        }
         let warnings = rep.clone();
         let upload = {
             let (dir, rep, base, token, send) = (run_dir.clone(), rep.clone(), c.platform_http.clone(), c.node_token.clone(), send.clone());
@@ -397,6 +404,10 @@ impl RealExecutor {
             }
         };
         rep.executor_done(verdict, reason.clone(), cost);
+        // 走查只记流程，不经过 Judge
+        if a.kind == RunKind::Walkthrough {
+            return rep.judge_done(JudgeStatus::NotRun, FinalResult::Uncertain, vec![]);
+        }
 
         // 3. 判定员按角色配置复核本次轨迹。
         // 有其他判定员：所有判定员同时评审同一份证据，各自出结论；单判定员走下面原来的流程，行为不变。

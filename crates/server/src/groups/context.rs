@@ -259,6 +259,17 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
         text.push('\n');
     }
 
+    if allowed_actions(&member.post).contains(&"request_walkthrough") {
+        let w: (i32, i32) = sqlx::query_as("select used_walkthroughs, budget_walkthroughs from groups where id = $1").bind(group).fetch_one(pool).await?;
+        let identities: Vec<String> = sqlx::query_scalar("select distinct unnest(a.identities) from test_accounts a join groups g on g.project_id = a.project_id where g.id = $1 order by 1").bind(group).fetch_all(pool).await?;
+        text.push_str(&format!(
+            "【手机走查】已用 {}/{} 次；账号池里的用户类型：{}\n\n",
+            w.0,
+            w.1,
+            if identities.is_empty() { "（没有）".to_string() } else { identities.join("、") }
+        ));
+    }
+
     // 还没回答的问题：免得换个说法再问一遍
     let open: Vec<(Option<Uuid>, serde_json::Value)> = sqlx::query_as("select member_id, args from group_actions where group_id = $1 and kind = 'ask_chairman' and status = 'pending' order by created_at desc limit $2")
         .bind(group)

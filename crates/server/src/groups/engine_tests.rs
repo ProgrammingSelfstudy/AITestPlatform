@@ -356,3 +356,115 @@ async fn 同一人连着查两轮后_先让被点名的人说_没答的问题进
     engine::on_node_done(&w.state, n, reply(&t, "好", &[], vec![])).await.unwrap();
     assert_eq!(turn(&mut rx).member_id, w.lead, "然后回到查东西的人");
 }
+
+/// 建群人的节点上多一个检测通过的执行员和一台空闲手机。
+async fn walk_node(w: &World) -> (Uuid, UnboundedReceiver<ServerMsg>) {
+    let (n, rx) = node(w).await;
+    let mut r = report(&["role-老张", "role-小王", "role-小李", "exec"], CheckStatus::Ok);
+    let exec = r.roles.last_mut().unwrap();
+    (exec.config.slot, exec.config.source) = (RoleSlot::Executor, ModelSource::CodexExec);
+    w.state.set_roles_report_for_test(n, r);
+    sqlx::query("insert into devices (node_id, serial, platform, model, status, last_seen) values ($1,'S1','android','m','idle',now())").bind(n).execute(w.state.pool()).await.unwrap();
+    (n, rx)
+}
+
+fn walk(goal: &str) -> Vec<(&'static str, Value)> {
+    vec![("request_walkthrough", json!({"goal": goal, "account": "none"}))]
+}
+
+/// 领走排队的走查并上报几步。
+async fn run_walk(pool: &PgPool, n: Uuid, risky: bool) -> Uuid {
+    let c = crate::runs::claim_next(pool, n).await.unwrap().expect("应该有排队的走查");
+    assert_eq!(c.kind, protocol::RunKind::Walkthrough);
+    assert!(c.case.code.starts_with("WALK-") && c.case.expected.is_empty());
+    crate::runs::mark_started(pool, n, c.run_id).await.unwrap();
+    let tool = if risky { "risk_blocked" } else { "tap" };
+    let step = protocol::Step { run_id: c.run_id, idx: 1, at_ms: 0, tool: tool.into(), args: json!({"target": "Go live"}), result: json!({"new_labels": ["开房页"]}), file_ref: Some("shots/01_after.png".into()) };
+    crate::runs::record_step(pool, n, &step).await.unwrap();
+    crate::runs::executor_done(pool, n, &protocol::ExecutorDone { run_id: c.run_id, result: protocol::Verdict::Passed, reason: "首页点 Go live 进入开房页".into(), cost: None }).await.unwrap();
+    crate::runs::judge_done(pool, n, &protocol::JudgeDone { cleanup_failed: false, run_id: c.run_id, judge_status: protocol::JudgeStatus::NotRun, final_result: protocol::FinalResult::Uncertain, items: vec![] }).await.unwrap();
+    c.run_id
+}
+
+async fn ask_walk(w: &World, n: Uuid, rx: &mut UnboundedReceiver<ServerMsg>, budget: i32) {
+    sqlx::query("update groups set budget_walkthroughs = $2 where id = $1").bind(w.group).bind(budget).execute(w.state.pool()).await.unwrap();
+    say(w.state.pool(), w.group, w.chair, "human", "走查开房", &[w.login]).await;
+    advance(w.state.clone(), w.group).await.unwrap();
+    let t = turn(rx);
+    assert!(t.packet.contains(&format!("已用 0/{budget} 次")));
+    engine::on_node_done(&w.state, n, reply(&t, "我走一遍", &["组长"], walk("从首页走到开房页"))).await.unwrap();
+}
+
+#[tokio::test]
+async fn 走查排成任务_进行中不推进_结束后记录发回群里并接着走() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = walk_node(&w).await;
+    ask_walk(&w, n, &mut rx, 1).await;
+    assert!(rx.try_recv().is_err(), "走查进行中不该有人发言");
+    assert!(matches!(advance(w.state.clone(), w.group).await.unwrap(), Decision::Wait(r) if r.contains("走查进行中")));
+
+    let run = run_walk(pool, n, false).await;
+    super::walkthrough::report_finished(&w.state).await.unwrap();
+    super::walkthrough::report_finished(&w.state).await.unwrap();
+    let records: Vec<String> = sqlx::query_scalar("select text from group_messages where group_id = $1 and text like '【走查记录】%'").bind(w.group).fetch_all(pool).await.unwrap();
+    assert_eq!(records.len(), 1, "只发一次");
+    assert!(records[0].contains("走到了目标") && records[0].contains("步骤1 tap「Go live」 → 新出现：开房页"), "{}", records[0]);
+    let evidence: Value = sqlx::query_scalar("select evidence from group_messages where text like '【走查记录】%'").fetch_one(pool).await.unwrap();
+    assert_eq!(evidence[0]["run_id"], json!(run));
+    // 之前点名组长，走查记录又叫了组长和申请人
+    let t = turn(&mut rx);
+    assert!(t.packet.contains("【走查记录】"));
+    assert!(statuses(pool, w.group).await.contains(&("request_walkthrough".to_string(), "confirmed".to_string())));
+
+    // 次数用完：再申请就停住等主席
+    engine::on_node_done(&w.state, n, reply(&t, "再走一次", &[], walk("再走"))).await.unwrap();
+    let (status, reason, _) = group_row(pool, w.group).await;
+    assert!(status == "paused" && reason.contains("1/1"), "{reason}");
+}
+
+#[tokio::test]
+async fn 走查碰到高危页面或受阻_叫主席并停住() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = walk_node(&w).await;
+    ask_walk(&w, n, &mut rx, 3).await;
+    run_walk(pool, n, true).await;
+    super::walkthrough::report_finished(&w.state).await.unwrap();
+    let to_chair: bool = sqlx::query_scalar("select exists(select 1 from group_messages where text like '【走查记录】%' and $1 = any(mentions))").bind(w.chair).fetch_one(pool).await.unwrap();
+    assert!(to_chair);
+    assert!(group_row(pool, w.group).await.1.contains("人工"));
+    assert!(rx.try_recv().is_err());
+
+    sqlx::query("update groups set status = 'active' where id = $1").bind(w.group).execute(pool).await.unwrap();
+    advance(w.state.clone(), w.group).await.unwrap();
+    let t = turn(&mut rx);
+    engine::on_node_done(&w.state, n, reply(&t, "换个目标", &[], walk("别的路"))).await.unwrap();
+    let queued: Option<Uuid> = sqlx::query_scalar("select w.run_id from walkthroughs w join runs r on r.id = w.run_id where r.status = 'queued'").fetch_optional(pool).await.unwrap();
+    let queued = queued.expect("第二个走查排上了");
+    w.state.cancel_run(queued).await.unwrap();
+    assert!(group_row(pool, w.group).await.1.contains("被取消"));
+}
+
+#[tokio::test]
+async fn 走查没给预算或没有可用执行员时不建任务_评审员不能申请() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    say(pool, w.group, w.chair, "human", "看看", &[w.reviewer]).await;
+    advance(w.state.clone(), w.group).await.unwrap();
+    let t = turn(&mut rx);
+    engine::on_node_done(&w.state, n, reply(&t, "走一下", &["小王"], walk("x"))).await.unwrap();
+    let t = turn(&mut rx);
+    assert_eq!(t.member_id, w.login);
+    engine::on_node_done(&w.state, n, reply(&t, "走一下", &[], walk("x"))).await.unwrap();
+    assert!(group_row(pool, w.group).await.1.contains("走查次数预算"));
+    sqlx::query("update groups set status = 'active', budget_walkthroughs = 2 where id = $1").bind(w.group).execute(pool).await.unwrap();
+    say(pool, w.group, w.chair, "human", "再来", &[w.login]).await;
+    advance(w.state.clone(), w.group).await.unwrap();
+    let t = turn(&mut rx);
+    engine::on_node_done(&w.state, n, reply(&t, "走一下", &[], walk("x"))).await.unwrap();
+    assert!(group_row(pool, w.group).await.1.contains("执行员"));
+    let runs: i64 = sqlx::query_scalar("select count(*) from runs").fetch_one(pool).await.unwrap();
+    assert_eq!(runs, 0);
+}

@@ -714,6 +714,12 @@ pub struct RunAssign {
     #[serde(default)]
     pub needs_cleanup: bool,
     pub limits: Limits,
+    /// `Walkthrough` = 手机走查：只记流程，不经过 Judge
+    #[serde(default)]
+    pub kind: RunKind,
+    /// 走查时 setup 不代为登录，账号只作为脱敏和注入清单交给执行员
+    #[serde(default)]
+    pub self_login: bool,
 }
 
 /// 仅用于节点的一次性取凭证接口。账号 ID 是登录态缓存的稳定标识。
@@ -949,6 +955,8 @@ mod tests {
             extra_judges: vec![RoleModel { source: ModelSource::Agy, model: Some("gemini-x".into()), effort: None }],
             lease_id: Some(Uuid::new_v4()),
             needs_cleanup: true,
+            kind: Default::default(),
+            self_login: false,
             limits: Limits { max_steps: 60, timeout_s: 900 },
         }));
         roundtrip(ServerMsg::RunCancel { run_id });
@@ -1038,6 +1046,8 @@ mod tests {
             extra_judges: vec![],
             lease_id: None,
             needs_cleanup: false,
+            kind: Default::default(),
+            self_login: false,
             limits: Limits { max_steps: 1, timeout_s: 1 },
         };
         let text = serde_json::to_string(&assign).unwrap().to_lowercase();

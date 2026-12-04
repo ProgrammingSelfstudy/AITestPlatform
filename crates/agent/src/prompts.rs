@@ -211,6 +211,9 @@ pub fn with_email_login(case: &CaseSpec) -> CaseSpec {
 pub const LOGIN_EXTRA_STEPS: u32 = 24;
 pub const LOGIN_EXTRA_SECS: u32 = 600;
 
+/// 走查任务附在用例后面：不是在判对错，是把流程走一遍记清楚。
+pub const WALKTHROUGH_NOTE: &str = "\n## 这是一次流程走查，不是测试\n目的是把上面步骤里描述的流程在手机上走一遍，让没看过的人照着你的记录能走通。\n- 按目标往下走，每到一个新页面先 observe。找不到入口就如实说找不到，不要编。\n- 只做走到目标所必需的操作，不要做支付、充值、删除账号、注销之类的事。\n- 结束时调用 finish：走到了目标用 passed，走不到用 failed，说不准用 uncertain。reason 里按顺序写清：经过哪些页面、在每页点了什么、需要什么账号或条件、卡在哪里。不要写账号密码，只写占位符。\n";
+
 /// 把用例渲染成任务。`hints` 用 [`device_hints`] 生成。
 pub fn build_task_prompt(case: &CaseSpec, k: &AppKnowledge, hints: &str) -> String {
     let mut p = String::new();

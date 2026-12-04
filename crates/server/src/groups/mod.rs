@@ -9,6 +9,7 @@ pub mod context;
 pub mod engine;
 pub mod requirements;
 pub mod scheduler;
+pub mod walkthrough;
 
 #[cfg(test)]
 mod engine_tests;
@@ -35,7 +36,8 @@ pub const LOOKUPS: [&str; 2] = ["read_req", "search_chat"];
 /// 这个岗位能用哪些动作：裁决、改档案、结束阶段只有组长、总监能用。
 pub fn allowed_actions(post: &str) -> &'static [&'static str] {
     match post {
-        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "rule", "update_dossier", "close_stage"],
+        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "rule", "update_dossier", "close_stage", "request_walkthrough"],
+        "login_tester" | "biz_tester" => &["ask_chairman", "rebut", "read_req", "search_chat", "request_walkthrough"],
         _ => &["ask_chairman", "rebut", "read_req", "search_chat"],
     }
 }
