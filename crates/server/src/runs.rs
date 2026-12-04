@@ -175,6 +175,11 @@ pub async fn create_task(pool: &PgPool, t: &NewTask) -> Res<TaskCreated> {
 
 /// 同 `create_task`，另外带「其他判定员」：它们和主判定员同时评审同一份证据，和任务在同一个事务里写入（不会出现被领取了才补上的空档）。
 pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &[RoleModel]) -> Res<TaskCreated> {
+    create_task_by(pool, t, extra_judges, None).await
+}
+
+/// 记下发起人（OpenAI 按发起人记账）。
+pub async fn create_task_by(pool: &PgPool, t: &NewTask, extra_judges: &[RoleModel], created_by: Option<Uuid>) -> Res<TaskCreated> {
     if t.case_codes.is_empty() {
         return Err(RunError::Invalid("至少要选一个用例".into()));
     }
@@ -190,12 +195,13 @@ pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &
     let project_id: Option<Uuid> = sqlx::query_scalar("select id from projects where name = $1").bind(&t.project).fetch_optional(&mut *tx).await?;
     let Some(project_id) = project_id else { return Err(RunError::Invalid(format!("没有这个项目：{}", t.project))) };
 
-    let task_id: Uuid = sqlx::query_scalar("insert into tasks (project_id, node_id, executor, judge, extra_judges) values ($1,$2,$3,$4,$5) returning id")
+    let task_id: Uuid = sqlx::query_scalar("insert into tasks (project_id, node_id, executor, judge, extra_judges, created_by) values ($1,$2,$3,$4,$5,$6) returning id")
         .bind(project_id)
         .bind(t.node_id)
         .bind(serde_json::to_value(&t.executor).expect("可序列化"))
         .bind(serde_json::to_value(&t.judge).expect("可序列化"))
         .bind(serde_json::to_value(extra_judges).expect("可序列化"))
+        .bind(created_by)
         .fetch_one(&mut *tx)
         .await?;
     let mut run_ids = vec![];

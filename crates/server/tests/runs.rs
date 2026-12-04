@@ -14,7 +14,7 @@ use server::{AppState, Config};
 use sqlx::Row;
 use uuid::Uuid;
 
-const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"claude_cli","vision":true},{"source":"codex_exec","vision":true}]}"#;
+const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"claude_cli","vision":true},{"source":"agy","vision":true}]}"#;
 
 fn nc(code: &str, n_expected: u32, step: &str) -> NewCase {
     NewCase {
@@ -33,7 +33,7 @@ fn nc(code: &str, n_expected: u32, step: &str) -> NewCase {
 }
 
 fn ex() -> RoleModel {
-    RoleModel { source: ModelSource::CodexExec, model: None, effort: None }
+    RoleModel { source: ModelSource::Agy, model: None, effort: None }
 }
 
 fn jd() -> RoleModel {
@@ -160,7 +160,7 @@ async fn 创建任务_节点没有所选的模型来源就拒绝() {
     let only_codex = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)")
         .bind(only_codex)
-        .bind(r#"{"node_version":"t","os":"macos","model_sources":[{"source":"codex_exec","vision":true}]}"#)
+        .bind(r#"{"node_version":"t","os":"macos","model_sources":[{"source":"agy","vision":true}]}"#)
         .execute(w.st.pool())
         .await
         .unwrap();
@@ -615,9 +615,9 @@ async fn judging_with_extras(w: &World, extras: &[RoleModel]) -> (Uuid, runs::Cl
 async fn 其他判定员随任务保存_领取时一起下发() {
     let w = world(1).await;
     // 其他判定员的来源节点上没有：和主判定员、执行员一样，建任务时就拒绝
-    let missing = vec![RoleModel { source: ModelSource::Agy, model: Some("gemini-x".into()), effort: None }];
+    let missing = vec![RoleModel { source: ModelSource::DeepSeek, model: Some("deepseek-x".into()), effort: None }];
     let err = runs::create_task_with_judges(w.st.pool(), &NewTask { project: "p".into(), node_id: w.node, case_codes: vec!["A".into()], executor: ex(), judge: jd() }, &missing).await.unwrap_err();
-    assert!(err.to_string().contains("其他判定员") && err.to_string().contains("agy"), "{err}");
+    assert!(err.to_string().contains("其他判定员") && err.to_string().contains("deepseek"), "{err}");
     let extras = vec![RoleModel { source: ModelSource::ClaudeCli, model: Some("opus".into()), effort: None }, jd()];
     let t = runs::create_task_with_judges(w.st.pool(), &NewTask { project: "p".into(), node_id: w.node, case_codes: vec!["A".into()], executor: ex(), judge: jd() }, &extras).await.unwrap();
     let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().unwrap();

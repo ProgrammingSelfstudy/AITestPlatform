@@ -81,7 +81,7 @@ async fn agy_复核用例() {
 #[tokio::test]
 #[ignore]
 async fn claude_管理员回答并提议() {
-    let ask = protocol::AdminAsk {
+    let ask = protocol::AdminAsk { openai_grant: None,
         ask_id: uuid::Uuid::nil(),
         role_id: None,
         context: "【需求文档（最新）】\n语聊房：用户可以进入语聊房、上麦。\n\n【模块】\n- 模块「语聊房」：用例 2 条，已批准 1 条，需要人工确认 1 条，正在测试的 run 0 个\n    已批准用例 GEN-aaaaaa-01：进入语聊房\n".into(),

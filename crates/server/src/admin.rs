@@ -396,7 +396,12 @@ pub(crate) async fn api_send(State(state): State<ApiState>, headers: HeaderMap, 
     let message_id: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1, 'user', $2, $3) returning id").bind(user).bind(text).bind(input.module_id).fetch_one(pool).await.map_err(|e| internal("保存消息失败", e))?;
     let ask_id = Uuid::new_v4();
     state.app.admin_asks().lock().unwrap().insert(ask_id, PendingAsk { user, node, module: input.module_id, at: Instant::now() });
-    let ask = AdminAsk { ask_id, role_id: Some(role_id), context, history: hist, message: text.to_string() };
+    let planner = state.app.roles_report(node).and_then(|r| r.roles.into_iter().map(|r| r.config).find(|r| r.id == role_id));
+    let openai_grant = match planner {
+        Some(role) => crate::openai_proxy::grant_for_role(pool, node, user, &role, None, 900).await.map_err(|e| internal("发放 OpenAI 授权失败", e))?,
+        None => None,
+    };
+    let ask = AdminAsk { openai_grant, ask_id, role_id: Some(role_id), context, history: hist, message: text.to_string() };
     if !state.app.send_to(node, ServerMsg::AdminAsk(ask)).await {
         state.app.admin_asks().lock().unwrap().remove(&ask_id);
         return Err((StatusCode::CONFLICT, "节点刚刚断线了，没有发出去，请再试一次".into()));
@@ -494,7 +499,7 @@ fn default_task_roles(state: &ApiState, node: Uuid) -> Result<(RoleModel, RoleMo
     let executor = pick(RoleSlot::Executor, "执行员")?;
     let judge = pick(RoleSlot::Judge, "判定员")?;
     // 目前节点只能跑这些组合（和创建任务的校验一致）
-    if executor.source != ModelSource::CodexExec || !matches!(judge.source, ModelSource::ClaudeCli | ModelSource::Agy) {
+    if !matches!(executor.source, ModelSource::Agy | ModelSource::OpenAiApi) || !matches!(judge.source, ModelSource::ClaudeCli | ModelSource::Agy) {
         return Err("节点上的执行员或判定员来源暂时不能用来跑测试".into());
     }
     Ok((executor, judge))

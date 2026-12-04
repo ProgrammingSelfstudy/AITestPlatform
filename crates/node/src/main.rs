@@ -419,6 +419,7 @@ fn real_config_with(
         shifts.insert(k.trim().to_string(), v.trim().parse()?);
     }
     Ok(Some(RealConfig {
+        codex_enabled: false,
         platform_http: platform_http(&node.url, get("NODE_ALLOW_INSECURE").is_some_and(|v| v == "1"))?,
         node_token: node.token.clone(),
         setup_mode: mode,

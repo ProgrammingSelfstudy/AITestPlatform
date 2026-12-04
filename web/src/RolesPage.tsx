@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   checkNodeRole,
   fetchNodeApps,
+  fetchServerRoles,
   scanNodeApp,
   fetchNodeRoles,
   fetchNodes,
@@ -89,6 +90,7 @@ function allowedSlotsForSource(source: string): ModelRole["slot"][] {
   if (source === "codex_exec") return ["executor", "case_writer", "planner", "ui_review"];
   if (source === "claude_cli") return ["judge", "case_writer", "planner", "ui_review"];
   if (source === "agy") return ["executor", "judge", "planner"];
+  if (source === "openai_api") return ["executor", "case_writer", "planner", "ui_review"];
   return ["executor", "judge"];
 }
 
@@ -425,7 +427,7 @@ export default function RolesPage() {
   }, [selectedRoleId, activeRoleForForm, activeConfigSig, draftsById, form]);
 
   // 监听表单字段，驱动岗位限制、默认模型/强度联动、API Key 条件显示
-  const watchedSource = Form.useWatch("source", form) ?? activeRoleForForm?.source ?? "codex_exec";
+  const watchedSource = Form.useWatch("source", form) ?? activeRoleForForm?.source ?? "openai_api";
   const watchedModels = Form.useWatch("models", form);
   const watchedDefaultModel = Form.useWatch("defaultModel", form) ?? "";
 
@@ -443,7 +445,7 @@ export default function RolesPage() {
         setDetectedModels((cur) => (JSON.stringify(cur) === JSON.stringify(next) ? cur : next));
         const key = `${selectedNodeId}\0${watchedSource}`;
         const view = apps.apps.find((a) => a.source === watchedSource);
-        if (apps.online && apps.mine && view && !view.scanned && watchedSource !== "deepseek" && !autoScanned.current.has(key)) {
+        if (apps.online && apps.mine && view && !view.scanned && watchedSource !== "deepseek" && watchedSource !== "openai_api" && !autoScanned.current.has(key)) {
           autoScanned.current.add(key);
           scanNodeApp(selectedNodeId, watchedSource, trimmedName).catch(() => autoScanned.current.delete(key));
         }
@@ -455,7 +457,17 @@ export default function RolesPage() {
     const timer = window.setInterval(() => void pull(), 3000);
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [selectedNodeId, trimmedName, watchedSource]);
-  const sourceModels = detectedModels[watchedSource] ?? [];
+  // OpenAI 的模型不在本机：列出参数配置里已经填过价格的
+  const [pricedModels, setPricedModels] = useState<AppModel[]>([]);
+  useEffect(() => {
+    if (watchedSource !== "openai_api") return;
+    const controller = new AbortController();
+    fetchServerRoles(controller.signal)
+      .then((roles) => setPricedModels([...new Set(roles.map((r) => r.model))].map((id) => ({ id, display: id, efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: null }))))
+      .catch(() => { /* 读不到就手输，保存时服务端会检查价格 */ });
+    return () => controller.abort();
+  }, [watchedSource]);
+  const sourceModels = watchedSource === "openai_api" ? pricedModels : (detectedModels[watchedSource] ?? []);
 
   // 操作失败的提示在页面顶部：用户常常已经滚到下面的编辑区，看不到就只看到「未保存」，所以出错时滚到提示处
   useEffect(() => {
@@ -603,7 +615,7 @@ export default function RolesPage() {
     setActionNotice(null);
     // 已有的和还没保存的新建角色 id 都要避开，不然两个草稿会撞 id
     const existingIds = new Set([...serverRoles.map((role) => role.id), ...draftNewRoles.map((draftRole) => draftRole.id)]);
-    const defaultSource = prefill?.source ?? ROLE_SOURCES.find((item) => item.available)?.value ?? "codex_exec";
+    const defaultSource = prefill?.source ?? ROLE_SOURCES.find((item) => item.available)?.value ?? "openai_api";
     const defaultSlot = prefill?.slot ?? allowedSlotsForSource(defaultSource)[0];
     const newId = generateRoleId(existingIds, defaultSource);
     const fresh: ModelRole = {
@@ -1142,7 +1154,7 @@ export default function RolesPage() {
                           label="模型来源"
                           className="roles-form-span-2"
                           rules={[{ required: true, message: "请选择模型来源" }]}
-                          extra={<>{selectedSourceMeta?.hint}<div>OpenAI API 不在这里：它是服务端角色，到 <a href="#/configs/openai">参数配置 / openai</a> 配。</div></>}
+                          extra={<>{selectedSourceMeta?.hint}{watchedSource === "openai_api" && <div>价格和上限在 <a href="#/configs/openai">参数配置 / openai</a> 配。</div>}</>}
                         >
                           <Select<string, SourceOption>
                             onChange={handleSourceChange}

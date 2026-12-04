@@ -77,6 +77,8 @@ pub struct Outcome {
     pub wall_s: f64,
 }
 
+pub const CODEX_DISABLED: &str = "本机 ChatGPT 登录（Codex）已停用：GPT 只能用 OpenAI API，请把角色的模型来源改成 OpenAI（API）";
+
 pub fn build_prompt(input: &Input) -> String {
     let links = if input.ui_links.is_empty() {
         "（无）".to_string()
@@ -241,7 +243,7 @@ fn codex_error_lines(stderr: &str) -> String {
 pub async fn generate(source: ModelSource, model: Option<String>, effort: Option<String>, input: &Input<'_>) -> Outcome {
     match source {
         ModelSource::ClaudeCli => generate_claude(&ClaudeOpts { model, effort, ..Default::default() }, input).await,
-        ModelSource::CodexExec => generate_codex(&CodexGen { model, effort, ..Default::default() }, input).await,
+        ModelSource::CodexExec => Outcome { failure: Some(CODEX_DISABLED.into()), ..Default::default() },
         other => Outcome { failure: Some(format!("来源 {other:?} 不能当测试用例角色")), ..Default::default() },
     }
 }
@@ -372,7 +374,7 @@ pub fn build_case_prompt(input: &Input, outline: &[OutlineItem], no: usize, imag
 pub async fn generate_step(source: ModelSource, model: Option<String>, effort: Option<String>, timeout: Duration, system: &str, prompt: &str, images: &[Image]) -> Outcome {
     match source {
         ModelSource::ClaudeCli => claude_step(&ClaudeOpts { model, effort, total_timeout: timeout, ..Default::default() }, system, prompt, images).await,
-        ModelSource::CodexExec => codex_run(&CodexGen { model, effort, total_timeout: timeout, ..Default::default() }, &format!("{system}\n\n---\n\n{prompt}"), images).await,
+        ModelSource::CodexExec => Outcome { failure: Some(CODEX_DISABLED.into()), ..Default::default() },
         other => Outcome { failure: Some(format!("来源 {other:?} 不能当测试用例角色")), ..Default::default() },
     }
 }
@@ -472,7 +474,7 @@ pub async fn run_text(source: ModelSource, model: Option<String>, effort: Option
                 Some(other) => Outcome { failure: Some(short(&format!("{other:?}"))), wall_s, ..Default::default() },
             }
         }
-        ModelSource::CodexExec => codex_run(&CodexGen { model, effort, ..Default::default() }, &format!("{system}\n\n---\n\n{prompt}"), &[]).await,
+        ModelSource::CodexExec => Outcome { failure: Some(CODEX_DISABLED.into()), ..Default::default() },
         other => Outcome { failure: Some(format!("来源 {other:?} 不能用来做纯文本对话")), ..Default::default() },
     }
 }

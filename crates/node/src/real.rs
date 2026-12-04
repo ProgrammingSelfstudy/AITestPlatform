@@ -51,6 +51,8 @@ pub struct RealConfig {
     pub mcp_bin: PathBuf,
     /// 证据 MCP 可执行文件。空路径表示未启用独立判定。
     pub evidence_bin: PathBuf,
+    /// 本机 ChatGPT 登录的 Codex 执行员已停用（GPT 只用 OpenAI API）；只有用假脚本的测试会打开
+    pub codex_enabled: bool,
     pub package: String,
     pub activity: String,
     /// 设备序列号 → 底部坐标偏移（带导航栏的机型）
@@ -255,8 +257,14 @@ impl RealExecutor {
         R: Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
     {
         let c = &self.0;
-        if !matches!(a.executor.source, ModelSource::CodexExec | ModelSource::Agy) {
-            return rep.blocked(BlockedReason::Other, format!("执行员来源 {:?} 还没有实现（目前支持 codex_exec 和 agy）", a.executor.source));
+        if !matches!(a.executor.source, ModelSource::CodexExec | ModelSource::Agy | ModelSource::OpenAiApi) {
+            return rep.blocked(BlockedReason::Other, format!("执行员来源 {:?} 还没有实现（目前支持 codex_exec、agy 和 openai_api）", a.executor.source));
+        }
+        if a.executor.source == ModelSource::OpenAiApi && a.openai_grant.is_none() {
+            return rep.blocked(BlockedReason::Other, "没有拿到 OpenAI 调用授权：任务要有发起人，模型要在「参数配置 / openai」里有价格".into());
+        }
+        if a.executor.source == ModelSource::CodexExec && !c.codex_enabled {
+            return rep.blocked(BlockedReason::Other, agent::casegen::CODEX_DISABLED.into());
         }
         rep.started();
         let serial = a.device_serial.clone();
@@ -318,6 +326,15 @@ impl RealExecutor {
             opts.secrets_json = (!secrets.is_empty()).then(|| serde_json::to_string(&secrets).expect("可序列化"));
             opts
         });
+        let openai_exec = a.openai_grant.filter(|_| a.executor.source == ModelSource::OpenAiApi).map(|grant| agent::openai_exec::OpenAiExecOpts {
+            gateway: crate::openai_gateway(&c.platform_http, &c.node_token, rep.node_id(), grant),
+            model: a.executor.model.clone(),
+            effort: a.executor.effort.clone(),
+            mcp_command: mcp.command.clone().into(),
+            mcp_env: mcp.env.iter().cloned().collect(),
+            max_turns: limits.max_steps.saturating_mul(2).saturating_add(20),
+            timeout: Duration::from_secs(u64::from(limits.timeout_s)),
+        });
         let mut o = CodexOpts::new(mcp, DEVICE_TOOLS.iter().map(|t| t.to_string()).collect());
         o.model = a.executor.model.clone();
         // 续跑 / 重启会重新拉起设备服务，脱敏清单（读完即删）要能补回来
@@ -345,9 +362,10 @@ impl RealExecutor {
         let execution = track_execution(
             &run_dir, &rep, &c.platform_http, &c.node_token,
             async {
-                let summary = match &agy_exec {
-                    Some(agy) => agent::agy_exec::run_executor(agy, &prompt, &execution_dir).await,
-                    None => execute(o, prompt, execution_dir).await,
+                let summary = match (&agy_exec, &openai_exec) {
+                    (Some(agy), _) => agent::agy_exec::run_executor(agy, &prompt, &execution_dir).await,
+                    (None, Some(openai)) => agent::openai_exec::run_executor(openai, &prompt, &execution_dir).await,
+                    (None, None) => execute(o, prompt, execution_dir).await,
                 };
                 recorder.stop().await;
                 summary

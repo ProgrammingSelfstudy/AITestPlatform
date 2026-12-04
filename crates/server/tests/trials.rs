@@ -8,7 +8,7 @@ use server::trials::{self, Finish, NewCase, NewTrial, TrialError};
 use server::{AppState, Config};
 use uuid::Uuid;
 
-const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"codex_exec","vision":true}]}"#;
+const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"agy","vision":true}]}"#;
 const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 struct World {

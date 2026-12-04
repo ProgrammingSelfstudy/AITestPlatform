@@ -1,16 +1,12 @@
 {
-  "说明": "任务页面里角色和模型下拉框的选项。角色（来源）和模型名都属于配置，不写在代码里；改这个文件即可，不用重新编译（服务端每次请求都重新读取）。slot 是岗位（executor 执行员 / judge 判定员），同一岗位可以配多个角色，请求不写角色时用该岗位的第一个。目前节点能跑的来源：执行员 codex_exec；判定员 claude_cli、agy。agy 的模型名里已带推理强度，所以 efforts 留空。",
+  "说明": "任务页面里角色和模型下拉框的选项。角色（来源）和模型名都属于配置，不写在代码里；改这个文件即可，不用重新编译（服务端每次请求都重新读取）。slot 是岗位（executor 执行员 / judge 判定员），同一岗位可以配多个角色，请求不写角色时用该岗位的第一个。目前节点能跑的来源：执行员 openai_api、agy；GPT 只用 openai_api；判定员 claude_cli、agy。agy 的模型名里已带推理强度，所以 efforts 留空。",
   "roles": [
     {
-      "id": "executor-codex", "slot": "executor", "name": "执行员 · Codex", "source": "codex_exec",
-      "default": { "model": "gpt-6.2-astra", "effort": "max" },
+      "id": "executor-openai", "slot": "executor", "name": "执行员 · OpenAI", "source": "openai_api",
+      "default": { "model": "gpt-6.2-sol", "effort": "low" },
       "models": [
-        { "model": "gpt-6.2-astra", "efforts": ["low", "medium", "high", "xhigh", "max"] },
         { "model": "gpt-6.2-sol", "efforts": ["low", "medium", "high", "xhigh", "max"] },
-        { "model": "gpt-6.1-terra", "efforts": ["low", "medium", "high", "xhigh", "max"] },
-        { "model": "gpt-6-sol", "efforts": ["low", "medium", "high", "xhigh", "max"] },
-        { "model": "gpt-6-astra", "efforts": ["low", "medium", "high", "xhigh", "max"] },
-        { "model": "gpt-6-luna", "efforts": ["low", "medium", "high", "xhigh", "max"] }
+        { "model": "gpt-6.2-astra", "efforts": ["low", "medium", "high", "xhigh", "max"] }
       ]
     },
     {

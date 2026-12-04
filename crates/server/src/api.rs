@@ -281,14 +281,15 @@ fn find_model<'a>(role: &'a RoleConfig, name: &str) -> Option<&'a protocol::Role
 
 /// 目前节点真正能跑的来源组合；还没有运行器的来源不让进配置，免得页面上能选、实际跑不了。
 fn source_supported(role: &RoleConfig) -> bool {
+    use ModelSource::{Agy, ClaudeCli, OpenAiApi};
+    // GPT 只用 OpenAI API：本机 ChatGPT 登录（codex_exec）已停用，任何岗位都不能选
     match role.slot {
-        // 执行员：Codex 和 Gemini（agy）都已接通（agy 在真机跑通了登录和退出登录，没有卡住后续跑，只有整体超时）
-        RoleSlot::Executor => matches!(role.source, ModelSource::CodexExec | ModelSource::Agy),
-        RoleSlot::Judge => matches!(role.source, ModelSource::ClaudeCli | ModelSource::Agy),
-        // 要看 UI 截图：Claude（stream-json 图片输入）和 Codex（-i）都实测能看图；agy 的图片输入还没验证，先不开放
-        RoleSlot::CaseWriter | RoleSlot::UiReview => matches!(role.source, ModelSource::ClaudeCli | ModelSource::CodexExec),
-        // 管理员只说话（纯文本），三个本机来源都行
-        RoleSlot::Planner => matches!(role.source, ModelSource::ClaudeCli | ModelSource::CodexExec | ModelSource::Agy),
+        RoleSlot::Executor => matches!(role.source, Agy | OpenAiApi),
+        // 判定员的 OpenAI 运行器还没做
+        RoleSlot::Judge => matches!(role.source, ClaudeCli | Agy),
+        // 要看 UI 截图：agy 的图片输入还没验证，先不开放
+        RoleSlot::CaseWriter | RoleSlot::UiReview => matches!(role.source, ClaudeCli | OpenAiApi),
+        RoleSlot::Planner => matches!(role.source, ClaudeCli | Agy | OpenAiApi),
     }
 }
 
@@ -308,7 +309,7 @@ fn source_name(source: ModelSource) -> &'static str {
         ModelSource::CodexExec => "Codex",
         ModelSource::Agy => "Gemini（agy）",
         ModelSource::DeepSeek => "DeepSeek",
-        ModelSource::OpenAiApi => "OpenAI API（只能配在服务端角色上）",
+        ModelSource::OpenAiApi => "OpenAI API",
     }
 }
 
@@ -325,9 +326,10 @@ fn describe_invalid(roles: &[RoleConfig]) -> Option<String> {
         }
         if !source_supported(r) {
             let hint = match (r.slot, r.source) {
-                (RoleSlot::UiReview | RoleSlot::CaseWriter, ModelSource::Agy) => "这个岗位要看 UI 截图，Gemini（agy）的图片输入还没验证，暂时只能用 Claude 或 Codex",
+                (_, ModelSource::CodexExec) => "GPT 已改为只用 OpenAI API，本机 ChatGPT 登录（Codex）已停用",
+                (RoleSlot::UiReview | RoleSlot::CaseWriter, ModelSource::Agy) => "这个岗位要看 UI 截图，Gemini（agy）的图片输入还没验证，暂时只能用 Claude 或 OpenAI API",
                 (RoleSlot::Judge, _) => "判定员只能用 Claude 或 Gemini（agy）",
-                (RoleSlot::Executor, _) => "执行员只能用 Codex 或 Gemini（agy）",
+                (RoleSlot::Executor, _) => "执行员只能用 OpenAI API 或 Gemini（agy）",
                 _ => "这个岗位暂时不支持这个来源，或者这个来源的运行器还没做好",
             };
             return Some(format!("{who}用的来源是 {}：{hint}。请把它的来源换掉，或者删掉这个角色。", source_name(r.source)));
@@ -530,6 +532,16 @@ async fn set_node_roles(
             |reason| format!("角色配置无效：{reason}"),
         )));
     }
+    for role in configs.iter().filter(|r| r.source == protocol::ModelSource::OpenAiApi) {
+        if request.roles.iter().any(|r| r.config.id == role.id && r.api_key.is_some()) {
+            return Err(bad_request("OpenAI 的 Key 只在服务端本机文件里，角色上不能填 Key"));
+        }
+        for model in &role.models {
+            if crate::openai_proxy::priced_role(pool, &model.model).await.map_err(|e| internal("查询 OpenAI 价格失败", e))?.is_none() {
+                return Err(bad_request(format!("角色「{}」的模型「{}」还没有价格：请先到「参数配置 / openai」给这个模型建一个角色并填价格", role.name.trim(), model.model)));
+            }
+        }
+    }
     push_roles(&state, node, request.roles).await
 }
 
@@ -568,10 +580,20 @@ fn password_locked() -> ApiError {
 
 async fn check_node_role(State(state): State<ApiState>, Path((id, role)): Path<(String, String)>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
     let node = require_node_admin(&state, &headers, &id).await?;
-    if !state.app.roles_report(node).is_some_and(|r| r.roles.iter().any(|x| x.config.id == role)) {
+    let Some(config) = state.app.roles_report(node).and_then(|r| r.roles.into_iter().find(|x| x.config.id == role)).map(|r| r.config) else {
         return Err((StatusCode::NOT_FOUND, "节点上没有这个角色".to_string()));
+    };
+    let mut openai_grant = None;
+    if config.source == protocol::ModelSource::OpenAiApi {
+        // 检测会真实调用一次，费用记在点检测的人名下
+        let user = require_browser_user(&state, &headers).await?;
+        let pool = state.app.pool();
+        let priced = crate::openai_proxy::priced_role(pool, &config.default.model).await.map_err(|e| internal("查询 OpenAI 价格失败", e))?;
+        let Some(role_id) = priced else { return Err((StatusCode::CONFLICT, format!("模型「{}」在「参数配置 / openai」里还没有价格", config.default.model))) };
+        let grant = crate::openai_proxy::NewGrant { node_id: node, user_id: user, role_id, effort: config.default.effort.clone(), task_id: None, group_id: None, cap_micro: crate::openai_proxy::CHECK_CAP_MICRO, ttl_s: 300 };
+        openai_grant = Some(crate::openai_proxy::issue(pool, &grant).await.map_err(|e| internal("发放 OpenAI 授权失败", e))?);
     }
-    if !state.app.send_to(node, protocol::ServerMsg::CheckRole { role_id: role }).await {
+    if !state.app.send_to(node, protocol::ServerMsg::CheckRole { role_id: role, openai_grant }).await {
         return Err((StatusCode::CONFLICT, "节点离线，无法检测".to_string()));
     }
     Ok(StatusCode::ACCEPTED)
@@ -734,9 +756,10 @@ async fn create_task(
     // 否则别人能借错误提示探测别人节点的配置。没上报过（旧版节点）：沿用服务端的 models.json
     let report = state.app.roles_report(request.node_id);
     let mut owner_checked = false;
+    let mut initiator = None;
     let candidates: Vec<RoleConfig> = match report {
         Some(report) => {
-            require_browser_user(&state, &headers).await?;
+            initiator = Some(require_browser_user(&state, &headers).await?);
             owner_checked = true;
             if report.roles.is_empty() {
                 return Err(bad_request("该节点还没有配置角色，请先在「角色与模型」页配置，或用模板初始化"));
@@ -791,7 +814,7 @@ async fn create_task(
         }
     }
     if !owner_checked {
-        require_browser_user(&state, &headers).await?;
+        initiator = Some(require_browser_user(&state, &headers).await?);
     }
     let task = NewTask {
         project: request.project,
@@ -808,7 +831,7 @@ async fn create_task(
             effort: None,
         },
     };
-    let mut created = runs::create_task_with_judges(state.app.pool(), &task, &extra_judges)
+    let mut created = runs::create_task_by(state.app.pool(), &task, &extra_judges, initiator)
         .await
         .map_err(|e| run_error(e, "创建任务失败"))?;
     let no_account = runs::skip_account_runs(state.app.pool(), created.task_id).await.map_err(|e| run_error(e, "创建任务失败"))?;

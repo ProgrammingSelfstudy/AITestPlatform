@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agent::openai_api::{self, Ask, Billing, Failure, OpenAiKey, Reply, Usage};
+use agent::openai_api::{self, Ask, Billing, Failure, OpenAiKey, Reply, Turn, TurnReply, Usage};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -146,10 +146,33 @@ fn usd(micro: i64) -> String {
     format!("{:.4} 美元", micro as f64 / 1e6)
 }
 
-async fn reserve(pool: &PgPool, call: &Call<'_>) -> Result<Uuid, CallError> {
-    // 最坏情况：token 数不会超过字节数（外加接口自己的少量包装），输出按上限算
-    let bytes = (call.instructions.len() + call.input.len()) as u64 + 200;
-    let reserved = cost(call.role, Usage { input_tokens: bytes, output_tokens: u64::from(call.max_output_tokens) });
+/// 节点经授权发起的调用，另受这项工作的上限约束。
+#[derive(Debug, Clone, Copy)]
+pub struct GrantCap {
+    pub grant_id: Uuid,
+    /// 测试任务：同一任务的多个授权合起来算
+    pub task_id: Option<Uuid>,
+    pub group: Option<GroupCap>,
+    pub cap_micro: i64,
+}
+
+/// 记账要用的信息。
+struct Charge<'a> {
+    user_id: Uuid,
+    role: &'a ServerRole,
+    group: Option<GroupCap>,
+    grant: Option<GrantCap>,
+    /// 最坏情况下的用量
+    worst: Usage,
+}
+
+async fn used(tx: &mut sqlx::PgConnection, column: &'static str, id: Uuid) -> Result<i64, sqlx::Error> {
+    let sql = format!("select coalesce(sum(coalesce(cost_micro, reserved_micro)), 0)::bigint from api_usage where {column} = $1");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(id).fetch_one(tx).await
+}
+
+async fn reserve(pool: &PgPool, charge: &Charge<'_>) -> Result<Uuid, CallError> {
+    let reserved = cost(charge.role, charge.worst);
     let mut tx = pool.begin().await?;
     sqlx::query("select pg_advisory_xact_lock($1)").bind(LEDGER_LOCK).execute(&mut *tx).await?;
     let cap: i64 = sqlx::query_scalar("select monthly_cap_micro from openai_settings").fetch_one(&mut *tx).await?;
@@ -165,20 +188,28 @@ async fn reserve(pool: &PgPool, call: &Call<'_>) -> Result<Uuid, CallError> {
     if month.saturating_add(reserved) > cap {
         return Err(CallError::Refused(format!("OpenAI 本月上限 {} 快用完了：已用 {}，这次最多要 {}。已暂停", usd(cap), usd(month), usd(reserved))));
     }
-    if let Some(group) = call.group {
-        let used: i64 = sqlx::query_scalar("select coalesce(sum(coalesce(cost_micro, reserved_micro)), 0)::bigint from api_usage where group_id = $1")
-            .bind(group.group_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if used.saturating_add(reserved) > group.cap_micro {
-            return Err(CallError::Refused(format!("本群 OpenAI 上限 {} 快用完了：已用 {}，这次最多要 {}。已暂停", usd(group.cap_micro), usd(used), usd(reserved))));
+    if let Some(group) = charge.group {
+        let spent = used(&mut tx, "group_id", group.group_id).await?;
+        if spent.saturating_add(reserved) > group.cap_micro {
+            return Err(CallError::Refused(format!("本群 OpenAI 上限 {} 快用完了：已用 {}，这次最多要 {}。已暂停", usd(group.cap_micro), usd(spent), usd(reserved))));
         }
     }
-    let id: Uuid = sqlx::query_scalar("insert into api_usage (user_id, role_id, group_id, model, reserved_micro) values ($1, $2, $3, $4, $5) returning id")
-        .bind(call.user_id)
-        .bind(call.role.id)
-        .bind(call.group.map(|g| g.group_id))
-        .bind(&call.role.model)
+    if let Some(grant) = charge.grant {
+        let (what, spent) = match grant.task_id {
+            Some(task) => ("本任务", used(&mut tx, "task_id", task).await?),
+            None => ("本次工作", used(&mut tx, "grant_id", grant.grant_id).await?),
+        };
+        if spent.saturating_add(reserved) > grant.cap_micro {
+            return Err(CallError::Refused(format!("{what} OpenAI 上限 {} 快用完了：已用 {}，这次最多要 {}。已暂停", usd(grant.cap_micro), usd(spent), usd(reserved))));
+        }
+    }
+    let id: Uuid = sqlx::query_scalar("insert into api_usage (user_id, role_id, group_id, grant_id, task_id, model, reserved_micro) values ($1, $2, $3, $4, $5, $6, $7) returning id")
+        .bind(charge.user_id)
+        .bind(charge.role.id)
+        .bind(charge.group.map(|g| g.group_id))
+        .bind(charge.grant.map(|g| g.grant_id))
+        .bind(charge.grant.and_then(|g| g.task_id))
+        .bind(&charge.role.model)
         .bind(reserved)
         .fetch_one(&mut *tx)
         .await?;
@@ -186,23 +217,13 @@ async fn reserve(pool: &PgPool, call: &Call<'_>) -> Result<Uuid, CallError> {
     Ok(id)
 }
 
-pub async fn call(pool: &PgPool, settings: &OpenAiSettings, call: Call<'_>) -> Result<Reply, CallError> {
-    let key = settings.load_key().map_err(CallError::Refused)?;
-    let endpoint = settings.endpoint().map_err(CallError::Refused)?;
-    let usage_id = reserve(pool, &call).await?;
-    let ask = Ask {
-        model: &call.role.model,
-        effort: call.role.effort.as_deref(),
-        instructions: call.instructions,
-        input: call.input,
-        max_output_tokens: call.max_output_tokens,
-    };
-    let result = openai_api::respond(&endpoint, &key, &ask, TIMEOUT).await;
-    let (status, spent, usage, error) = match &result {
-        Ok(reply) => ("done", Some(cost(call.role, reply.usage)), Some(reply.usage), ""),
+/// 按这次实际有没有花钱结账。
+async fn settle(pool: &PgPool, usage_id: Uuid, role: &ServerRole, outcome: Result<Usage, &Failure>) -> Result<(), sqlx::Error> {
+    let (status, spent, usage, error) = match outcome {
+        Ok(usage) => ("done", Some(cost(role, usage)), Some(usage), ""),
         Err(failure) => match failure.billing {
             Billing::None => ("failed", Some(0), None, failure.detail.as_str()),
-            Billing::Known(usage) => ("failed", Some(cost(call.role, usage)), Some(usage), failure.detail.as_str()),
+            Billing::Known(usage) => ("failed", Some(cost(role, usage)), Some(usage), failure.detail.as_str()),
             Billing::Unknown => ("unknown", None, None, failure.detail.as_str()),
         },
     };
@@ -215,7 +236,41 @@ pub async fn call(pool: &PgPool, settings: &OpenAiSettings, call: Call<'_>) -> R
         .bind(error)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+pub async fn call(pool: &PgPool, settings: &OpenAiSettings, call: Call<'_>) -> Result<Reply, CallError> {
+    let key = settings.load_key().map_err(CallError::Refused)?;
+    let endpoint = settings.endpoint().map_err(CallError::Refused)?;
+    // 最坏情况：token 数不会超过字节数（外加接口自己的少量包装），输出按上限算
+    let bytes = (call.instructions.len() + call.input.len()) as u64 + 200;
+    let worst = Usage { input_tokens: bytes, output_tokens: u64::from(call.max_output_tokens) };
+    let usage_id = reserve(pool, &Charge { user_id: call.user_id, role: call.role, group: call.group, grant: None, worst }).await?;
+    let ask = Ask {
+        model: &call.role.model,
+        effort: call.role.effort.as_deref(),
+        instructions: call.instructions,
+        input: call.input,
+        max_output_tokens: call.max_output_tokens,
+    };
+    let result = openai_api::respond(&endpoint, &key, &ask, TIMEOUT).await;
+    settle(pool, usage_id, call.role, result.as_ref().map(|r| r.usage)).await?;
     result.map_err(CallError::Failed)
+}
+
+/// 节点经授权发起的一轮（带历史和工具）。`worst_input_tokens` 是调用方对输入量的保守估计。
+pub async fn turn(pool: &PgPool, settings: &OpenAiSettings, user_id: Uuid, role: &ServerRole, grant: GrantCap, turn: &Turn<'_>, worst_input_tokens: u64) -> Result<(TurnReply, i64), CallError> {
+    let key = settings.load_key().map_err(CallError::Refused)?;
+    let endpoint = settings.endpoint().map_err(CallError::Refused)?;
+    let worst = Usage { input_tokens: worst_input_tokens, output_tokens: u64::from(turn.max_output_tokens) };
+    let usage_id = reserve(pool, &Charge { user_id, role, group: grant.group, grant: Some(grant), worst }).await?;
+    let result = openai_api::turn(&endpoint, &key, turn, TIMEOUT).await;
+    settle(pool, usage_id, role, result.as_ref().map(|r| r.usage)).await?;
+    result.map(|r| {
+        let spent = cost(role, r.usage);
+        (r, spent)
+    })
+    .map_err(CallError::Failed)
 }
 
 #[cfg(test)]

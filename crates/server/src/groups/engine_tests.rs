@@ -402,7 +402,7 @@ async fn walk_node(w: &World) -> (Uuid, UnboundedReceiver<ServerMsg>) {
     let (n, rx) = node(w).await;
     let mut r = report(&["role-老张", "role-小王", "role-小李", "exec"], CheckStatus::Ok);
     let exec = r.roles.last_mut().unwrap();
-    (exec.config.slot, exec.config.source) = (RoleSlot::Executor, ModelSource::CodexExec);
+    (exec.config.slot, exec.config.source) = (RoleSlot::Executor, ModelSource::Agy);
     w.state.set_roles_report_for_test(n, r);
     sqlx::query("insert into devices (node_id, serial, platform, model, status, last_seen) values ($1,'S1','android','m','idle',now())").bind(n).execute(w.state.pool()).await.unwrap();
     (n, rx)
@@ -514,7 +514,7 @@ async fn writer_node(w: &World) -> (Uuid, UnboundedReceiver<ServerMsg>) {
     let (n, rx) = node(w).await;
     let mut r = report(&["role-老张", "role-小王", "role-小李", "writer"], CheckStatus::Ok);
     let writer = r.roles.last_mut().unwrap();
-    (writer.config.slot, writer.config.source) = (RoleSlot::CaseWriter, ModelSource::CodexExec);
+    (writer.config.slot, writer.config.source) = (RoleSlot::CaseWriter, ModelSource::ClaudeCli);
     w.state.set_roles_report_for_test(n, r);
     (n, rx)
 }

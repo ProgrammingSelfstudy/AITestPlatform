@@ -58,6 +58,9 @@ struct Claimed {
     /// 群里分工出用例时的范围和模块档案事实
     #[serde(default)]
     focus: String,
+    /// 测试用例角色是 OpenAI API 时的调用授权
+    #[serde(default)]
+    openai_grant: Option<Uuid>,
     /// 继续生成时带着已有的大纲（每条有 no/title/scope/shots/status）；第一次领到是 null
     #[serde(default)]
     outline: Option<serde_json::Value>,
@@ -184,11 +187,21 @@ async fn run_request(cfg: &CasegenConfig, client: &reqwest::Client, claimed: &Cl
     let input = Input { module: &claimed.module, doc: &claimed.doc, ui_links: &claimed.ui_links, images: &images, focus: &claimed.focus };
     let started = std::time::Instant::now();
     let id = claimed.id.to_string();
+    let gateway = claimed.openai_grant.map(|grant| crate::openai_gateway(&cfg.platform_http, &cfg.node_token, cfg.node_id, grant));
+    if role.source == ModelSource::OpenAiApi && gateway.is_none() {
+        return fail(crate::NO_GRANT.into(), vec![]);
+    }
     let call = |system: &'static str, prompt: String, imgs: Vec<Image>| {
         // 每一步各自计时：上一步用了多久不影响这一步；时限每次现读，参数配置改了下一步就生效
         let timeout = crate::params::casegen_timeout();
         let (source, model, effort) = (role.source, Some(role.default.model.clone()), role.default.effort.clone());
-        async move { generate(source, model, effort, timeout, system, &prompt, &imgs).await }
+        let gateway = gateway.clone().filter(|_| source == ModelSource::OpenAiApi);
+        async move {
+            match gateway {
+                Some(gateway) => gateway.text(system, &prompt, &imgs, timeout).await,
+                None => generate(source, model, effort, timeout, system, &prompt, &imgs).await,
+            }
+        }
     };
 
     // 1. 大纲：继续生成时沿用服务端已有的，不重新出

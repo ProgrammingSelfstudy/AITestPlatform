@@ -26,7 +26,7 @@ interface AppMeta {
 
 const APPS: AppMeta[] = [
   { source: "claude_cli", name: "Claude", tagline: "Claude Code 命令行 · 会员登录", slots: ["judge", "case_writer", "planner", "ui_review"], install: "安装 Claude Code 后在终端运行 claude auth login，用会员账号登录" },
-  { source: "codex_exec", name: "Codex", tagline: "Codex CLI · ChatGPT 登录", slots: ["executor", "case_writer", "planner", "ui_review"], install: "安装 Codex CLI 后在终端运行 codex login，用 ChatGPT 账号登录" },
+  { source: "codex_exec", name: "Codex", tagline: "已停用：GPT 只用 OpenAI API", slots: [], install: "安装 Codex CLI 后在终端运行 codex login，用 ChatGPT 账号登录" },
   { source: "agy", name: "Gemini", tagline: "Antigravity CLI · 个人账号登录", slots: ["judge", "planner"], install: "安装 Antigravity CLI 后在终端运行 agy，用个人 Google 账号登录" },
   { source: "deepseek", name: "DeepSeek", tagline: "DeepSeek · API Key", slots: [], install: "" },
 ];
@@ -299,9 +299,13 @@ function CreateRoles({ meta, view, onDraftRole, busy }: Pick<DetailProps, "meta"
     });
   }
   return (
+    meta.slots.length === 0 ? (
+      <div className="apps-actions"><span className="apps-hint">本机 {meta.name} 登录已停用：GPT 只用 OpenAI API。请在下面新增角色，模型来源选「OpenAI（API）」。</span></div>
+    ) : (
     <div className="apps-actions">
       <span className="apps-hint">环境检查通过。点右边按钮，把 {meta.name} 的模型带到下面「新增角色」里，补全岗位、名称后保存。</span>
       <Button type="primary" onClick={draft} disabled={busy}>用这些模型新增角色</Button>
     </div>
+    )
   );
 }

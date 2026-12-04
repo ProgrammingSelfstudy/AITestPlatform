@@ -15,6 +15,8 @@ pub mod claude_cli;
 pub mod codex_exec;
 pub mod judge;
 pub mod openai_api;
+pub mod openai_exec;
+pub mod openai_node;
 pub mod probe;
 pub mod prompts;
 pub mod scriptcheck;

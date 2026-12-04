@@ -517,6 +517,9 @@ pub struct Claimed {
     pub focus: String,
     /// 已有的大纲（继续生成时带着，节点只生成 pending 的几条）；还没出大纲是 null
     pub outline: Option<serde_json::Value>,
+    /// 测试用例角色是 OpenAI API 时的调用授权
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai_grant: Option<Uuid>,
 }
 
 pub async fn claim(pool: &PgPool, node_id: Uuid) -> Res<Option<Claimed>> {
@@ -569,6 +572,7 @@ pub async fn claim(pool: &PgPool, node_id: Uuid) -> Res<Option<Claimed>> {
         reviewer_role: row.get("reviewer_role"),
         outline: row.get("outline"),
         focus: row.get("focus"),
+        openai_grant: None,
     }))
 }
 
@@ -766,11 +770,30 @@ async fn progress_groups(state: &ApiState) {
     }
 }
 
+/// 一次生成可能要很久：授权给 12 小时。记在发起人名下；群里派的同时受群上限约束。
+async fn writer_grant(state: &ApiState, node: Uuid, claimed: &Claimed) -> Result<Option<Uuid>, sqlx::Error> {
+    let writer = state.app.roles_report(node).and_then(|r| {
+        r.roles.into_iter().map(|r| r.config).find(|r| r.slot == protocol::RoleSlot::CaseWriter && claimed.writer_role.as_deref().is_none_or(|id| r.id == id))
+    });
+    let Some(writer) = writer else { return Ok(None) };
+    let pool = state.app.pool();
+    let user: Option<Uuid> = sqlx::query_scalar("select requested_by from casegen_requests where id = $1").bind(claimed.id).fetch_one(pool).await?;
+    let Some(user) = user else { return Ok(None) };
+    let group: Option<Uuid> = sqlx::query_scalar("select group_id from group_tasks where request_id = $1 limit 1").bind(claimed.id).fetch_optional(pool).await?;
+    crate::openai_proxy::grant_for_role(pool, node, user, &writer, group, 12 * 3600).await
+}
+
 pub(crate) async fn api_claim(State(state): State<ApiState>, headers: HeaderMap) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     let node_id = crate::node_identity(&state.app, &headers).await.map_err(|status| (status, String::new()))?;
     match claim(state.app.pool(), node_id).await.map_err(|e| api_error(e, "领取生成请求失败"))? {
-        Some(claimed) => Ok(Json(claimed).into_response()),
+        Some(mut claimed) => {
+            claimed.openai_grant = writer_grant(&state, node_id, &claimed).await.unwrap_or_else(|e| {
+                tracing::error!("给用例生成发 OpenAI 授权失败：{e}");
+                None
+            });
+            Ok(Json(claimed).into_response())
+        }
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }

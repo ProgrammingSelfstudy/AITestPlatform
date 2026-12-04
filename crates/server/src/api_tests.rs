@@ -20,7 +20,7 @@ use crate::{Config, Inner, app_with_paths};
 
 const MODELS: &str = r#"{
   "roles": [
-    {"id":"executor-codex","slot":"executor","name":"执行员 · Codex","source":"codex_exec",
+    {"id":"executor-codex","slot":"executor","name":"执行员 · Codex","source":"agy",
      "default":{"model":"测试执行模型","effort":"max"},
      "models":[{"model":"测试执行模型","efforts":["high","max"]},{"model":"另一执行模型","efforts":["low"]}]},
     {"id":"judge-claude","slot":"judge","name":"判定员 · Claude","source":"claude_cli",
@@ -172,7 +172,7 @@ fn payload(node: Uuid, codes: &[&str]) -> Value {
         "node_id": node,
         "case_codes": codes,
         "executor": {"model": "测试执行模型", "effort": "max", "source": "claude_cli"},
-        "judge": {"model": "测试判定模型", "source": "codex_exec"},
+        "judge": {"model": "测试判定模型", "source": "agy"},
     })
 }
 
@@ -335,7 +335,7 @@ async fn models_原样返回每次重读并拒绝坏配置() {
     let (_, _, body) = request(&app, Method::GET, "/api/models", &[], "").await;
     assert_eq!(text(&body), changed);
     // 坏配置：不是 JSON、缺 roles、没有判定员岗位、重复 id、还没有运行器的来源（deepseek）、默认值不在列表里
-    let no_judge = r#"{"roles":[{"id":"e","slot":"executor","name":"x","source":"codex_exec","default":{"model":"m","effort":"high"},"models":[{"model":"m","efforts":["high"]}]}]}"#;
+    let no_judge = r#"{"roles":[{"id":"e","slot":"executor","name":"x","source":"agy","default":{"model":"m","effort":"high"},"models":[{"model":"m","efforts":["high"]}]}]}"#;
     let dup = MODELS.replace("judge-agy", "judge-claude");
     let deepseek = MODELS.replace("\"source\":\"agy\"", "\"source\":\"deepseek\"");
     let bad_default = MODELS.replace("\"model\":\"测试Gemini模型\",\"effort\":null", "\"model\":\"不存在\",\"effort\":null");
@@ -474,11 +474,12 @@ async fn 角色接口_离线不返回角色_保存先校验再转发() {
             request(&app, Method::POST, &path, &headers, body).await
         }
     };
-    let exec = role_json("e", "executor", "codex_exec", "m");
+    let exec = role_json("e", "executor", "agy", "m");
     let judge = role_json("j", "judge", "agy", "m");
     for (roles, why) in [
         (json!([exec, role_json("j", "judge", "deepseek", "m")]), "还没有运行器的来源"),
-        (json!([exec, role_json("j", "judge", "codex_exec", "m")]), "来源和岗位不匹配"),
+        (json!([exec, role_json("j", "judge", "openai_api", "m")]), "来源和岗位不匹配"),
+        (json!([role_json("e", "executor", "codex_exec", "m"), judge]), "本机 ChatGPT 登录已停用"),
         (json!([exec, judge, role_json("j", "judge", "agy", "m")]), "id 重复"),
     ] {
         let (status, _, bytes) = post(set_roles_body(roles)).await;
@@ -508,7 +509,7 @@ async fn 角色接口_离线不返回角色_保存先校验再转发() {
 #[tokio::test]
 async fn 创建任务用节点上报的角色_没检测通过或没配置都拒绝() {
     let world = World::new().await;
-    let exec = |status| report_role("exec", protocol::RoleSlot::Executor, ModelSource::CodexExec, "测试执行模型", &["high", "max"], Some("max"), status);
+    let exec = |status| report_role("exec", protocol::RoleSlot::Executor, ModelSource::Agy, "测试执行模型", &["high", "max"], Some("max"), status);
     let judge = |id: &str, source, status| report_role(id, protocol::RoleSlot::Judge, source, "测试判定模型", &[], None, status);
     let post = |body: Value| browser_post(&world.app, "/api/tasks", body);
     // 节点上报了空列表：提示去配置
@@ -526,7 +527,7 @@ async fn 创建任务用节点上报的角色_没检测通过或没配置都拒�
     // 全部通过：用所选角色的来源建任务（来源由服务端按角色定，不信请求里带的）
     // 节点的命令行能力里要有 agy，否则创建任务本身会拒绝（这是原有的另一道校验）
     sqlx::query("update nodes set caps = $2 where id = $1").bind(world.node)
-        .bind(json!({"model_sources": [{"source": "claude_cli"}, {"source": "codex_exec"}, {"source": "agy"}]}))
+        .bind(json!({"model_sources": [{"source": "claude_cli"}, {"source": "agy"}, {"source": "agy"}]}))
         .execute(world.state.pool()).await.unwrap();
     world.state.set_roles_report_for_test(world.node, protocol::RolesReport { roles: vec![exec(protocol::CheckStatus::Ok), judge("judge-agy", ModelSource::Agy, protocol::CheckStatus::Ok)] });
     let mut body = payload(world.node, &["TC-04"]);
@@ -623,15 +624,15 @@ async fn 测试用例岗位只允许能看图的来源() {
         let (app, path) = (world.app.clone(), path.clone());
         async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
     };
-    let base = vec![role_json("e", "executor", "codex_exec", "m"), role_json("j", "judge", "agy", "m")];
+    let base = vec![role_json("e", "executor", "agy", "m"), role_json("j", "judge", "agy", "m")];
     let with = |extra: Value| { let mut v = base.clone(); v.push(extra); json!(v) };
-    // agy 的图片输入还没验证：不能当测试用例角色；deepseek 没有运行器
-    for source in ["agy", "deepseek"] {
+    // agy 的图片输入还没验证：不能当测试用例角色；deepseek 没有运行器；Codex 已停用
+    for source in ["agy", "deepseek", "codex_exec"] {
         let (status, _, bytes) = post(with(role_json("w", "case_writer", source, "m"))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{source}：{}", text(&bytes));
     }
-    // Claude、Codex 能当：校验通过，只是测试里节点离线所以 409
-    for source in ["claude_cli", "codex_exec"] {
+    // Claude 能当：校验通过，只是测试里节点离线所以 409
+    for source in ["claude_cli"] {
         let (status, _, bytes) = post(with(role_json("w", "case_writer", source, "m"))).await;
         assert_eq!(status, StatusCode::CONFLICT, "{source}：{}", text(&bytes));
     }
@@ -650,7 +651,7 @@ async fn 保存角色报错要指出是哪个角色_哪条规则() {
         let (app, path) = (world.app.clone(), path.clone());
         async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
     };
-    let base = vec![role_json("e", "executor", "codex_exec", "m"), role_json("j", "judge", "claude_cli", "m")];
+    let base = vec![role_json("e", "executor", "agy", "m"), role_json("j", "judge", "claude_cli", "m")];
     // 节点上已有一个 UI 走查角色用了 Gemini：整组保存都会失败，报错必须点出这个角色和原因，不能只说「配置无效」
     let mut roles = base.clone();
     roles.push(role_json("u", "ui_review", "agy", "m"));
@@ -677,7 +678,7 @@ async fn 执行员岗位允许_codex_和_gemini_不允许_claude() {
         async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
     };
     // Codex、Gemini（agy）能当执行员：校验通过，测试里节点离线所以 409
-    for source in ["codex_exec", "agy"] {
+    for source in ["agy", "agy"] {
         let (status, _, bytes) = post(json!([role_json("e", "executor", source, "m"), role_json("j", "judge", "claude_cli", "m")])).await;
         assert_eq!(status, StatusCode::CONFLICT, "{source}：{}", text(&bytes));
     }
@@ -761,7 +762,7 @@ async fn 生成请求按节点上报的测试用例角色校验() {
     let path = "/api/projects/hafa/casegen-requests";
     let writer = |id: &str, status| report_role(id, protocol::RoleSlot::CaseWriter, ModelSource::ClaudeCli, "m", &[], None, status);
     // 节点上报了角色但没有测试用例角色：拒绝并提示去配置
-    world.state.set_roles_report_for_test(world.node, protocol::RolesReport { roles: vec![report_role("e", protocol::RoleSlot::Executor, ModelSource::CodexExec, "m", &["high"], Some("high"), protocol::CheckStatus::Ok)] });
+    world.state.set_roles_report_for_test(world.node, protocol::RolesReport { roles: vec![report_role("e", protocol::RoleSlot::Executor, ModelSource::Agy, "m", &["high"], Some("high"), protocol::CheckStatus::Ok)] });
     let (status, _, bytes) = browser_post(&world.app, path, casegen_body(world.node, "语聊房")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(text(&bytes).contains("还没有配置「测试用例」角色"), "{}", text(&bytes));
@@ -1096,7 +1097,7 @@ fn planner_roles_report() -> protocol::RolesReport {
     protocol::RolesReport {
         roles: vec![
             report_role("planner", protocol::RoleSlot::Planner, ModelSource::ClaudeCli, "m", &[], None, protocol::CheckStatus::Ok),
-            report_role("exec", protocol::RoleSlot::Executor, ModelSource::CodexExec, "执行模型", &["high"], Some("high"), protocol::CheckStatus::Ok),
+            report_role("exec", protocol::RoleSlot::Executor, ModelSource::Agy, "执行模型", &["high"], Some("high"), protocol::CheckStatus::Ok),
             report_role("judge", protocol::RoleSlot::Judge, ModelSource::ClaudeCli, "判定模型", &[], None, protocol::CheckStatus::Ok),
         ],
     }
@@ -1260,7 +1261,7 @@ async fn 管理员_提议先核对_确认才执行_管理员自己什么也不�
     let task = json_body(&bytes)["next"]["task_id"].as_str().unwrap().to_string();
     let (node, executor, judge): (Uuid, Value, Value) = sqlx::query_as("select node_id, executor, judge from tasks where id = $1::uuid").bind(&task).fetch_one(world.state.pool()).await.unwrap();
     assert_eq!(node, world.node);
-    assert_eq!((executor["source"].as_str(), executor["model"].as_str()), (Some("codex_exec"), Some("执行模型")));
+    assert_eq!((executor["source"].as_str(), executor["model"].as_str()), (Some("agy"), Some("执行模型")));
     assert_eq!((judge["source"].as_str(), judge["model"].as_str()), (Some("claude_cli"), Some("判定模型")));
     let after = admin_chat(&world, USER_NAME).await;
     let statuses: Vec<&str> = after["messages"][1]["proposals"].as_array().unwrap().iter().map(|p| p["status"].as_str().unwrap()).collect();
@@ -1365,7 +1366,7 @@ impl World {
         let temp = TempPaths::with_config();
         let app = temp.app(state.clone());
         let node = Uuid::new_v4();
-        let caps = json!({"model_sources": [{"source": "claude_cli"}, {"source": "codex_exec"}]});
+        let caps = json!({"model_sources": [{"source": "claude_cli"}, {"source": "agy"}]});
         // 测试用户：登录着的管理员
         crate::test_support::login_as(state.pool(), "测试用户").await;
         sqlx::query("update users set is_admin = true where name = '测试用户'").execute(state.pool()).await.unwrap();
@@ -1448,6 +1449,9 @@ mod reviews_api_tests;
 #[path = "scripts_api_tests.rs"]
 mod scripts_api_tests;
 
+#[path = "openai_proxy_tests.rs"]
+mod openai_proxy_tests;
+
 #[tokio::test]
 async fn 创建任务业务校验失败返回400及原因() {
     let world = World::new().await;
@@ -1455,7 +1459,7 @@ async fn 创建任务业务校验失败返回400及原因() {
     let (status, _, bytes) = browser_post(&world.app, "/api/tasks", body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(text(&bytes).contains("设备不支持该操作"));
-    sqlx::query("update nodes set caps = '{\"model_sources\":[{\"source\":\"codex_exec\"}]}'::jsonb where id = $1")
+    sqlx::query("update nodes set caps = '{\"model_sources\":[{\"source\":\"agy\"}]}'::jsonb where id = $1")
         .bind(world.node).execute(world.state.pool()).await.unwrap();
     let (status, _, bytes) =
         browser_post(&world.app, "/api/tasks", payload(world.node, &["TC-04"])).await;
@@ -1507,7 +1511,7 @@ async fn 创建任务成功固定模型来源并可查询任务与run时间() {
     assert_eq!(detail["task_id"], json!(task));
     assert_eq!(
         detail["executor"],
-        json!({"source": "codex_exec", "model": "测试执行模型", "effort": "max"})
+        json!({"source": "agy", "model": "测试执行模型", "effort": "max"})
     );
     assert_eq!(
         detail["judge"],
@@ -1561,7 +1565,7 @@ async fn 任务列表判定计数与现有摘要同源() {
     let pool = world.state.pool();
     let task_id: Uuid = sqlx::query_scalar(
         "insert into tasks (project_id, node_id, executor, judge)
-         select id, $1, '{\"source\":\"codex_exec\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}'
+         select id, $1, '{\"source\":\"agy\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}'
          from projects where name = 'hafa' returning id",
     )
     .bind(world.node)
@@ -1613,7 +1617,7 @@ async fn 任务列表默认30条且按创建时间倒序() {
     let world = World::new().await;
     sqlx::query(
         "insert into tasks (project_id, node_id, executor, judge, created_at)
-         select p.id, $1, '{\"source\":\"codex_exec\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}',
+         select p.id, $1, '{\"source\":\"agy\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}',
                 now() - make_interval(secs => g.n)
          from projects p cross join generate_series(1, 31) g(n) where p.name = 'hafa'",
     )
@@ -2546,9 +2550,9 @@ async fn 每个岗位最多三个角色() {
     };
     let judge = |id: &str| role_json(id, "judge", "agy", "m");
     // 3 个判定员：校验通过（节点离线所以 409）；4 个：直接 400
-    let (status, _, bytes) = post(vec![role_json("e", "executor", "codex_exec", "m"), judge("j1"), judge("j2"), judge("j3")]).await;
+    let (status, _, bytes) = post(vec![role_json("e", "executor", "agy", "m"), judge("j1"), judge("j2"), judge("j3")]).await;
     assert_eq!(status, StatusCode::CONFLICT, "{}", text(&bytes));
-    let (status, _, bytes) = post(vec![role_json("e", "executor", "codex_exec", "m"), judge("j1"), judge("j2"), judge("j3"), judge("j4")]).await;
+    let (status, _, bytes) = post(vec![role_json("e", "executor", "agy", "m"), judge("j1"), judge("j2"), judge("j3"), judge("j4")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{}", text(&bytes));
 }
 
@@ -2807,7 +2811,7 @@ async fn 参数配置_岗位上限读配置_写坏了用默认值() {
     };
     let judge = |id: &str| role_json(id, "judge", "agy", "m");
     let base = |judges: &[&str]| {
-        let mut v = vec![role_json("e", "executor", "codex_exec", "m")];
+        let mut v = vec![role_json("e", "executor", "agy", "m")];
         v.extend(judges.iter().map(|id| judge(id)));
         v
     };
@@ -2995,18 +2999,18 @@ async fn 角色岗位_ui走查要看图_只有_claude_和_codex_能当() {
         let (app, path) = (world.app.clone(), path.clone());
         async move { request(&app, Method::POST, &path, &headers, set_roles_body(json!(roles))).await.0 }
     };
-    // Claude、Codex 能当：校验通过，节点离线所以 409
-    for source in ["claude_cli", "codex_exec"] {
+    // Claude 能当：校验通过，节点离线所以 409
+    for source in ["claude_cli"] {
         assert_eq!(post(vec![role_json("u", "ui_review", source, "m")]).await, StatusCode::CONFLICT, "{source}");
     }
-    // agy 的图片输入还没验证、deepseek 没有运行器：400
-    for source in ["agy", "deepseek"] {
+    // agy 的图片输入还没验证、deepseek 没有运行器、Codex 已停用、OpenAI 的模型还没填价格：400
+    for source in ["agy", "deepseek", "codex_exec", "openai_api"] {
         assert_eq!(post(vec![role_json("u", "ui_review", source, "m")]).await, StatusCode::BAD_REQUEST, "{source}");
     }
     // 岗位上限读参数配置里的 ui_review：改成 1 后第二个就 400
     let pool = world.state.pool();
     sqlx::query("update config_items set value = '1' where code = 'ui_review'").execute(pool).await.unwrap();
-    let two = vec![role_json("u1", "ui_review", "claude_cli", "m"), role_json("u2", "ui_review", "codex_exec", "m")];
+    let two = vec![role_json("u1", "ui_review", "claude_cli", "m"), role_json("u2", "ui_review", "claude_cli", "m")];
     assert_eq!(post(two).await, StatusCode::BAD_REQUEST);
 }
 

@@ -214,10 +214,15 @@ async fn start(app: &AppState, group: Uuid, member_id: Uuid) -> Result<Option<St
         Via::Server(..) => None,
     };
     app.0.group_turns.map().insert(group, Pending { turn_id, member: member.id, node, seen, at: Instant::now(), closing: false });
-    let turn = GroupTurn { turn_id, group_id: group, member_id: member.id, role_id: String::new(), packet: packet.text, recent: packet.recent };
+    let turn = GroupTurn { openai_grant: None, turn_id, group_id: group, member_id: member.id, role_id: String::new(), packet: packet.text, recent: packet.recent };
     match via {
         Via::Node(node, role_id) => {
-            if !app.send_to(node, ServerMsg::GroupTurn(GroupTurn { role_id, ..turn })).await {
+            let role = app.roles_report(node).and_then(|r| r.roles.into_iter().map(|r| r.config).find(|r| r.id == role_id));
+            let openai_grant = match role {
+                Some(role) => crate::openai_proxy::grant_for_role(pool, node, creator, &role, Some(group), 900).await?,
+                None => None,
+            };
+            if !app.send_to(node, ServerMsg::GroupTurn(GroupTurn { role_id, openai_grant, ..turn })).await {
                 app.0.group_turns.map().remove(&group);
                 sqlx::query("update groups set used_turns = used_turns - 1 where id = $1").bind(group).execute(pool).await?;
                 return Ok(Some("节点刚刚断线了，这一轮没有发出去".into()));

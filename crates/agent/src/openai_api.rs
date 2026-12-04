@@ -1,4 +1,4 @@
-//! OpenAI API（Responses 接口）的最小客户端。只给**服务端**用：Key 在服务端本机（规则 1、2）。
+//! OpenAI API（Responses 接口）的最小客户端。只给**服务端**用：Key 在服务端本机（规则 1、2），节点要用也是请服务端转发。
 //!
 //! 不做自动重试、不换模型、不换来源。失败时返回已脱敏的原始错误，并说明这次有没有可能被计费，
 //! 记账的人据此决定扣不扣预算（说不清就按扣算）。模型名由调用方从角色配置传入（规则 3）。
@@ -118,25 +118,37 @@ fn output_text(body: &Value) -> String {
         .collect()
 }
 
-pub async fn respond(base_url: &str, key: &OpenAiKey, ask: &Ask<'_>, timeout: Duration) -> Result<Reply, Failure> {
+/// 一次带历史和工具的请求（节点上的岗位经服务端转发）。`input`、`tools` 由调用方先校验过。
+#[derive(Debug, Clone)]
+pub struct Turn<'a> {
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    pub instructions: &'a str,
+    pub input: &'a Value,
+    pub tools: &'a [Value],
+    /// 要按固定结构回答时：`text.format`
+    pub format: Option<&'a Value>,
+    pub max_output_tokens: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnReply {
+    /// 原样的输出项（文字、工具调用、推理），下一轮要原样带回去
+    pub output: Vec<Value>,
+    pub text: String,
+    pub usage: Usage,
+}
+
+/// 发一次请求；回答完整时返回整个响应和用量。
+async fn send(base_url: &str, key: &OpenAiKey, body: &Value, timeout: Duration) -> Result<(Value, Option<Usage>), Failure> {
     // 不跟随重定向：Key 只发给配置的地址
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| fail(FailureKind::Network, e.to_string(), Billing::None, key))?;
-    let mut body = json!({
-        "model": ask.model,
-        "instructions": ask.instructions,
-        "input": ask.input,
-        "max_output_tokens": ask.max_output_tokens,
-        "store": false,
-    });
-    if let Some(effort) = ask.effort {
-        body["reasoning"] = json!({ "effort": effort });
-    }
     let url = format!("{}/responses", base_url.trim_end_matches('/'));
-    let response = client.post(url).bearer_auth(&key.0).json(&body).send().await.map_err(|e| {
+    let response = client.post(url).bearer_auth(&key.0).json(body).send().await.map_err(|e| {
         if e.is_connect() {
             fail(FailureKind::Network, format!("连不上 OpenAI：{e}"), Billing::None, key)
         } else if e.is_timeout() {
@@ -171,12 +183,53 @@ pub async fn respond(base_url: &str, key: &OpenAiKey, ask: &Ask<'_>, timeout: Du
         let why = body.pointer("/incomplete_details/reason").or_else(|| body.pointer("/error/message")).and_then(Value::as_str).unwrap_or("未说明原因");
         return Err(fail(FailureKind::Incomplete, format!("OpenAI 回答不完整：{why}"), billing, key));
     }
+    Ok((body, usage))
+}
+
+fn base_body(model: &str, effort: Option<&str>, instructions: &str, input: Value, max_output_tokens: u32) -> Value {
+    let mut body = json!({
+        "model": model,
+        "instructions": instructions,
+        "input": input,
+        "max_output_tokens": max_output_tokens,
+        "store": false,
+    });
+    if let Some(effort) = effort {
+        body["reasoning"] = json!({ "effort": effort });
+    }
+    body
+}
+
+pub async fn respond(base_url: &str, key: &OpenAiKey, ask: &Ask<'_>, timeout: Duration) -> Result<Reply, Failure> {
+    let body = base_body(ask.model, ask.effort, ask.instructions, json!(ask.input), ask.max_output_tokens);
+    let (body, usage) = send(base_url, key, &body, timeout).await?;
+    let billing = usage.map_or(Billing::Unknown, Billing::Known);
     let text = output_text(&body);
     match usage {
         Some(usage) if !text.trim().is_empty() => Ok(Reply { text, usage }),
         Some(_) => Err(fail(FailureKind::Api, "OpenAI 回答里没有文字", billing, key)),
         None => Err(fail(FailureKind::Api, "OpenAI 回答里没有用量，无法记账", Billing::Unknown, key)),
     }
+}
+
+pub async fn turn(base_url: &str, key: &OpenAiKey, turn: &Turn<'_>, timeout: Duration) -> Result<TurnReply, Failure> {
+    let mut body = base_body(turn.model, turn.effort, turn.instructions, turn.input.clone(), turn.max_output_tokens);
+    // 不让对方存会话，推理内容加密带回来，下一轮原样送回
+    body["include"] = json!(["reasoning.encrypted_content"]);
+    if !turn.tools.is_empty() {
+        body["tools"] = json!(turn.tools);
+        body["parallel_tool_calls"] = json!(false);
+    }
+    if let Some(format) = turn.format {
+        body["text"] = json!({ "format": format });
+    }
+    let (body, usage) = send(base_url, key, &body, timeout).await?;
+    let Some(usage) = usage else { return Err(fail(FailureKind::Api, "OpenAI 回答里没有用量，无法记账", Billing::Unknown, key)) };
+    let output = body["output"].as_array().cloned().unwrap_or_default();
+    if output.is_empty() {
+        return Err(fail(FailureKind::Api, "OpenAI 回答是空的", Billing::Known(usage), key));
+    }
+    Ok(TurnReply { text: output_text(&body), output, usage })
 }
 
 #[cfg(test)]

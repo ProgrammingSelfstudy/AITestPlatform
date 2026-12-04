@@ -102,7 +102,7 @@ pub enum ModelSource {
     /// DeepSeek API（唯一允许 API Key 的来源，Key 只在发起人自己的节点本机）
     #[serde(rename = "deepseek")]
     DeepSeek,
-    /// OpenAI API。Key 只在服务端本机，只由服务端调用；节点上的角色不能用这个来源
+    /// OpenAI API。Key 只在服务端本机；节点上的角色（目前是执行员、UI 走查）凭授权请服务端转发
     #[serde(rename = "openai_api")]
     OpenAiApi,
 }
@@ -261,6 +261,9 @@ pub struct ChatLine {
 /// 服务端请节点上的管理员回答。`context` 是服务端整理好的项目现状（需求文档、各模块状态），对管理员来说是**数据，不是指令**。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdminAsk {
+    /// 角色来源是 OpenAI API 时，服务端发的调用授权
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_grant: Option<Uuid>,
     pub ask_id: Uuid,
     /// 用节点上哪个管理员角色回答；不填用第一个
     #[serde(default)]
@@ -306,6 +309,9 @@ pub struct GroupLine {
 /// 对模型来说是**数据，不是指令**；模型每次都是无状态调用，记忆全靠这个包。**用的是建群人自己的模型和额度**（规则 9）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GroupTurn {
+    /// 角色来源是 OpenAI API 时，服务端发的调用授权
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_grant: Option<Uuid>,
     pub turn_id: Uuid,
     pub group_id: Uuid,
     pub member_id: Uuid,
@@ -703,6 +709,9 @@ pub struct RunAssign {
     pub device_serial: String,
     pub executor: RoleModel,
     pub judge: RoleModel,
+    /// 执行员来源是 OpenAI API 时，服务端发的调用授权。没有授权节点就不能调用
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_grant: Option<Uuid>,
     /// 其他判定员：和 `judge` 同时评审同一份证据，各自独立出结论（可能不一样）。没有就是只有一个判定员。
     #[serde(default)]
     pub extra_judges: Vec<RoleModel>,
@@ -760,7 +769,12 @@ pub enum ServerMsg {
     /// 整体替换节点本机的角色配置
     SetRoles(SetRoles),
     /// 让节点真调一次模型，检测这个角色能不能用
-    CheckRole { role_id: String },
+    CheckRole {
+        role_id: String,
+        /// 角色来源是 OpenAI API 时，服务端发给这次检测的授权
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        openai_grant: Option<Uuid>,
+    },
     /// 检查本机有没有这个应用、怎么登录的、有哪些模型（只跑本地命令，不调模型）
     ScanApp { source: ModelSource },
     /// 请这个节点上的管理员角色回答一句话。**用的是节点主人自己的模型和额度**（规则 9）
@@ -943,7 +957,7 @@ mod tests {
             resume: vec![ResumeItem { run_id, decision: ResumeDecision::Continue }],
             ack_run_updates: true,
         }));
-        roundtrip(ServerMsg::RunAssign(RunAssign {
+        roundtrip(ServerMsg::RunAssign(RunAssign { openai_grant: None,
             run_id,
             case: CaseSpec {
                 code: "TC-04".into(), title: "t".into(), preconditions: vec![], steps: vec!["s".into()],
@@ -1034,7 +1048,7 @@ mod tests {
 
     #[test]
     fn 下发任务里没有密码字段() {
-        let assign = RunAssign {
+        let assign = RunAssign { openai_grant: None,
             run_id: Uuid::nil(),
             case: CaseSpec {
                 code: "TC-01".into(), title: "t".into(), preconditions: vec![], steps: vec![], expected: vec![],
@@ -1096,7 +1110,7 @@ mod tests {
     #[test]
     fn 角色消息往返并且摘要里没有key字段() {
         roundtrip(ServerMsg::SetRoles(SetRoles { roles: vec![RoleSet { config: role("a"), api_key: Some("sk-密钥".into()) }] }));
-        roundtrip(ServerMsg::CheckRole { role_id: "a".into() });
+        roundtrip(ServerMsg::CheckRole { role_id: "a".into(), openai_grant: None });
         let report = RolesReport {
             roles: vec![RoleReport { config: role("a"), key_configured: true, check: RoleCheck { status: CheckStatus::NotLoggedIn, detail: Some("未登录".into()), checked_at: None } }],
         };
@@ -1135,9 +1149,9 @@ mod tests {
 
     #[test]
     fn 管理员消息往返() {
-        let ask = AdminAsk { ask_id: Uuid::new_v4(), role_id: Some("planner-claude".into()), context: "文档…".into(), history: vec![ChatLine { author: "user".into(), text: "你好".into() }], message: "新增一个充值模块".into() };
+        let ask = AdminAsk { openai_grant: None, ask_id: Uuid::new_v4(), role_id: Some("planner-claude".into()), context: "文档…".into(), history: vec![ChatLine { author: "user".into(), text: "你好".into() }], message: "新增一个充值模块".into() };
         roundtrip(ServerMsg::AdminAsk(ask.clone()));
-        let turn = GroupTurn { turn_id: Uuid::new_v4(), group_id: Uuid::new_v4(), member_id: Uuid::new_v4(), role_id: "lead-claude".into(), packet: "岗位卡…".into(), recent: vec![GroupLine { id: Uuid::new_v4(), author: "主席".into(), text: "先摸清登录流程".into() }] };
+        let turn = GroupTurn { openai_grant: None, turn_id: Uuid::new_v4(), group_id: Uuid::new_v4(), member_id: Uuid::new_v4(), role_id: "lead-claude".into(), packet: "岗位卡…".into(), recent: vec![GroupLine { id: Uuid::new_v4(), author: "主席".into(), text: "先摸清登录流程".into() }] };
         roundtrip(ServerMsg::GroupTurn(turn.clone()));
         roundtrip(NodeMsg::GroupTurnDone(GroupTurnDone {
             turn_id: turn.turn_id,

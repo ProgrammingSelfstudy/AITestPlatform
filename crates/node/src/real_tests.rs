@@ -56,7 +56,7 @@ impl Fixture {
             r#"{"steps":[],"result":"passed","reason":"执行员认为通过"}"#,
         )
         .unwrap();
-        let assign = RunAssign {
+        let assign = RunAssign { openai_grant: None,
             run_id,
             case: CaseSpec {
                 code: "TC-节点".into(),
@@ -99,6 +99,7 @@ impl Fixture {
 
     fn config(&self, evidence_bin: PathBuf) -> RealConfig {
         RealConfig {
+            codex_enabled: true,
             platform_http: "http://127.0.0.1/".parse().unwrap(),
             node_token: String::new(),
             setup_mode: SetupMode::HafaScript,

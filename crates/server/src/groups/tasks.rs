@@ -93,7 +93,7 @@ async fn find_writer(app: &AppState, preferred: Option<&str>, reviewer: Option<&
         }
         let Some(report) = app.roles_report(node) else { continue };
         let usable = |slot: RoleSlot| {
-            report.roles.iter().filter(move |r| r.config.slot == slot && r.check.status == CheckStatus::Ok && matches!(r.config.source, ModelSource::ClaudeCli | ModelSource::CodexExec))
+            report.roles.iter().filter(move |r| r.config.slot == slot && r.check.status == CheckStatus::Ok && matches!(r.config.source, ModelSource::ClaudeCli | ModelSource::OpenAiApi))
         };
         let writer = usable(RoleSlot::CaseWriter).find(|r| preferred == Some(r.config.id.as_str())).or_else(|| usable(RoleSlot::CaseWriter).next());
         if let Some(w) = writer {

@@ -35,7 +35,7 @@ pub async fn find_host(app: &AppState) -> Result<Result<Host, String>, sqlx::Err
             continue;
         }
         let executor = app.roles_report(node).and_then(|r| {
-            r.roles.into_iter().find(|r| r.config.slot == RoleSlot::Executor && r.check.status == CheckStatus::Ok && matches!(r.config.source, ModelSource::CodexExec | ModelSource::Agy))
+            r.roles.into_iter().find(|r| r.config.slot == RoleSlot::Executor && r.check.status == CheckStatus::Ok && matches!(r.config.source, ModelSource::Agy | ModelSource::OpenAiApi))
         });
         if let Some(r) = executor {
             let executor = RoleModel { source: r.config.source, model: Some(r.config.default.model), effort: r.config.default.effort };
@@ -122,7 +122,7 @@ pub async fn create(conn: &mut PgConnection, group: Uuid, args: &Value, host: &R
     };
     let executor = serde_json::to_value(&host.executor).expect("可序列化");
     // 走查不判定；任务表要求有判定员字段，放执行员的配置占位，节点不会用它
-    let task: Uuid = sqlx::query_scalar("insert into tasks (project_id, node_id, executor, judge) values ($1,$2,$3,$3) returning id").bind(project).bind(host.node).bind(executor).fetch_one(&mut *conn).await?;
+    let task: Uuid = sqlx::query_scalar("insert into tasks (project_id, node_id, executor, judge, created_by) values ($1,$2,$3,$3,(select creator_user_id from groups where id = $4)) returning id").bind(project).bind(host.node).bind(executor).bind(group).fetch_one(&mut *conn).await?;
     let run_id: Uuid = sqlx::query_scalar("insert into runs (task_id, kind, case_version, case_spec, node_id, account_identity) values ($1,'walkthrough',0,$2,$3,$4) returning id")
         .bind(task)
         .bind(serde_json::to_value(&spec).expect("可序列化"))

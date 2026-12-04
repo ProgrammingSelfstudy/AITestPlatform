@@ -14,6 +14,7 @@ mod evidence_sign;
 mod files;
 pub mod modules;
 pub mod openai;
+pub mod openai_proxy;
 mod openai_routes;
 pub mod recording_retention;
 pub mod regress_requests;
@@ -444,7 +445,12 @@ impl AppState {
                     } else {
                         limits_for(&c.case)
                     };
+                    let openai_grant = openai_proxy::grant_for_run(self.pool(), node_id, c.run_id, &c.executor, limits.timeout_s).await.unwrap_or_else(|e| {
+                        tracing::error!(run_id = %c.run_id, "发放 OpenAI 授权失败：{e}");
+                        None
+                    });
                     let assign = RunAssign {
+                        openai_grant,
                         kind: c.kind, self_login: c.self_login,
                         run_id: c.run_id, case: c.case, device_serial: c.device_serial, executor: c.executor, judge: c.judge, extra_judges: c.extra_judges,
                         lease_id: c.lease_id, needs_cleanup: c.needs_cleanup, limits,
@@ -622,6 +628,7 @@ fn app_with_paths(state: AppState, paths: api::Paths, lan: bool) -> Router {
         .route("/api/projects", get(api_projects))
         .route("/api/projects/{project}/cases", get(api_cases))
         .route("/api/projects/{project}/cases/{code}", get(api_case))
+        .route("/api/node/openai/responses", axum::routing::put(openai_proxy::api_responses).layer(axum::extract::DefaultBodyLimit::max(openai_proxy::MAX_BODY)))
         .route("/api/leases/{lease_id}/credentials", get(api_lease_credentials).head(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/ws/node", get(ws_node))
         .with_state(state.clone())

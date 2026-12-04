@@ -44,7 +44,7 @@ fn hello(node_id: Option<Uuid>, devices: Vec<DeviceInfo>, running: Vec<Uuid>) ->
     let caps = Caps {
         node_version: "t".into(),
         os: "macos".into(),
-        model_sources: vec![ModelSourceCap { source: ModelSource::ClaudeCli, vision: true }, ModelSourceCap { source: ModelSource::CodexExec, vision: true }],
+        model_sources: vec![ModelSourceCap { source: ModelSource::ClaudeCli, vision: true }, ModelSourceCap { source: ModelSource::Agy, vision: true }],
     };
     serde_json::to_string(&Envelope::new(NodeMsg::Hello(Hello { token: TOKEN.into(), node_id, node_secret: secret_for(node_id), user_token: None, user_name: None, caps, devices, running_runs: running }))).unwrap()
 }
@@ -97,7 +97,7 @@ async fn dev_status(st: &AppState, serial: &str) -> String {
 async fn running_run(a: SocketAddr, st: &AppState) -> (Client, Uuid, Uuid) {
     let (c, w) = connect(a, hello(None, vec![dev("D1", DeviceStatus::Idle)], vec![])).await;
     import(st.pool(), "p", &[nc("A")], &BTreeMap::new()).await.unwrap();
-    let t = runs::create_task(st.pool(), &NewTask { project: "p".into(), node_id: w.node_id, case_codes: vec!["A".into()], executor: RoleModel { source: ModelSource::CodexExec, model: None, effort: None }, judge: RoleModel { source: ModelSource::ClaudeCli, model: None, effort: None } }).await.unwrap();
+    let t = runs::create_task(st.pool(), &NewTask { project: "p".into(), node_id: w.node_id, case_codes: vec!["A".into()], executor: RoleModel { source: ModelSource::Agy, model: None, effort: None }, judge: RoleModel { source: ModelSource::ClaudeCli, model: None, effort: None } }).await.unwrap();
     let claimed = runs::claim_next(st.pool(), w.node_id).await.unwrap().expect("应能领到");
     assert_eq!(claimed.run_id, t.run_ids[0]);
     runs::mark_started(st.pool(), w.node_id, claimed.run_id).await.unwrap();
@@ -171,7 +171,7 @@ async fn 断线_刚分配还没开始的run退回排队() {
     let (a, st) = start().await;
     let (c, w) = connect(a, hello(None, vec![dev("D1", DeviceStatus::Idle)], vec![])).await;
     import(st.pool(), "p", &[nc("A")], &BTreeMap::new()).await.unwrap();
-    let t = runs::create_task(st.pool(), &NewTask { project: "p".into(), node_id: w.node_id, case_codes: vec!["A".into()], executor: RoleModel { source: ModelSource::CodexExec, model: None, effort: None }, judge: RoleModel { source: ModelSource::ClaudeCli, model: None, effort: None } }).await.unwrap();
+    let t = runs::create_task(st.pool(), &NewTask { project: "p".into(), node_id: w.node_id, case_codes: vec!["A".into()], executor: RoleModel { source: ModelSource::Agy, model: None, effort: None }, judge: RoleModel { source: ModelSource::ClaudeCli, model: None, effort: None } }).await.unwrap();
     runs::claim_next(st.pool(), w.node_id).await.unwrap().unwrap();
     assert_eq!(status(&st, t.run_ids[0]).await, "assigned");
     drop(c);
@@ -205,7 +205,7 @@ async fn 启动确认丢失后只接受同一回执重传且旧连接收尾不�
     import(state.pool(), "p", &[nc("A")], &BTreeMap::new()).await.unwrap();
     let task = runs::create_task(state.pool(), &NewTask {
         project: "p".into(), node_id: node, case_codes: vec!["A".into()],
-        executor: RoleModel { source: ModelSource::CodexExec, model: None, effort: None },
+        executor: RoleModel { source: ModelSource::Agy, model: None, effort: None },
         judge: RoleModel { source: ModelSource::ClaudeCli, model: None, effort: None },
     }).await.unwrap();
     let run_id = task.run_ids[0];

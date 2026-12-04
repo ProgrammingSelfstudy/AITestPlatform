@@ -112,7 +112,7 @@ async fn create_task(args: &[String]) -> anyhow::Result<()> {
             project,
             node_id,
             case_codes,
-            executor: RoleModel { source: ModelSource::CodexExec, model, effort },
+            executor: RoleModel { source: ModelSource::Agy, model, effort },
             judge: RoleModel { source: ModelSource::ClaudeCli, model: judge_model, effort: None },
         },
     )

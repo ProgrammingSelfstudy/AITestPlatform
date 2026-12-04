@@ -73,7 +73,7 @@ fn caps() -> Caps {
         node_version: "测试".into(),
         os: "测试系统".into(),
         model_sources: vec![ModelSourceCap {
-            source: ModelSource::CodexExec,
+            source: ModelSource::Agy,
             vision: false,
         }],
     }
@@ -125,7 +125,7 @@ async fn seed_cases(pool: &PgPool, project: &str) {
 
 async fn task(pool: &PgPool, project: &str, node_id: Uuid, codes: &[&str]) -> Vec<Uuid> {
     let role = RoleModel {
-        source: ModelSource::CodexExec,
+        source: ModelSource::Agy,
         model: None,
         effort: None,
     };
@@ -1327,7 +1327,7 @@ async fn 用例要的身份在账号池里不存在时创建任务就报错() {
     w.add_identities(&["vip"]).await;
     w.import("debug", &[account("")]).await; // 只有无身份账号
     w.set_case_identity("B", "vip").await;
-    let role = RoleModel { source: ModelSource::CodexExec, model: None, effort: None };
+    let role = RoleModel { source: ModelSource::Agy, model: None, effort: None };
     let err = runs::create_task(
         w.pool(),
         &NewTask { project: PROJECT.into(), node_id: w.node, case_codes: vec!["B".into()], executor: role.clone(), judge: role },
