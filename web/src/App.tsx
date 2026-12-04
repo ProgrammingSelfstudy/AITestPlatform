@@ -9,6 +9,7 @@ import ScriptsPage from "./ScriptsPage";
 import RolesPage from "./RolesPage";
 import ModulesPage from "./ModulesPage";
 import { FeishuPage } from "./FeishuSettings";
+import { OpenAiPage } from "./OpenAiSettings";
 import ConfigsPage from "./ConfigsPage";
 import ConfigDetailPage from "./ConfigDetailPage";
 import AccountsPage from "./AccountsPage";
@@ -21,7 +22,7 @@ import "./styles.css";
 import "./configs.css";
 
 type Mode = "light" | "dark";
-type Route = { page: "nodes" | "tasks" | "scripts" | "roles" | "modules" | "configs" | "accounts" | "feishu" | "recorder" | "recorded" | "missing" } | { page: "task" | "run" | "module" | "config" | "account_identity"; id: string };
+type Route = { page: "nodes" | "tasks" | "scripts" | "roles" | "modules" | "configs" | "accounts" | "feishu" | "openai" | "recorder" | "recorded" | "missing" } | { page: "task" | "run" | "module" | "config" | "account_identity"; id: string };
 
 function readRoute(): Route {
   const hash = window.location.hash;
@@ -34,6 +35,7 @@ function readRoute(): Route {
   if (hash === "#/configs") return { page: "configs" };
   if (hash === "#/configs/accounts") return { page: "accounts" };
   if (hash === "#/configs/feishu") return { page: "feishu" };
+  if (hash === "#/configs/openai") return { page: "openai" };
   // 「#/roles」是挪进参数配置之前的地址，留着让旧书签能用
   if (hash === "#/configs/roles" || hash === "#/roles") return { page: "roles" };
   // 某个身份下的账号；「none」= 没选身份的账号
@@ -71,6 +73,7 @@ const BREADCRUMB: Record<Route["page"], string> = {
   config: "配置详情",
   accounts: "账号",
   feishu: "飞书推送",
+  openai: "OpenAI 服务端角色",
   recorder: "录制测试",
   recorded: "录制用例",
   account_identity: "用户类型下的账号",
@@ -164,7 +167,7 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
   const nodes = route.page === "nodes";
   const scripts = route.page === "scripts";
   const modules = route.page === "modules" || route.page === "module";
-  const configs = ["configs", "config", "accounts", "account_identity", "feishu", "roles"].includes(route.page);
+  const configs = ["configs", "config", "accounts", "account_identity", "feishu", "openai", "roles"].includes(route.page);
   const recorder = route.page === "recorder";
   const recorded = route.page === "recorded";
   const tasks = !nodes && !scripts && !modules && !configs && !recorder && !recorded && route.page !== "missing";
@@ -301,6 +304,7 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
           {route.page === "configs" && <ConfigsPage />}
           {route.page === "accounts" && <AccountsPage />}
           {route.page === "feishu" && <FeishuPage />}
+          {route.page === "openai" && <OpenAiPage />}
           {route.page === "account_identity" && <AccountsPage identity={route.id} />}
           {route.page === "config" && <ConfigDetailPage key={route.id} code={route.id} />}
           {route.page === "module" && <ModuleDetailPage key={route.id} id={route.id} />}

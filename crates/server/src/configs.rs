@@ -139,6 +139,9 @@ pub(crate) async fn api_list_types(State(state): State<ApiState>, headers: Heade
     if let Some(row) = rows.iter_mut().find(|r| r.code == FEISHU) {
         row.item_count = crate::feishu::robot_count(&state.app.feishu_file());
     }
+    if let Some(row) = rows.iter_mut().find(|r| r.code == OPENAI) {
+        row.item_count = sqlx::query_scalar("select count(*) from server_roles where deleted_at is null").fetch_one(pool).await.map_err(|e| internal("查询服务端角色失败", e))?;
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(Page { total, page, page_size: size, rows, can_write })))
 }
 
@@ -746,7 +749,7 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
         ("group_roster", code) => return check_roster(code, value),
-        (code @ (FEISHU | ROLES), _) => return builtin_entry(code),
+        (code @ (FEISHU | ROLES | OPENAI), _) => return builtin_entry(code),
         _ => return Ok(()),
     };
     match value.trim().parse::<u32>() {
@@ -758,11 +761,13 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
 /// 内置入口：只是进单独设置页的链接，不能改、不能删，也没有配置项。
 const FEISHU: &str = "feishu";
 const ROLES: &str = "roles";
+const OPENAI: &str = "openai";
 
 fn builtin_entry(code: &str) -> Result<(), ApiError> {
     let name = match code {
         FEISHU => "飞书推送",
         ROLES => "角色与模型",
+        OPENAI => "OpenAI 服务端角色",
         _ => return Ok(()),
     };
     Err((StatusCode::CONFLICT, format!("「{name}」是内置入口，点编码进去配置")))

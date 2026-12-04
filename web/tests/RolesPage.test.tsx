@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { NodeView, RoleView } from "../src/api";
-import { NEED_LOGIN_MESSAGE, readUserToken } from "../src/identity";
+import { NEED_LOGIN_MESSAGE, rememberUserName } from "../src/identity";
 import { rememberReviewToken } from "../src/reviewLogic";
 import RolesPage from "../src/RolesPage";
 
@@ -45,8 +45,8 @@ function serve(roles: RoleView[], online = true) {
 
 async function openPage() {
   const user = userEvent.setup();
+  rememberUserName(OWNER);
   render(<RolesPage />);
-  await user.type(await screen.findByPlaceholderText(/你的名字/), OWNER);
   return user;
 }
 
@@ -55,11 +55,12 @@ beforeEach(() => {
   rememberReviewToken("");
 });
 afterEach(() => {
+  window.localStorage.clear();
   vi.unstubAllGlobals();
   fetchMock.mockReset();
 });
 
-test("没填名字也能看角色，但是只读：不能检查、不能创建，并说明为什么", async () => {
+test("没登录也能看角色，但是只读：不能检查、不能创建，并说明为什么", async () => {
   serve([role("a", "executor", "codex_exec", "ok", "已用 ChatGPT 登录")]);
   render(<RolesPage />);
   // 数据公开：不填名字就能看到角色
@@ -76,11 +77,11 @@ test("没填名字也能看角色，但是只读：不能检查、不能创建�
   expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 });
 
-test("填的是别人的名字：能看，但不能改（节点是别人的，用的是他的额度）", async () => {
+test("登录的是别人的账号：能看，但不能改（节点是别人的，用的是他的额度）", async () => {
   serve([role("a", "executor", "codex_exec", "ok", null)]);
   const user = userEvent.setup();
+  rememberUserName("路人甲");
   render(<RolesPage />);
-  await user.type(await screen.findByPlaceholderText(/你的名字/), "路人甲");
   expect((await screen.findAllByText("角色-a")).length).toBeGreaterThan(0);
   expect((await screen.findAllByText(/这是别人的节点/)).length).toBeGreaterThan(0);
   // 编辑抽屉默认不开：点名称打开，里面的按钮不能用
@@ -89,49 +90,21 @@ test("填的是别人的名字：能看，但不能改（节点是别人的，�
   expect(within(await screen.findByRole("dialog")).getByRole("button", { name: /^检\s*测$/ })).toBeDisabled();
 });
 
-test("服务端提示先登录时可输入密码，登录后刷新权限，清除时注销", async () => {
-  const password = crypto.randomUUID();
-  const token = "ab".repeat(32);
-  const roles = [role("a", "executor", "codex_exec", "ok", null)];
-  fetchMock.mockImplementation(async (path, init) => {
+test("身份跟登录账号走：页面里没有「我是谁」输入框；会话失效时说明原因", async () => {
+  rememberUserName(OWNER);
+  fetchMock.mockImplementation(async (input) => {
+    const path = String(input);
     if (path === "/api/nodes") return Response.json(nodes);
-    if (path === "/api/login") {
-      const body = JSON.parse(String(init?.body));
-      return body.name === OWNER && body.password === password
-        ? Response.json({ name: OWNER, token })
-        : new Response("名字或密码不对", { status: 403 });
-    }
-    if (path === "/api/logout") return new Response(null, { status: 204 });
-    const owner = nameOf(init) === OWNER;
-    const loggedIn = owner && new Headers(init?.headers).get("x-user-token") === token;
-    const viewer = { online: true, mine: owner ? loggedIn : null, name_problem: owner && !loggedIn ? NEED_LOGIN_MESSAGE : null };
-    if (path === `/api/nodes/${NODE}/roles`) return Response.json({ ...viewer, roles });
+    const viewer = { online: true, mine: false, name_problem: NEED_LOGIN_MESSAGE };
+    if (path === `/api/nodes/${NODE}/roles`) return Response.json({ ...viewer, roles: [role("a", "executor", "codex_exec", "ok", null)] });
     return Response.json({ ...viewer, apps: [] });
   });
-
-  const user = await openPage();
-  expect((await screen.findAllByText("角色-a")).length).toBeGreaterThan(0);
+  render(<RolesPage />);
+  expect((await screen.findAllByText(NEED_LOGIN_MESSAGE)).length).toBeGreaterThan(0);
+  expect(screen.queryByLabelText("我是谁")).not.toBeInTheDocument();
+  expect(screen.queryByText("创建名字")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "检测角色-a" })).toBeDisabled();
-  await user.click(await screen.findByRole("button", { name: "登录" }));
-  // 测试环境里 antd 的 id 都是 test-id，和编辑抽屉撞了，按密码框找弹窗
-  const dialog = within((await screen.findByLabelText("密码")).closest<HTMLElement>('[role="dialog"]')!);
-  expect(dialog.getByText(`名字 ${OWNER}`)).toBeInTheDocument();
-  const input = dialog.getByLabelText("密码");
-  const login = dialog.getByRole("button", { name: /^登\s*录$/ });
-  await user.type(input, crypto.randomUUID());
-  await user.click(login);
-  expect(await dialog.findByRole("alert")).toHaveTextContent("名字或密码不对");
-  expect(input).toHaveValue("");
-
-  await user.type(input, password);
-  await user.click(login);
-  await waitFor(() => expect(screen.getByRole("button", { name: "检测角色-a" })).toBeEnabled());
-  expect(readUserToken(OWNER) === token).toBe(true);
-  await user.click(screen.getByRole("button", { name: "清除" }));
-  expect(readUserToken(OWNER)).toBe("");
-  const logout = fetchMock.mock.calls.find(([path]) => path === "/api/logout");
-  expect(logout?.[1]?.method).toBe("POST");
-  expect(new Headers(logout?.[1]?.headers).get("x-user-token") === token).toBe(true);
+  expect(fetchMock.mock.calls.some(([input, init]) => String(input).endsWith("/roles") && nameOf(init) === OWNER)).toBe(true);
 });
 
 test("每个检测状态都有文字，失败原因原样显示，Key 永远不出现", { timeout: 20000 }, async () => {
@@ -169,25 +142,6 @@ test("节点还没有角色时可以用模板初始化，请求带「我是谁�
   const [, init] = fetchMock.mock.calls.find(([input]) => String(input).endsWith("/init-template"))!;
   expect(String(init?.body)).not.toContain("api_key");
   expect(nameOf(init)).toBe(OWNER);
-});
-
-test("「我是谁」填了记在浏览器里：刷新（重新进入页面）后不用再填，也能清除", { timeout: 30000 }, async () => {
-  serve([role("a", "executor", "codex_exec", "ok", null)]);
-  const user = userEvent.setup();
-  const first = render(<RolesPage />);
-  await user.type(await screen.findByPlaceholderText(/你的名字/), OWNER);
-  await screen.findAllByText("角色-a");
-  expect(screen.getByText(/已记住，到期/)).toBeInTheDocument();
-  // 重新进入页面：名字还在，请求直接带上，不用再填
-  first.unmount();
-  fetchMock.mockClear();
-  render(<RolesPage />);
-  expect((await screen.findAllByText("角色-a")).length).toBeGreaterThan(0);
-  expect(fetchMock.mock.calls.some(([input, init]) => String(input).includes("/roles") && nameOf(init) === OWNER)).toBe(true);
-  // 清除：回到只读
-  await user.click(screen.getByRole("button", { name: "清除" }));
-  expect((await screen.findAllByText(/你现在是只读/)).length).toBeGreaterThan(0);
-  expect(window.localStorage.getItem("platform.userName.v1")).toBeNull();
 });
 
 test("可以连续新建多个角色，每个都显示在列表里（比如执行员和判定员一起建）", async () => {

@@ -58,13 +58,16 @@ struct Overview {
     month_spent_usd: f64,
     by_user: Vec<UserSpend>,
     roles: Vec<RoleView>,
+    /// 当前请求者能不能改（管理员）
+    can_write: bool,
 }
 
 fn to_usd(micro: i64) -> f64 {
     micro as f64 / 1e6
 }
 
-pub(crate) async fn api_overview(State(state): State<ApiState>) -> Result<impl IntoResponse, ApiError> {
+pub(crate) async fn api_overview(State(state): State<ApiState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    let can_write = require_admin(&state, &headers).await.is_ok();
     let pool = state.app.pool();
     let db = |e| internal("查询 OpenAI 配置失败", e);
     let cap: i64 = sqlx::query_scalar("select monthly_cap_micro from openai_settings").fetch_one(pool).await.map_err(db)?;
@@ -108,6 +111,7 @@ pub(crate) async fn api_overview(State(state): State<ApiState>) -> Result<impl I
         month_spent_usd: to_usd(spent),
         by_user,
         roles,
+        can_write,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)))
 }

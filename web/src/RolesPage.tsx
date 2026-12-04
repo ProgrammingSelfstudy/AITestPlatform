@@ -27,8 +27,7 @@ import {
 import { readReviewToken, rememberReviewToken, writeTokenAction } from "./reviewLogic";
 import { useUnsavedWarning } from "./unsavedWarning";
 import AppsPanel, { type AppRoleDraft } from "./AppsPanel";
-import IdentityHint from "./IdentityHint";
-import { NEED_LOGIN_MESSAGE, useRememberedUserName } from "./identity";
+import { useRememberedUserName } from "./identity";
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { formatDate, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
@@ -215,10 +214,10 @@ function StatusBadge({ status }: { status: CheckStatus }) {
 export default function RolesPage() {
   const [form] = Form.useForm<RoleFormValues>();
 
-  // 节点与「我是谁」（只记名字、靠自觉；在本浏览器记 1 年；API Key 仍不落本地存储）。
+  // 身份跟右上角登录的账号走（换账号时整页会重新挂载）；API Key 仍不落本地存储。
   // 数据是公开的，谁都能看；只有节点主人能改、能检测（花他自己的额度）
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
-  const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();
+  const { name: userName } = useRememberedUserName();
   const trimmedName = userName.trim();
 
   // 节点列表轮询：数据未变时复用旧引用，避免无意义重渲染
@@ -300,7 +299,7 @@ export default function RolesPage() {
     : canAct
       ? undefined
       : !trimmedName
-        ? "你现在是只读：在上面填「我是谁」（你的名字）后，才能检查本机环境、创建和修改角色（只能改自己的节点）"
+        ? "你现在是只读：点右上角登录账号后，才能检查本机环境、创建和修改角色（只能改自己的节点）"
         : viewer?.mine === false
           ? (viewer.name_problem ?? "这是别人的节点：你能看，但只能修改和使用自己的节点（用的是各人自己的额度）")
           : undefined;
@@ -361,7 +360,7 @@ export default function RolesPage() {
       await forceReleaseNode(selectedNodeId, adminName.trim(), adminPassword);
       setAdminOpen(false);
       setAdminPassword("");
-      setActionNotice("管理员已强制解除绑定：这个节点现在没有主人，创建名字时可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
+      setActionNotice("管理员已强制解除绑定：这个节点现在没有主人，别的账号可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
       reloadRoles();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -724,7 +723,7 @@ export default function RolesPage() {
         setActionNotice("角色配置已保存并下发到节点。");
       } else if (intent.kind === "release") {
         await releaseNode(selectedNodeId, token, trimmedName);
-        setActionNotice("已解除绑定：这个节点现在没有主人，创建名字时可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
+        setActionNotice("已解除绑定：这个节点现在没有主人，别的账号可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
       } else if (intent.kind === "init") {
         await initNodeRoles(selectedNodeId, token, trimmedName);
         setActionNotice("已用平台模板初始化角色并下发到节点，请逐个检测后再使用。");
@@ -928,7 +927,7 @@ export default function RolesPage() {
     <div className="roles-page">
       <header className="roles-hero">
         <p className="roles-hero-subnote">数据大家都能看，只有节点主人能改、能检测（用的是他自己的额度）；API Key 不回显、不落本地存储。</p>
-        {/* 节点选择 + 我是谁 */}
+        {/* 节点选择 */}
         <div className="roles-hero-controls">
           <div className="roles-control-field">
             <label className="roles-control-label" htmlFor="roles-node-select">
@@ -948,29 +947,6 @@ export default function RolesPage() {
                 value: candidate.node_id,
                 label: `${candidate.node_id} · ${candidate.caps.os} · ${candidate.devices.length} 台设备`,
               }))}
-            />
-          </div>
-
-          <div className="roles-control-field">
-            <label className="roles-control-label" htmlFor="roles-user-name">
-              <span>我是谁</span>
-              <IdentityHint className="roles-control-hint" userName={userName} expiresAt={nameExpiresAt}
-                nameProblem={actionError === NEED_LOGIN_MESSAGE ? actionError : viewer?.name_problem}
-                onForget={forgetName} onCreated={setUserName} onLogin={() => { setActionError(null); reloadRoles(); }} />
-            </label>
-            <Input
-              id="roles-user-name"
-              aria-label="我是谁"
-              autoComplete="off"
-              allowClear
-              maxLength={40}
-              disabled={busy}
-              value={userName}
-              onChange={(event) => {
-                setUserName(event.target.value);
-                if (actionError === NEED_LOGIN_MESSAGE) setActionError(null);
-              }}
-              placeholder="你的名字（不填也能看，只是不能改）"
             />
           </div>
 
@@ -1247,7 +1223,7 @@ export default function RolesPage() {
                           label="模型来源"
                           className="roles-form-span-2"
                           rules={[{ required: true, message: "请选择模型来源" }]}
-                          extra={selectedSourceMeta?.hint}
+                          extra={<>{selectedSourceMeta?.hint}<div>OpenAI API 不在这里：它是服务端角色，到 <a href="#/configs/openai">参数配置 / openai</a> 配。</div></>}
                         >
                           <Select<string, SourceOption>
                             onChange={handleSourceChange}

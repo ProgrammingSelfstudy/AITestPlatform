@@ -1227,6 +1227,42 @@ export interface GroupControl {
   stage?: string;
 }
 
+export interface ServerRole {
+  id: string;
+  name: string;
+  slot: "planner" | "case_writer" | "judge";
+  model: string;
+  effort: string | null;
+  input_usd_per_m: number;
+  output_usd_per_m: number;
+  max_output_tokens: number;
+  check_status: string;
+  check_detail: string;
+  checked_at: string | null;
+}
+export type ServerRoleInput = Pick<ServerRole, "name" | "slot" | "model" | "effort" | "input_usd_per_m" | "output_usd_per_m" | "max_output_tokens">;
+export interface OpenAiOverview {
+  key_configured: boolean;
+  key_problem: string | null;
+  endpoint: string | null;
+  monthly_cap_usd: number;
+  month_spent_usd: number;
+  by_user: { name: string; calls: number; usd: number }[];
+  roles: ServerRole[];
+  can_write: boolean;
+}
+const serverRolePath = (id: string, action: string) => `/api/openai/roles/${encodeURIComponent(id)}/${action}`;
+/** OpenAI 服务端角色和上限；任何接口都不返回 Key */
+export const fetchOpenAi = (userName: string, signal?: AbortSignal) => getWith<OpenAiOverview>("/api/openai", userName, signal);
+export const setOpenAiCap = async (usd: number, userName: string) => { await adminPost("/api/openai/cap", { monthly_cap_usd: usd }, userName); };
+export const createServerRole = async (input: ServerRoleInput, userName: string) => { await adminPost("/api/openai/roles", input, userName); };
+export const updateServerRole = async (id: string, input: ServerRoleInput, userName: string) => { await adminPost(serverRolePath(id, "update"), input, userName); };
+export const deleteServerRole = async (id: string, userName: string) => { await adminPost(serverRolePath(id, "delete"), {}, userName); };
+export async function checkServerRole(id: string, userName: string): Promise<{ status: string; detail: string }> {
+  const response = await adminPost(serverRolePath(id, "check"), {}, userName);
+  return response.json();
+}
+
 const groupPath = (id: string) => `/api/groups/${encodeURIComponent(id)}`;
 export const fetchGroups = (signal?: AbortSignal) => get<GroupBrief[]>("/api/groups", signal);
 export const fetchGroup = (id: string, signal?: AbortSignal) => get<GroupView>(groupPath(id), signal);

@@ -2696,9 +2696,9 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     let all = json_body(&bytes);
-    assert_eq!(all["total"], 9);
+    assert_eq!(all["total"], 10);
     let codes: Vec<_> = all["rows"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap().to_string()).collect();
-    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster", "feishu", "roles"]);
+    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster", "feishu", "roles", "openai"]);
     assert_eq!(all["rows"][0]["item_count"], 5);
     // 用户类型只建类型、不预置任何选项：全由管理员在配置里添加；用户来源预置自然用户、投流用户
     assert_eq!(all["rows"][3]["item_count"], 0);
@@ -2712,10 +2712,10 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?code=%25", &[], "").await;
     assert_eq!(json_body(&bytes)["total"], 0, "% 不是通配符");
 
-    // 分页：每页 2 条，共 9 条，第 2 页有 2 条；每页条数超上限会被收到 100
+    // 分页：每页 2 条，共 10 条，第 2 页有 2 条；每页条数超上限会被收到 100
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page=2&page_size=2", &[], "").await;
     let page = json_body(&bytes);
-    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(9), 2));
+    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(10), 2));
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page_size=100000", &[], "").await;
     assert_eq!(json_body(&bytes)["page_size"], 100);
 
@@ -3604,6 +3604,7 @@ async fn 飞书机器人_只有管理员能配_只写进本机文件_任何响�
     assert!(!file.exists());
     // 参数配置里的内置入口：不能改、不能删、不能加配置项
     for (path, body) in [
+        ("/api/configs/openai/delete", json!({})),
         ("/api/configs/roles/delete", json!({})),
         ("/api/configs/roles/items", json!({ "name": "x", "code": "default", "value": "x" })),
         ("/api/configs/feishu/delete", json!({})),
