@@ -96,7 +96,7 @@ async fn 输入包有岗位卡_档案_被at的消息_最近消息有上限() {
     let packet = context::build(pool, w.group, login).await.unwrap();
     let t = &packet.text;
     assert!(t.contains("你是：小王（登录测试员）") && t.contains("职责：小王的职责") && t.contains("上级：主席"));
-    assert!(t.contains("模块「语聊房」") && t.contains("你能用的动作：ask_chairman、rebut、read_req、search_chat、read_case、request_walkthrough、finish_task\n"), "登录测试员不能裁决和改档案：{t}");
+    assert!(t.contains("模块「语聊房」") && t.contains("你能用的动作：ask_chairman、rebut、read_req、search_chat、read_case、request_walkthrough、finish_task、escalate\n"), "登录测试员不能裁决和改档案：{t}");
     assert!(t.contains("【档案当前版 v1】") && t.contains("邮箱登录") && t.contains("有争议的字段：登录流程"));
     assert!(t.contains("【阶段纪要】") && t.contains("摸底完成"));
     assert!(t.contains(&format!("[{at}] 老张（组长）：小王你去走查登录")));

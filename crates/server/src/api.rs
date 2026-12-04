@@ -62,6 +62,7 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/account-pool/{id}/identities", post(crate::account_api::api_set_account_identities))
         // 模块群聊：查看公开；组建、绑角色、开停、发言只有建群人能做（群里 AI 用的是他的节点和额度）
         .route("/api/groups", get(crate::groups::api::api_list).post(crate::groups::api::api_create).route_layer(authorize_write.clone()))
+        .route("/api/decisions", get(crate::groups::api::api_decisions))
         .route("/api/groups/{id}", get(crate::groups::api::api_view))
         .route("/api/groups/{id}/members/{member}/bind", post(crate::groups::api::api_bind).route_layer(authorize_write.clone()))
         .route("/api/groups/{id}/control", post(crate::groups::api::api_control).route_layer(authorize_write.clone()))

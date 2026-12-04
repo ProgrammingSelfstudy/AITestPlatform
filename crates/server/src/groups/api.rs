@@ -11,7 +11,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::engine::{self, advance};
-use super::{STAGES, post_label, stage_label};
+use super::{STAGES, post_label, reporting, stage_label};
 use super::scheduler::Decision;
 use crate::api::{ApiState, require_browser_user};
 use crate::internal;
@@ -74,29 +74,42 @@ pub(crate) async fn api_list(State(state): State<ApiState>) -> Result<impl IntoR
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(list)))
 }
 
+/// 总监群的默认编制
+const DIRECTOR_ROSTER: [(&str, &str); 1] = [("director", "汇总各模块群的进展和风险，裁决组长交上来的争议，向主席汇报；裁不了的交给主席")];
+
 #[derive(Deserialize)]
 pub(crate) struct CreateBody {
-    module_id: Uuid,
+    /// 给模块组群
+    #[serde(default)]
+    module_id: Option<Uuid>,
+    /// 给项目组总监群
+    #[serde(default)]
+    project: Option<String>,
 }
 
-/// 给模块组群：没有就建，缺默认岗位就补上（老对话迁来的群只有一个管理员）。成员还没绑模型，要另外绑。
+/// 组群（模块群或项目总监群）：没有就建，缺默认岗位就补上（老对话迁来的群只有一个管理员）。成员还没绑模型，要另外绑。
 pub(crate) async fn api_create(State(state): State<ApiState>, headers: HeaderMap, Json(body): Json<CreateBody>) -> Result<impl IntoResponse, ApiError> {
     let user = require_browser_user(&state, &headers).await?;
     let mut tx = state.app.pool().begin().await.map_err(db)?;
-    // 锁住模块行：同时点两次不会建出两套
-    let project: Uuid = sqlx::query_scalar("select project_id from modules where id = $1 for update")
-        .bind(body.module_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?
-        .ok_or((StatusCode::NOT_FOUND, "没有这个模块".to_string()))?;
-    let existing = sqlx::query("select id, creator_user_id from groups where module_id = $1").bind(body.module_id).fetch_optional(&mut *tx).await.map_err(db)?;
+    // 锁住模块行或项目行：同时点两次不会建出两套
+    let (project, module): (Uuid, Option<Uuid>) = match (body.module_id, &body.project) {
+        (Some(module), None) => {
+            let project = sqlx::query_scalar("select project_id from modules where id = $1 for update").bind(module).fetch_optional(&mut *tx).await.map_err(db)?;
+            (project.ok_or((StatusCode::NOT_FOUND, "没有这个模块".to_string()))?, Some(module))
+        }
+        (None, Some(name)) => {
+            let project = sqlx::query_scalar("select id from projects where name = $1 for update").bind(name).fetch_optional(&mut *tx).await.map_err(db)?;
+            (project.ok_or((StatusCode::NOT_FOUND, "没有这个项目".to_string()))?, None)
+        }
+        _ => return Err(bad("模块群给 module_id，总监群给 project，二选一")),
+    };
+    let existing = sqlx::query("select id, creator_user_id from groups where project_id = $1 and module_id is not distinct from $2").bind(project).bind(module).fetch_optional(&mut *tx).await.map_err(db)?;
     let group: Uuid = match existing {
-        Some(r) if r.get::<Uuid, _>("creator_user_id") != user => return Err((StatusCode::CONFLICT, "这个模块的群是别人建的".into())),
+        Some(r) if r.get::<Uuid, _>("creator_user_id") != user => return Err((StatusCode::CONFLICT, "这个群是别人建的".into())),
         Some(r) => r.get("id"),
         None => sqlx::query_scalar("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3) returning id")
             .bind(project)
-            .bind(body.module_id)
+            .bind(module)
             .bind(user)
             .fetch_one(&mut *tx)
             .await
@@ -112,8 +125,9 @@ pub(crate) async fn api_create(State(state): State<ApiState>, headers: HeaderMap
     .execute(&mut *tx)
     .await
     .map_err(db)?;
+    let roster: &[(&str, &str)] = if module.is_some() { &ROSTER } else { &DIRECTOR_ROSTER };
     let mut lead: Option<Uuid> = None;
-    for (post, duty) in ROSTER {
+    for &(post, duty) in roster {
         let found: Option<Uuid> = sqlx::query_scalar("select id from group_members where group_id = $1 and post = $2 and kind = 'ai' limit 1").bind(group).bind(post).fetch_optional(&mut *tx).await.map_err(db)?;
         let id = match found {
             Some(id) => id,
@@ -133,6 +147,48 @@ pub(crate) async fn api_create(State(state): State<ApiState>, headers: HeaderMap
     }
     tx.commit().await.map_err(db)?;
     Ok((StatusCode::CREATED, Json(json!({ "id": group }))))
+}
+
+/// 「待你决定」：我建的群里在等我的事——问题、交到我这里的裁决、停住的群、等批准的用例。
+pub(crate) async fn api_decisions(State(state): State<ApiState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    let user = require_browser_user(&state, &headers).await?;
+    let items = decisions(state.app.pool(), user).await.map_err(db)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({ "count": items.len(), "items": items }))))
+}
+
+pub(crate) async fn decisions(pool: &sqlx::PgPool, user: Uuid) -> Result<Vec<Value>, sqlx::Error> {
+    let rows = sqlx::query(
+        "select * from (
+             -- 阻塞问题排最前
+             select case when a.kind = 'ask_chairman' and a.args->>'blocking' = 'true' then 0 else 1 end as rank,
+                    case when a.kind = 'ask_chairman' then 'question' else 'escalation' end as kind,
+                    a.group_id, a.id as action_id, coalesce(a.args->>'question', a.args->>'reason', '') as text, a.created_at
+             from group_actions a join groups g on g.id = a.group_id
+             where g.creator_user_id = $1 and a.status = 'pending' and (a.kind = 'ask_chairman' or (a.kind = 'escalate' and a.args->>'to' = 'chair'))
+             union all
+             select 2, 'paused', g.id, null, g.pause_reason, g.created_at from groups g
+             where g.creator_user_id = $1 and g.status = 'paused' and g.pause_reason not in ('', '主席暂停了')
+             union all
+             select 3, 'cases', g.id, null,
+                    format('%s 条用例等你批准（其中待人工确认 %s 条）', count(*), count(*) filter (where c.review_status = 'needs_human')), g.created_at
+             from groups g join test_cases c on c.module_id = g.module_id
+             where g.creator_user_id = $1 and c.status <> 'archived' and c.origin = 'generated' and c.review_status in ('reviewed_ok', 'needs_human')
+             group by g.id
+         ) d left join lateral (select m.name as module from groups g join modules m on m.id = g.module_id where g.id = d.group_id) n on true
+         order by d.rank, d.created_at",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            json!({
+                "kind": r.get::<String, _>("kind"), "group_id": r.get::<Uuid, _>("group_id"), "module": r.get::<Option<String>, _>("module"),
+                "action_id": r.get::<Option<Uuid>, _>("action_id"), "text": r.get::<String, _>("text"), "blocking": r.get::<i32, _>("rank") == 0,
+            })
+        })
+        .collect())
 }
 
 pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>) -> Result<impl IntoResponse, ApiError> {
@@ -394,23 +450,38 @@ pub(crate) struct AnswerBody {
     text: String,
 }
 
-/// 回答 AI 向主席提的问题：问题标成已答，回答作为一条 @ 提问人的消息进群。
+/// 回答 AI 向主席提的问题，或对交到主席这里的事下结论：动作标成已答，回答作为一条 @ 提问人的消息进群。
+/// 如果这件事是模块群经总监交上来的，结论一路带回去。
 pub(crate) async fn api_answer(State(state): State<ApiState>, Path((id, action)): Path<(Uuid, Uuid)>, headers: HeaderMap, Json(body): Json<AnswerBody>) -> Result<Json<Value>, ApiError> {
     let user = require_creator(&state, &headers, id).await?;
     let text = check_message(&state, &body.text).await?;
     let mut tx = state.app.pool().begin().await.map_err(db)?;
-    let row = sqlx::query("update group_actions set status = 'confirmed', result = $3, decided_by = $4, decided_at = clock_timestamp() where id = $2 and group_id = $1 and kind = 'ask_chairman' and status = 'pending' returning member_id, message_id")
-        .bind(id)
-        .bind(action)
-        .bind(text.chars().take(2000).collect::<String>())
-        .bind(user)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?
-        .ok_or((StatusCode::NOT_FOUND, "没有这个待回答的问题".to_string()))?;
+    let row = sqlx::query(
+        "update group_actions set status = 'confirmed', result = $3, decided_by = $4, decided_at = clock_timestamp()
+         where id = $2 and group_id = $1 and status = 'pending' and (kind = 'ask_chairman' or (kind = 'escalate' and args->>'to' = 'chair'))
+         returning member_id, message_id, kind, args",
+    )
+    .bind(id)
+    .bind(action)
+    .bind(text.chars().take(2000).collect::<String>())
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .ok_or((StatusCode::NOT_FOUND, "没有这个等你回答的事".to_string()))?;
     let asker: Vec<Uuid> = row.get::<Option<Uuid>, _>("member_id").into_iter().collect();
     chair_says(&mut tx, id, user, &text, &asker, Some(row.get("message_id"))).await?;
+    let mut origin = None;
+    if row.get::<String, _>("kind") == "escalate" {
+        let args: Value = row.get("args");
+        if let Some(target) = args.get("target").and_then(Value::as_str) {
+            origin = reporting::resolve(&mut tx, id, target, "主席裁决", &text).await.map_err(db)?;
+        }
+    }
     tx.commit().await.map_err(db)?;
     let decision = advance(state.app.clone(), id).await.map_err(db)?;
+    if let Some(origin) = origin {
+        advance(state.app.clone(), origin).await.map_err(db)?;
+    }
     Ok(Json(next_view(decision)))
 }

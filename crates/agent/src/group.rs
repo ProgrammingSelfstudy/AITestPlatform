@@ -10,7 +10,7 @@ use protocol::{GroupAction, GroupTurn, ModelSource};
 use crate::casegen::{Outcome, run_text};
 
 /// 现在开放的动作。
-pub const KINDS: [&str; 11] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage", "request_walkthrough", "assign", "finish_task", "read_case"];
+pub const KINDS: [&str; 13] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage", "request_walkthrough", "assign", "finish_task", "read_case", "report", "escalate"];
 pub const MAX_ACTIONS: usize = 4;
 pub const MAX_MENTIONS: usize = 5;
 const MAX_FIELD_CHARS: usize = 80;
@@ -39,6 +39,8 @@ pub const GROUP_SYSTEM: &str = r#"你是测试平台模块群里的一名成员�
   9. assign：派活（只有组长、总监可用）。args：{"to":"同事名字","kind":"cases|other","task":"范围或要做的事","codes":["REQ-02"]}。kind=cases 是出用例：只能派给测试员，平台用节点上的测试用例角色按这个范围生成，再由评审角色复核；范围要具体、彼此不重叠。出用例次数有限。需求或 UI 图缺失时不要派，先问主席。
   10. finish_task：交差（kind=other 的任务，接活的人或组长用）。args：{"task":任务编号,"result":"结果"}。
   11. read_case：读本群生成的用例全文。args：{"codes":["GEN-xxxxxx-01"]}（一次最多 5 个）。结果在你下一轮的输入包里。评审员对用例的异议用 rebut，target 写 case:编号，被反驳的用例转「待人工确认」；用例批准只能由主席做。
+  12. report：汇报（组长、总监）。args：{"summary":"进展、结论、风险、需要上级决定的事"}。组长发给总监群，总监发给主席；平台会附上自己统计的数字，不要自己报数。阶段有实质进展或遇到风险时才汇报。
+  13. escalate：上交裁决。不服组长的裁决、或组内定不下来时用；总监裁不了就交给主席。args：{"target":"消息 id","reason":"为什么要上级定"}。
 查东西会多占一轮发言预算，只查需要的。
 - 没有要做的动作就不要写动作块。"#;
 
@@ -89,6 +91,8 @@ pub fn shape_ok(action: &GroupAction) -> bool {
             let codes_ok = codes.is_some_and(|c| !c.is_empty() && c.len() <= 5 && c.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 20)));
             (codes.is_none() || codes_ok) && (codes_ok || short_str(a, "query", MAX_QUERY_CHARS).is_some())
         }
+        "report" => short_str(a, "summary", MAX_VALUE_CHARS).is_some(),
+        "escalate" => short_str(a, "target", MAX_FIELD_CHARS).is_some() && short_str(a, "reason", MAX_TEXT_ARG).is_some(),
         "assign" => {
             short_str(a, "to", MAX_FIELD_CHARS).is_some()
                 && short_str(a, "task", MAX_TEXT_ARG).is_some()
@@ -251,6 +255,8 @@ mod tests {
         assert!(!shape_ok(&act("assign", json!({"to": "小王"}))) && !shape_ok(&act("assign", json!({"to": "小王", "task": "x", "kind": "run"}))));
         assert!(shape_ok(&act("finish_task", json!({"task": 1, "result": "好了"}))) && !shape_ok(&act("finish_task", json!({"task": "1", "result": "好了"}))));
         assert!(shape_ok(&act("read_case", json!({"codes": ["GEN-abc123-01"]}))) && !shape_ok(&act("read_case", json!({"codes": []}))));
+        assert!(shape_ok(&act("report", json!({"summary": "摸清了登录"}))) && !shape_ok(&act("report", json!({}))));
+        assert!(shape_ok(&act("escalate", json!({"target": "m1", "reason": "定不下来"}))) && !shape_ok(&act("escalate", json!({"target": "m1"}))));
         assert!(shape_ok(&act("close_stage", json!({"summary": "定了"}))) && !shape_ok(&act("close_stage", json!({}))));
     }
 

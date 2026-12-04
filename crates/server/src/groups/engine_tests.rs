@@ -603,3 +603,99 @@ async fn 生成没做完整就停住告诉主席_一般事项由接活的人交�
     engine::on_node_done(&w.state, n, reply(&t, "是邮箱账号", &[], vec![("finish_task", json!({"task": 2, "result": "邮箱账号"}))])).await.unwrap();
     assert_eq!(tasks_of(pool, w.group).await[1].2, "done");
 }
+
+/// 同一个人在同一项目建的总监群，总监绑了节点角色。返回 (群, 主席, 总监)。
+async fn director_group(w: &World) -> (Uuid, Uuid, Uuid) {
+    let pool = w.state.pool();
+    let group: Uuid = sqlx::query_scalar("insert into groups (project_id, creator_user_id, budget_turns) select project_id, creator_user_id, 20 from groups where id = $1 returning id").bind(w.group).fetch_one(pool).await.unwrap();
+    let chair: Uuid = sqlx::query_scalar("insert into group_members (group_id, kind, user_id, name, post) values ($1,'human',$2,'主席甲','chair') returning id").bind(group).bind(w.user).fetch_one(pool).await.unwrap();
+    let director: Uuid = sqlx::query_scalar("insert into group_members (group_id, kind, name, post, node_role_id) values ($1,'ai','老周','director','role-老张') returning id").bind(group).fetch_one(pool).await.unwrap();
+    (group, chair, director)
+}
+
+fn turns(rx: &mut UnboundedReceiver<ServerMsg>) -> Vec<GroupTurn> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|m| match m {
+            ServerMsg::GroupTurn(t) => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn 汇报发到总监群_带平台统计_总监再汇报给主席() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    let (boss, boss_chair, director) = director_group(&w).await;
+    let t = ask(&w, &mut rx, w.lead, "汇报一下").await;
+    engine::on_node_done(&w.state, n, reply(&t, "汇报", &[], vec![("report", json!({"summary": "登录流程摸清了"}))])).await.unwrap();
+    let up = turns(&mut rx).into_iter().find(|t| t.group_id == boss).expect("总监应该被叫起来");
+    assert_eq!(up.member_id, director);
+    assert!(up.packet.contains("【模块汇报】模块「语聊房」老张（组长）：登录流程摸清了") && up.packet.contains("平台统计：阶段「摸底」"), "{}", up.packet);
+    assert!(up.packet.contains("【各模块群现状（平台统计）】") && up.packet.contains("- 模块「语聊房」："));
+
+    engine::on_node_done(&w.state, n, reply(&up, "向主席汇报", &[], vec![("report", json!({"summary": "语聊房进展正常"}))])).await.unwrap();
+    let to_chair: bool = sqlx::query_scalar("select exists(select 1 from group_messages where group_id = $1 and text like '【总监汇报】语聊房进展正常%' and $2 = any(mentions))").bind(boss).bind(boss_chair).fetch_one(pool).await.unwrap();
+    assert!(to_chair);
+}
+
+#[tokio::test]
+async fn 上交给总监_总监裁决带回原群() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    let (boss, _, _) = director_group(&w).await;
+    let disputed = say(pool, w.group, w.lead, "ai", "按手机号登录", &[]).await;
+    let t = ask(&w, &mut rx, w.reviewer, "有意见吗").await;
+    // 模型塞进来的 relay 不算数
+    engine::on_node_done(&w.state, n, reply(&t, "不同意", &[], vec![("escalate", json!({"target": disputed.to_string(), "reason": "需求写的是邮箱", "relay": disputed.to_string()}))])).await.unwrap();
+    let up = turns(&mut rx).into_iter().find(|t| t.group_id == boss).expect("总监应该被叫起来");
+    assert!(up.packet.contains("【上交裁决】") && up.packet.contains("原消息——老张：按手机号登录"), "{}", up.packet);
+    let relay: Uuid = sqlx::query_scalar("select id from group_messages where group_id = $1 and text like '【上交裁决】%'").bind(boss).fetch_one(pool).await.unwrap();
+    let args: Value = sqlx::query_scalar("select args from group_actions where kind = 'escalate'").fetch_one(pool).await.unwrap();
+    assert_eq!(args["relay"], json!(relay));
+
+    engine::on_node_done(&w.state, n, reply(&up, "按邮箱", &[], vec![("rule", json!({"target": relay.to_string(), "decision": "按邮箱登录"}))])).await.unwrap();
+    let status: String = sqlx::query_scalar("select status from group_actions where kind = 'escalate'").fetch_one(pool).await.unwrap();
+    assert_eq!(status, "confirmed");
+    let back: bool = sqlx::query_scalar("select exists(select 1 from group_messages where group_id = $1 and text like '【上交的事有结论了】%按邮箱登录' and $2 = any(mentions) and $3 = any(mentions))").bind(w.group).bind(w.reviewer).bind(w.lead).fetch_one(pool).await.unwrap();
+    assert!(back);
+}
+
+#[tokio::test]
+async fn 总监叫不动就直接找主席_总监裁不了再交主席_都进待你决定() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    // 总监群还没给发言预算，叫不动
+    let (boss, _, _) = director_group(&w).await;
+    sqlx::query("update groups set budget_turns = 0 where id = $1").bind(boss).execute(pool).await.unwrap();
+    let first = say(pool, w.group, w.lead, "ai", "按手机号登录", &[]).await;
+    let t = ask(&w, &mut rx, w.reviewer, "有意见吗").await;
+    engine::on_node_done(&w.state, n, reply(&t, "交主席", &[], vec![("escalate", json!({"target": first.to_string(), "reason": "没有依据"}))])).await.unwrap();
+    let items = super::api::decisions(pool, w.user).await.unwrap();
+    assert!(items.iter().any(|i| i["kind"] == "escalation" && i["text"] == "没有依据" && i["module"] == "语聊房"), "{items:?}");
+
+    sqlx::query("update group_actions set status = 'dismissed'").execute(pool).await.unwrap();
+    sqlx::query("update groups set budget_turns = 20 where id = $1").bind(boss).execute(pool).await.unwrap();
+    quiet(&w, n, &mut rx).await;
+    let t = ask(&w, &mut rx, w.reviewer, "再说一次").await;
+    engine::on_node_done(&w.state, n, reply(&t, "交总监", &[], vec![("escalate", json!({"target": first.to_string(), "reason": "还是没依据"}))])).await.unwrap();
+    let up = turns(&mut rx).into_iter().find(|t| t.group_id == boss).unwrap();
+    let relay: Uuid = sqlx::query_scalar("select id from group_messages where group_id = $1 and text like '【上交裁决】%'").bind(boss).fetch_one(pool).await.unwrap();
+    engine::on_node_done(&w.state, n, reply(&up, "我定不了", &[], vec![("escalate", json!({"target": relay.to_string(), "reason": "需要主席定登录方式"}))])).await.unwrap();
+    let items = super::api::decisions(pool, w.user).await.unwrap();
+    let mine = items.iter().find(|i| i["group_id"] == json!(boss) && i["kind"] == "escalation").expect("总监交上来的事在待决定里");
+    assert!(!items.iter().any(|i| i["group_id"] == json!(w.group) && i["kind"] == "escalation"), "还在总监手上的不算主席的");
+    let action: Uuid = serde_json::from_value(mine["action_id"].clone()).unwrap();
+
+    // 主席在总监群里下结论：带回模块群
+    let mut conn = pool.acquire().await.unwrap();
+    let target: String = sqlx::query_scalar("select args->>'target' from group_actions where id = $1").bind(action).fetch_one(&mut *conn).await.unwrap();
+    let origin = super::reporting::resolve(&mut conn, boss, &target, "主席裁决", "用邮箱").await.unwrap();
+    assert_eq!(origin, Some(w.group));
+
+    sqlx::query("update groups set status = 'paused', pause_reason = '发言轮数到上限' where id = $1").bind(w.group).execute(pool).await.unwrap();
+    assert!(super::api::decisions(pool, w.user).await.unwrap().iter().any(|i| i["kind"] == "paused" && i["text"] == "发言轮数到上限"));
+}

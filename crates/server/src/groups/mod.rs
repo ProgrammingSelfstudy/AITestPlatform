@@ -7,6 +7,7 @@
 pub(crate) mod api;
 pub mod context;
 pub mod engine;
+pub mod reporting;
 pub mod requirements;
 pub mod scheduler;
 pub mod tasks;
@@ -37,9 +38,9 @@ pub const LOOKUPS: [&str; 3] = ["read_req", "search_chat", "read_case"];
 /// 这个岗位能用哪些动作：分工、裁决、改档案、结束阶段只有组长、总监能用；评审员不派活也不走查。
 pub fn allowed_actions(post: &str) -> &'static [&'static str] {
     match post {
-        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "rule", "update_dossier", "close_stage", "request_walkthrough", "assign", "finish_task"],
-        "login_tester" | "biz_tester" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "request_walkthrough", "finish_task"],
-        _ => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case"],
+        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "rule", "update_dossier", "close_stage", "request_walkthrough", "assign", "finish_task", "report", "escalate"],
+        "login_tester" | "biz_tester" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "request_walkthrough", "finish_task", "escalate"],
+        _ => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "escalate"],
     }
 }
 

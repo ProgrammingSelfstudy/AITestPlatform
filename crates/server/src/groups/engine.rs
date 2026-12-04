@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::context::{self, Member};
 use super::scheduler::{self, Decision};
-use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label, tasks, walkthrough};
+use super::{LOOKUPS, allowed_actions, post_label, reporting, requirements, stage_label, tasks, walkthrough};
 use crate::reviews::Redactor;
 use crate::{AppState, openai};
 
@@ -290,21 +290,29 @@ pub(crate) async fn expire_stale(app: &AppState, timeout: Duration) -> Result<()
 async fn close(app: AppState, group: Uuid, pending: Pending, done: GroupTurnDone) -> Result<(), sqlx::Error> {
     let recorded = record(&app, group, &pending, &done).await;
     app.0.group_turns.map().remove(&group);
-    if let Err(e) = recorded {
-        pause(&app, group, "这一轮发言没能存下来").await?;
-        return Err(e);
-    }
+    let wake = match recorded {
+        Ok(wake) => wake,
+        Err(e) => {
+            pause(&app, group, "这一轮发言没能存下来").await?;
+            return Err(e);
+        }
+    };
     if done.ok {
         tasks::progress(&app).await?;
-        advance(app, group).await?;
+        advance(app.clone(), group).await?;
+    }
+    // 汇报、上交、裁决带回：别的群也该动了
+    for other in wake {
+        advance(app.clone(), other).await?;
     }
     Ok(())
 }
 
-async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurnDone) -> Result<(), sqlx::Error> {
+/// 落库。返回除本群外还要推进的群。
+async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurnDone) -> Result<Vec<Uuid>, sqlx::Error> {
     let pool = app.pool();
     let members = context::members(pool, group).await?;
-    let Some(me) = members.iter().find(|m| m.id == pending.member) else { return Ok(()) };
+    let Some(me) = members.iter().find(|m| m.id == pending.member) else { return Ok(vec![]) };
     let mut conn = pool.acquire().await?;
     let redactor = Redactor::load(app, &mut conn).await.map_err(|(_, why)| sqlx::Error::Protocol(why.into()))?;
     drop(conn);
@@ -313,7 +321,8 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         let reason = clip(&clean_with(&redactor, &done.error), 500);
         let text = format!("{}没有发言成功：{reason}", me.label());
         sqlx::query("insert into group_messages (group_id, author_kind, author_id, text, is_error) values ($1,'ai',$2,$3,true)").bind(group).bind(me.id).bind(&text).execute(pool).await?;
-        return pause(app, group, &text).await;
+        pause(app, group, &text).await?;
+        return Ok(vec![]);
     }
 
     let mut text = clip(clean_with(&redactor, done.text.trim()).trim(), MAX_TEXT - 2000);
@@ -358,6 +367,7 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
     let mut evidence: Vec<Value> = vec![];
     let mut blocking = false;
     let mut stop = None;
+    let mut wake = vec![];
     for (i, action) in done.actions.iter().enumerate() {
         let mut action = action.clone();
         clean_value(&redactor, &mut action.args);
@@ -379,6 +389,10 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
                 evidence.extend(applied.evidence);
                 blocking |= applied.blocking;
                 stop = stop.or(applied.stop);
+                wake.extend(applied.wake);
+                if let Some(args) = applied.args {
+                    action.args = args;
+                }
                 let id = store_action(&mut tx, &turn, &action, applied.status, "").await?;
                 if let Some(t) = applied.task {
                     sqlx::query("insert into group_tasks (group_id, no, assignee, assigned_by, action_id, kind, title, req_codes) values ($1, (select coalesce(max(no), 0) + 1 from group_tasks where group_id = $1), $2,$3,$4,$5,$6,$7)")
@@ -435,7 +449,8 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
             system_message(&mut tx, group, &format!("已停住：{reason}"), false).await?;
         }
     }
-    tx.commit().await
+    tx.commit().await?;
+    Ok(wake)
 }
 
 /// 模型按名字点人：认名字、「名字（岗位）」和岗位名（「主席」= 所有真人主席）。
@@ -470,11 +485,15 @@ struct Applied {
     walk: Option<walkthrough::Created>,
     /// 新派的任务
     task: Option<NewTask>,
+    /// 另一个要推进的群
+    wake: Option<Uuid>,
+    /// 平台改写过的动作参数
+    args: Option<Value>,
 }
 
 impl Applied {
     fn done() -> Self {
-        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, stop: None, walk: None, task: None }
+        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, stop: None, walk: None, task: None, wake: None, args: None }
     }
 }
 
@@ -589,6 +608,8 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
         "rule" => {
             let Some((target, author)) = target_message(conn, turn.group, arg(action, "target")).await? else { return Ok(Err("裁决：找不到要裁决的那条消息".into())) };
             applied.mention = others(author);
+            // 这条是下级上交来的：结论带回去
+            applied.wake = reporting::resolve(&mut *conn, turn.group, &target.to_string(), &format!("{}裁决", turn.me.label()), arg(action, "decision")).await?;
             // 裁决的是对用例提异议的那条消息：裁决记到用例上，状态仍等人确认
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "update test_cases set review_note = left(concat_ws('；', nullif(review_note, ''), $3::text), 600) where review_status <> 'approved' and id in (
@@ -634,6 +655,61 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
             if !known {
                 return Ok(Err("读用例：给的编号在本群生成的用例里都没有".into()));
             }
+        }
+        "report" => {
+            let summary = arg(action, "summary");
+            match reporting::module_name(&mut *conn, turn.group).await? {
+                // 组长 → 总监群
+                Some(module) => {
+                    let facts = reporting::facts(&mut *conn, turn.group).await?;
+                    let text = format!("【模块汇报】模块「{module}」{}：{summary}\n平台统计：{facts}", turn.me.label());
+                    match reporting::director_of(&mut *conn, turn.group).await? {
+                        Some(d) => {
+                            reporting::post(&mut *conn, d.group, &text, &[d.member]).await?;
+                            system_message(&mut *conn, turn.group, "汇报已发到总监群。", false).await?;
+                            applied.wake = Some(d.group);
+                        }
+                        // 没有叫得动的总监：直接给主席
+                        None => {
+                            let chairs = reporting::chairs(&mut *conn, turn.group).await?;
+                            reporting::post(conn, turn.group, &text, &chairs).await?;
+                        }
+                    }
+                }
+                // 总监 → 主席
+                None => {
+                    let project: Uuid = sqlx::query_scalar("select project_id from groups where id = $1").bind(turn.group).fetch_one(&mut *conn).await?;
+                    let overview = reporting::overview(&mut *conn, project).await?;
+                    let chairs = reporting::chairs(&mut *conn, turn.group).await?;
+                    reporting::post(conn, turn.group, &format!("【总监汇报】{summary}\n平台统计：\n{overview}"), &chairs).await?;
+                }
+            }
+        }
+        "escalate" => {
+            let Some((target, _)) = target_message(&mut *conn, turn.group, arg(action, "target")).await? else { return Ok(Err("上交：找不到那条消息".into())) };
+            let again: bool = sqlx::query_scalar("select exists(select 1 from group_actions where group_id = $1 and kind = 'escalate' and status = 'pending' and args->>'target' = $2)").bind(turn.group).bind(target.to_string()).fetch_one(&mut *conn).await?;
+            if again {
+                return Ok(Err("上交：这件事已经交上去了，还在等结论".into()));
+            }
+            let reason = arg(action, "reason");
+            // 参数由平台重写：带回结论靠 relay，不能听模型的
+            let mut args = json!({ "target": target, "reason": reason, "to": "chair" });
+            match reporting::director_of(&mut *conn, turn.group).await? {
+                Some(d) => {
+                    let module = reporting::module_name(&mut *conn, turn.group).await?.unwrap_or_default();
+                    let quote = reporting::quote(&mut *conn, turn.group, target).await?;
+                    let text = format!("【上交裁决】模块「{module}」{}：{reason}\n原消息——{quote}\n请用 rule 裁决这条消息；裁不了就 escalate 给主席。", turn.me.label());
+                    let relay = reporting::post(&mut *conn, d.group, &text, &[d.member]).await?;
+                    args["to"] = json!("director");
+                    args["relay"] = json!(relay);
+                    args["relay_group"] = json!(d.group);
+                    system_message(&mut *conn, turn.group, "已上交给总监裁决。", false).await?;
+                    applied.wake = Some(d.group);
+                }
+                None => applied.mention = reporting::chairs(conn, turn.group).await?,
+            }
+            applied.status = "pending";
+            applied.args = Some(args);
         }
         "assign" => {
             let kind = if arg(action, "kind") == "other" { "other" } else { "cases" };

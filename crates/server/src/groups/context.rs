@@ -7,7 +7,7 @@ use protocol::GroupLine;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label, tasks};
+use super::{LOOKUPS, allowed_actions, post_label, reporting, requirements, stage_label, tasks};
 
 /// 最近消息条数上限
 pub const RECENT_N: i64 = 20;
@@ -298,6 +298,11 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
             w.1,
             if identities.is_empty() { "（没有）".to_string() } else { identities.join("、") }
         ));
+    }
+
+    if g.get::<Option<Uuid>, _>("module_id").is_none() {
+        let overview = reporting::overview(&mut *pool.acquire().await?, g.get("project_id")).await?;
+        text.push_str(&format!("【各模块群现状（平台统计）】\n{}\n\n", overview.trim_end()));
     }
 
     // 任务单：自己没做完的；组长和总监看全群
