@@ -587,11 +587,11 @@ export async function scanNodeApp(nodeId: string, source: string, userName: stri
 
 // ---------------------------------------------------------------- 谁在用
 
-/** 创建名字：名字没被占就登记成功；密码服务端只存哈希。不需要复核口令。 */
-export async function createUser(name: string, password: string): Promise<string> {
-  const response = await post("/api/users", { name, password }, "");
+/** 管理员建账号（`admin` 是当前登录的管理员名）：名字没被占就登记成功；密码服务端只存哈希。 */
+export async function createUser(name: string, password: string, admin: string): Promise<string> {
+  const response = await post("/api/users", { name, password }, "", userHeaders(admin));
   const result = await response.json().catch(() => null) as { name?: unknown } | null;
-  if (typeof result?.name !== "string" || !result.name) throw new Error("创建名字的响应格式无效");
+  if (typeof result?.name !== "string" || !result.name) throw new Error("创建账号的响应格式无效");
   return result.name;
 }
 

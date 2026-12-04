@@ -591,8 +591,12 @@ struct NewUser {
     password: String,
 }
 
-/// 页面上创建名字：输入名字和密码，名字没被占就登记成功。密码只存哈希，不回显、不进日志。
-async fn create_user(State(state): State<ApiState>, body: Result<Json<NewUser>, JsonRejection>) -> Result<impl IntoResponse, ApiError> {
+/// 管理员在页面上创建账号：输入名字和密码，名字没被占就登记成功。密码只存哈希，不回显、不进日志。
+/// 第一个管理员账号在服务器上用 `server create-admin` 创建。
+async fn create_user(State(state): State<ApiState>, headers: HeaderMap, body: Result<Json<NewUser>, JsonRejection>) -> Result<impl IntoResponse, ApiError> {
+    crate::configs::require_admin(&state, &headers)
+        .await
+        .map_err(|(status, message)| if status == StatusCode::FORBIDDEN { (status, "只有管理员能创建账号：请先在右上角登录管理员账号".into()) } else { (status, message) })?;
     let Json(body) = body.map_err(|e| (e.status(), "创建名字的请求格式无效".into()))?;
     let Some(name) = crate::users::clean_name(&body.name) else {
         return Err((StatusCode::BAD_REQUEST, "名字要 1 到 40 个字，不能有换行等控制字符".to_string()));

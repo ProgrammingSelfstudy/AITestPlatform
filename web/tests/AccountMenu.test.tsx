@@ -38,7 +38,35 @@ test("登录过的账号直接切换，不再请求密码", async () => {
   await user.click(await screen.findByText("切换到 boss"));
   await waitFor(() => expect(readUserName()).toBe("boss"));
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  expect(fetchMock).not.toHaveBeenCalled();
+  expect(fetchMock.mock.calls.some(([url]) => String(url) === "/api/login")).toBe(false);
+});
+
+test("只有管理员在账号菜单里看到「创建账号」；请求带管理员会话，建完不切换账号", async () => {
+  rememberUserToken("worker", "s-worker");
+  rememberUserToken("boss", "s-boss");
+  rememberUserName("worker");
+  fetchMock.mockImplementation(async (url, init) => {
+    if (String(url) === "/api/users") return Response.json({ name: "新人" }, { status: 201 });
+    const who = (init?.headers as Record<string, string>)?.["x-user-name"];
+    return Response.json({ can_write: who === "boss", total: 0, page: 1, page_size: 1, rows: [] });
+  });
+  const user = userEvent.setup();
+  render(<AccountMenu onChange={() => {}} />);
+  await user.click(screen.getByRole("button", { name: "worker" }));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+  expect(screen.queryByText("创建账号")).not.toBeInTheDocument();
+  await user.click(await screen.findByText("切换到 boss"));
+  await user.click(await screen.findByRole("button", { name: "boss" }));
+  await user.click(await screen.findByText("创建账号"));
+  const dialog = await screen.findByRole("dialog");
+  await user.type(within(dialog).getByLabelText("新账号"), "新人");
+  await user.type(within(dialog).getByLabelText("密码"), "typed-value");
+  await user.click(within(dialog).getByRole("button", { name: "创建账号" }));
+  expect(await screen.findByText("账号「新人」已创建")).toBeInTheDocument();
+  const [, init] = fetchMock.mock.calls.find(([url]) => String(url) === "/api/users")!;
+  expect((init?.headers as Record<string, string>)["x-user-token"]).toBe("s-boss");
+  expect(readUserName()).toBe("boss");
+  expect(JSON.stringify({ ...window.localStorage })).not.toContain("typed-value");
 });
 
 test("没有登录的账号时打开平台先看到登录页；登录后进平台，会话和名字记 1 年", async () => {

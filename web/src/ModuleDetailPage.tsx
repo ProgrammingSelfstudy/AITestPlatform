@@ -858,7 +858,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
       </div>
       <div className="mod-token-note">
         <IdentityHint userName={userName} expiresAt={nameExpiresAt} nameProblem={actionError} onForget={forgetName}
-          onCreated={setUserName} onLogin={() => setActionError(null)} />{" "}
+          onLogin={() => setActionError(null)} />{" "}
         数据大家都能看；批准或拒绝用例只有发起这个模块生成请求的人能做。
       </div>
     </div>

@@ -317,7 +317,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode }: { 
               name="userName" label="我是谁" extra={<span>填你登录账号的名字，任务记在你名下。<IdentityHint
                 userName={userName} expiresAt={userNameExpiry()} nameProblem={submitError}
                 onForget={() => { forgetUserName(); form.setFieldValue("userName", ""); setSubmitError(null); }}
-                onCreated={(n) => form.setFieldValue("userName", n)} onLogin={() => setSubmitError(null)} /></span>}
+                onLogin={() => setSubmitError(null)} /></span>}
               rules={[{ required: true, whitespace: true, message: "请填「我是谁」（你的名字）" }]}
             >
               <Input autoComplete="off" maxLength={40} onChange={() => {

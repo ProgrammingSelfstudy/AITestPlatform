@@ -81,7 +81,7 @@ export default function GroupChat({ moduleId }: { moduleId?: string }) {
       <div className="grp-who">
         <label htmlFor="grp-name">我是谁</label>
         <Input id="grp-name" aria-label="我是谁" autoComplete="off" allowClear maxLength={40} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder="你登录账号的名字" />
-        <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={null} onForget={forget} onCreated={setUserName} onLogin={() => { setError(null); reload(); }} />
+        <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={null} onForget={forget} onLogin={() => { setError(null); reload(); }} />
       </div>
 
       {loadError && <Alert type="error" showIcon title="无法读取群聊" description={loadError} />}

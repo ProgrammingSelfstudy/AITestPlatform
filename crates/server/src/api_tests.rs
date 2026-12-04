@@ -2335,23 +2335,34 @@ fn 局域网模式下origin同样只认私有网段ip() {
 
 
 #[tokio::test]
-async fn 页面创建名字_要密码_重名拒绝_库里只存哈希() {
+async fn 管理员在页面建账号_别人建不了_重名拒绝_库里只存哈希() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
     let create = |name: &str, password: &str| json!({"name": name, "password": password}).to_string();
 
-    // 创建不需要复核口令
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, create("小明", "secret-123")).await;
+    // 没登录、登录的是普通账号：不能建账号
+    crate::test_support::login_as(state.pool(), "root").await;
+    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
+    crate::test_support::login_as(state.pool(), "normal").await;
+    let mut normal = WRITE_HEADERS.to_vec();
+    normal.push(("x-user-name", "normal"));
+    for headers in [WRITE_HEADERS.to_vec(), normal] {
+        let (status, _, _) = request(&app, Method::POST, "/api/users", &headers, create("小明", "secret-123")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let mut admin = WRITE_HEADERS.to_vec();
+    admin.push(("x-user-name", "root"));
+    let (status, _, _) = request(&app, Method::POST, "/api/users", &admin, create("小明", "secret-123")).await;
     assert_eq!(status, StatusCode::CREATED);
     let stored: String = sqlx::query_scalar("select password_hash from users where name = '小明'").fetch_one(state.pool()).await.unwrap();
     assert!(stored.starts_with("$argon2") && !stored.contains("secret-123"));
 
     // 重名 409；名字或密码不合格 400；GET 能列出名字
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, create("小明", "another-123")).await;
+    let (status, _, _) = request(&app, Method::POST, "/api/users", &admin, create("小明", "another-123")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     for (n, p) in [("", "secret-123"), ("带\n换行", "secret-123"), ("小红", "123")] {
-        let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, create(n, p)).await;
+        let (status, _, _) = request(&app, Method::POST, "/api/users", &admin, create(n, p)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{n:?}/{p:?}");
     }
     let (status, _, body) = request(&app, Method::GET, "/api/users", &[], "").await;
@@ -2361,6 +2372,24 @@ async fn 页面创建名字_要密码_重名拒绝_库里只存哈希() {
 
 async fn post_credentials(app: &Router, path: &str, name: &str, password: &str) -> (StatusCode, HeaderMap, Bytes) {
     request(app, Method::POST, path, &WRITE_HEADERS, json!({ "name": name, "password": password }).to_string()).await
+}
+
+#[tokio::test]
+async fn 命令行建的第一个管理员能在页面建账号() {
+    let temp = TempPaths::with_config();
+    let state = test_state(config()).await;
+    let app = temp.app(state.clone());
+    let password = Uuid::new_v4().to_string();
+    assert!(users::create_admin(state.pool(), "root", &password).await.unwrap());
+    assert!(!users::create_admin(state.pool(), "root", &password).await.unwrap(), "重名不覆盖");
+    let token = login_token(&app, "root", &password).await;
+    let body = json!({ "name": "新人", "password": password }).to_string();
+    assert_eq!(request(&app, Method::POST, "/api/users", &session_headers("root", Some(&token)), body).await.0, StatusCode::CREATED);
+}
+
+/// 直接登记一个设了密码的账号（页面接口只有管理员能用）
+async fn register(state: &AppState, name: &str, password: &str) {
+    assert!(matches!(users::register_with_password(state.pool(), name, password).await.unwrap(), users::Register::Created));
 }
 
 async fn login_token(app: &Router, name: &str, password: &str) -> String {
@@ -2385,7 +2414,7 @@ async fn 页面名字登录_失败提示一致_会话只存摘要且有效一年
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     let wrong = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", "测试用户", &password).await.0, StatusCode::CREATED);
+    register(&state, "测试用户", &password).await;
     sqlx::query("insert into users (name) values ('节点用户')").execute(state.pool()).await.unwrap();
 
     for (name, attempted) in [("不存在", &password), ("节点用户", &password), ("测试用户", &wrong)] {
@@ -2419,7 +2448,7 @@ async fn 登录失败按名字累计_五次后锁定_别的名字不受影响() 
     let password = Uuid::new_v4().to_string();
     let wrong = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     for name in ["root", " root ", "root", " root ", "root"] {
         assert_eq!(post_credentials(&app, "/api/login", name, &wrong).await.0, StatusCode::FORBIDDEN);
@@ -2440,7 +2469,7 @@ async fn 浏览器发起人_要用设了密码并登录着的账号_公开查看
     sqlx::query("insert into users (name) values ('node-user')").execute(state.pool()).await.unwrap();
     let password = Uuid::new_v4().to_string();
     for name in ["测试用户", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     let token = login_token(&app, "测试用户", &password).await;
     let other_token = login_token(&app, "other", &password).await;
@@ -2483,7 +2512,7 @@ async fn 会话注销和过期后都不能再用() {
     let app = temp.app(state.clone());
     let name = "browser-user";
     let password = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+    register(&state, name, &password).await;
     let token = login_token(&app, name, &password).await;
     let another = login_token(&app, name, &password).await;
     let signed_in = session_headers(name, Some(&token));
@@ -2577,7 +2606,7 @@ async fn 参数配置_只有登录的管理员能改_值里不能有密码或密
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
@@ -2655,7 +2684,7 @@ async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
@@ -2806,7 +2835,7 @@ async fn 参数配置_导入导出_整体校验_跳过或覆盖() {
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
@@ -2880,7 +2909,7 @@ async fn 参数配置_节点运行参数读配置_已知配置写入时就限制
     let app = temp.app(state.clone());
     let pool = state.pool();
     let password = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", "root", &password).await.0, StatusCode::CREATED);
+    register(&state, "root", &password).await;
     sqlx::query("update users set is_admin = true where name = 'root'").execute(pool).await.unwrap();
     let token = login_token(&app, "root", &password).await;
 
@@ -2931,7 +2960,7 @@ async fn 参数配置_流程模板的值要是岗位到角色名的_json() {
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", "root", &password).await.0, StatusCode::CREATED);
+    register(&state, "root", &password).await;
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let token = login_token(&app, "root", &password).await;
     let post = |path: &'static str, body: Value| {
@@ -3188,7 +3217,7 @@ async fn openai角色_只有管理员能改_到上限不调用_按人记账_任�
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
@@ -3346,7 +3375,7 @@ async fn 模块群接口_只有建群人能操作_消息带密钥不保存_查�
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["owner", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     let (owner, other) = (login_token(&app, "owner", &password).await, login_token(&app, "other", &password).await);
     let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('g') returning id").fetch_one(state.pool()).await.unwrap();
@@ -3398,7 +3427,7 @@ async fn 飞书机器人_只有管理员能配_只写进本机文件_任何响�
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);

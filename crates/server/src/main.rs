@@ -121,6 +121,49 @@ async fn create_task(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `server create-admin --name <名字>`：在服务器上建一个管理员账号（页面建账号要先有管理员）。
+/// 密码从标准输入读一行，终端里输入时不回显；不接受命令行参数传密码，免得进命令历史。
+async fn create_admin(args: &[String]) -> anyhow::Result<()> {
+    let name = match args {
+        [flag, name] if flag == "--name" => server::users::clean_name(name).context("名字要 1 到 40 个字，不能有换行等控制字符")?,
+        _ => bail!("用法：server create-admin --name <名字>"),
+    };
+    let database_url = std::env::var("DATABASE_URL").context("请设置 DATABASE_URL")?;
+    let pool = PgPoolOptions::new().max_connections(2).connect(&database_url).await.context("连接数据库失败")?;
+    server::migrate(&pool).await.context("跑迁移失败")?;
+    let password = read_password()?;
+    let (min, max) = (server::users::MIN_PASSWORD_CHARS, server::users::MAX_PASSWORD_CHARS);
+    if !(min..=max).contains(&password.chars().count()) {
+        bail!("密码要 {min} 到 {max} 个字符");
+    }
+    if !server::users::create_admin(&pool, &name, &password).await? {
+        bail!("「{name}」已经有人用了，换一个名字");
+    }
+    println!("管理员账号「{name}」已创建");
+    Ok(())
+}
+
+fn read_password() -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    let echo = |flag: &str| std::process::Command::new("stty").arg(flag).status().is_ok_and(|s| s.success());
+    if terminal {
+        eprint!("密码：");
+        if !echo("-echo") {
+            bail!("关不掉终端回显，没有读密码");
+        }
+    }
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    if terminal {
+        echo("echo");
+        eprintln!();
+    }
+    read.context("读密码失败")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
 /// `server create-user --name <名字>`：创建用户并打印个人令牌（只显示这一次，库里只存摘要）。
 /// 用户把令牌填到节点的 `NODE_USER_TOKEN` 和前端发起任务的表单里。
 async fn create_user(args: &[String]) -> anyhow::Result<()> {
@@ -205,6 +248,10 @@ async fn main() -> anyhow::Result<()> {
 
     if args.first().map(String::as_str) == Some("create-task") {
         return create_task(&args[1..]).await;
+    }
+
+    if args.first().map(String::as_str) == Some("create-admin") {
+        return create_admin(&args[1..]).await;
     }
 
     if args.first().map(String::as_str) == Some("create-user") {

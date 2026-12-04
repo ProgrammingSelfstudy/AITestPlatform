@@ -139,7 +139,7 @@ export default function AdminChat({ moduleId }: { moduleId?: string }) {
         <label htmlFor="adm-name">我是谁</label>
         <Input id="adm-name" aria-label="我是谁" autoComplete="off" allowClear maxLength={40} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder="你登录账号的名字" />
         <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={loadError} onForget={forget}
-          onCreated={setUserName} onLogin={() => { setError(null); reload(); }} className="adm-who-hint" />
+          onLogin={() => { setError(null); reload(); }} className="adm-who-hint" />
       </div>
 
       {!trimmedName && <Alert type="info" showIcon title="先填「我是谁」" description="对话是各人自己的；回答由节点上的「管理员」角色生成。要先由管理员在「角色与模型」页配好并检测通过。" />}

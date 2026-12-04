@@ -1150,7 +1150,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               <RequiredLabel text="我是谁" />
               <IdentityHint className="mod-field-meta" userName={userName} expiresAt={nameExpiresAt}
                 nameProblem={submitError === NEED_LOGIN_MESSAGE ? submitError : rolesLoaded ? rolesState.data?.name_problem : null}
-                onForget={forgetName} onCreated={setUserName}
+                onForget={forgetName}
                 onLogin={() => { setSubmitError(null); setRolesRefreshSeq((n) => n + 1); }} />
             </div>
             <Input

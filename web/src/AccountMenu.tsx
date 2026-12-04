@@ -1,10 +1,12 @@
 import { Alert, Button, Dropdown, Modal } from "antd";
 import type { MenuProps } from "antd";
 import { useEffect, useState } from "react";
-import { logoutUser } from "./api";
+import { fetchConfigTypes, logoutUser } from "./api";
+import CreateAccountForm from "./CreateAccountForm";
 import LoginForm from "./LoginForm";
 import { forgetUserName, IDENTITY_EVENT, readUserName, readUserToken, rememberUserName, sessionNames } from "./identity";
 
+const CREATE = "create-account";
 const OTHER = "login-other";
 const LOGOUT = "logout";
 
@@ -21,6 +23,19 @@ export default function AccountMenu({ onChange }: { onChange: () => void }) {
   const [state, setState] = useState(read);
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  // 打开菜单时问一次服务端当前账号是不是管理员；记下是替谁问的，换账号后不沿用
+  const [adminName, setAdminName] = useState("");
+  const isAdmin = state.loggedIn && adminName === state.name;
+
+  function checkAdmin(visible: boolean) {
+    if (!visible || !state.loggedIn) return;
+    const name = state.name;
+    fetchConfigTypes({ page: 1, pageSize: 1 }, name)
+      .then((page) => setAdminName(page.can_write ? name : ""))
+      .catch(() => setAdminName(""));
+  }
 
   useEffect(() => {
     // 页面里读会话时会顺手清过期记录并广播，推迟一拍再读，避免在渲染途中改状态
@@ -51,10 +66,12 @@ export default function AccountMenu({ onChange }: { onChange: () => void }) {
   const items: MenuProps["items"] = [
     ...state.others.map((name) => ({ key: `use:${name}`, label: `切换到 ${name}` })),
     { key: OTHER, label: "登录其他账号" },
+    ...(isAdmin ? [{ key: CREATE, label: "创建账号" }] : []),
     ...(state.loggedIn ? [{ key: LOGOUT, label: "退出登录" }] : []),
   ];
   const onClick: MenuProps["onClick"] = ({ key }) => {
     if (key === OTHER) setOpen(true);
+    else if (key === CREATE) setCreating(true);
     else if (key === LOGOUT) void logout();
     else use(key.slice("use:".length));
   };
@@ -62,13 +79,17 @@ export default function AccountMenu({ onChange }: { onChange: () => void }) {
   return (
     <>
       {state.loggedIn || state.others.length > 0 ? (
-        <Dropdown menu={{ items, onClick }} trigger={["click"]}>
+        <Dropdown menu={{ items, onClick }} trigger={["click"]} onOpenChange={checkAdmin}>
           <Button>{state.loggedIn ? state.name : "未登录"}</Button>
         </Dropdown>
       ) : (
         <Button type="primary" onClick={() => setOpen(true)}>登录</Button>
       )}
       {error && <Alert type="error" showIcon closable onClose={() => setError(null)} title={error} />}
+      {notice && <Alert type="success" showIcon closable onClose={() => setNotice(null)} title={notice} />}
+      <Modal title="创建账号" open={creating} onCancel={() => setCreating(false)} footer={null} destroyOnHidden>
+        <CreateAccountForm admin={state.name} onDone={(name) => { setCreating(false); setNotice(`账号「${name}」已创建`); }} />
+      </Modal>
       <Modal title="账号登录" open={open} onCancel={() => setOpen(false)} footer={null} destroyOnHidden>
         <LoginForm onDone={(name) => { setOpen(false); use(name); }} />
       </Modal>

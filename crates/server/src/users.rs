@@ -124,6 +124,15 @@ pub(crate) async fn end_session(pool: &PgPool, headers: &HeaderMap) -> Result<()
     Ok(())
 }
 
+/// 建一个设了密码的管理员账号；名字已被占返回 `false`。只给服务器上的命令行用。
+pub async fn create_admin(pool: &PgPool, name: &str, password: &str) -> anyhow::Result<bool> {
+    if !matches!(register_with_password(pool, name, password).await?, Register::Created) {
+        return Ok(false);
+    }
+    sqlx::query("update users set is_admin = true where name = $1").bind(name).execute(pool).await?;
+    Ok(true)
+}
+
 /// 这个用户设了密码没有。花额度、占手机的操作只认设了密码并登录着的账号。
 pub(crate) async fn has_password(pool: &PgPool, user: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("select password_hash is not null from users where id = $1").bind(user).fetch_one(pool).await
