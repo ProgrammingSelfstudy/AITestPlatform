@@ -17,7 +17,7 @@ pub mod walkthrough;
 mod engine_tests;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// 岗位的中文名（给模型和页面看）。
 pub fn post_label(post: &str) -> &'static str {

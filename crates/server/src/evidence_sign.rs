@@ -52,8 +52,15 @@ impl Signer {
     }
 }
 
-fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
-    // 密钥固定为 32 字节，按 HMAC 规则补零至 SHA-256 的 64 字节分组。
+pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    // 按 HMAC 规则：超过 SHA-256 分组（64 字节）的密钥先做一次摘要，不足的补零。
+    let hashed: [u8; 32];
+    let key = if key.len() > 64 {
+        hashed = Sha256::digest(key).into();
+        &hashed[..]
+    } else {
+        key
+    };
     let mut ipad = [0x36_u8; 64];
     let mut opad = [0x5c_u8; 64];
     for (index, byte) in key.iter().enumerate() {

@@ -1243,3 +1243,6 @@ export async function postGroupMessage(group: string, text: string, mentions: st
 export async function answerGroupAction(group: string, action: string, text: string, userName: string): Promise<void> {
   await post(`${groupPath(group)}/actions/${encodeURIComponent(action)}/answer`, { text }, "", userHeaders(userName));
 }
+
+/** 钉钉同步开没开（只在服务器本机配置，接口不返回地址和密钥） */
+export const fetchDingtalk = (signal?: AbortSignal) => get<{ configured: boolean; problem: string | null; mirror_all: boolean; recent_error: string | null }>("/api/dingtalk", signal);

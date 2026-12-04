@@ -7,6 +7,7 @@ pub mod accounts;
 mod admin;
 mod api;
 pub mod cases;
+pub mod dingtalk;
 pub mod groups;
 mod configs;
 mod evidence_sign;
