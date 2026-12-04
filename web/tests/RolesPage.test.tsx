@@ -65,7 +65,11 @@ test("没填名字也能看角色，但是只读：不能检查、不能创建�
   // 数据公开：不填名字就能看到角色
   expect((await screen.findAllByText("角色-a")).length).toBeGreaterThan(0);
   expect(fetchMock.mock.calls.some(([input, init]) => String(input).includes("/roles") && nameOf(init) !== null)).toBe(false);
-  // 「选应用」面板一进页面就能看到：四张卡片照常显示，说明只读的原因；点开也不会发检查请求
+  // 「本机应用检查」默认收起，展开后四张卡片照常显示；说明只读的原因；点开也不会发检查请求
+  expect(screen.getByRole("button", { name: "新增角色" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "删除角色-a" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "检测角色-a" })).toBeDisabled();
+  await userEvent.setup().click(screen.getByRole("button", { name: "本机应用检查" }));
   for (const name of ["Claude", "Codex", "Gemini", "DeepSeek"]) expect(screen.getByText(name)).toBeInTheDocument();
   expect(screen.getAllByText(/你现在是只读/).length).toBeGreaterThan(0);
   await userEvent.setup().click(screen.getByText("Codex").closest("button")!);
@@ -79,13 +83,10 @@ test("填的是别人的名字：能看，但不能改（节点是别人的，�
   await user.type(await screen.findByPlaceholderText(/你的名字/), "路人甲");
   expect((await screen.findAllByText("角色-a")).length).toBeGreaterThan(0);
   expect((await screen.findAllByText(/这是别人的节点/)).length).toBeGreaterThan(0);
-  // 编辑区默认收起：点角色卡展开
-  expect(screen.queryByRole("button", { name: /检\s*测/ })).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: /角色-a/ }));
-  expect(screen.getByRole("button", { name: /检\s*测/ })).toBeDisabled();
-  // 再点同一张卡：收起
-  await user.click(screen.getByRole("button", { name: /角色-a/ }));
-  expect(screen.queryByRole("button", { name: /检\s*测/ })).not.toBeInTheDocument();
+  // 编辑抽屉默认不开：点名称打开，里面的按钮不能用
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "角色-a" }));
+  expect(within(await screen.findByRole("dialog")).getByRole("button", { name: /^检\s*测$/ })).toBeDisabled();
 });
 
 test("服务端提示先登录时可输入密码，登录后刷新权限，清除时注销", async () => {
@@ -110,10 +111,10 @@ test("服务端提示先登录时可输入密码，登录后刷新权限，清�
 
   const user = await openPage();
   expect((await screen.findAllByText("角色-a")).length).toBeGreaterThan(0);
-  await user.click(screen.getByRole("button", { name: /角色-a/ }));
-  expect(screen.getByRole("button", { name: /检\s*测/ })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "检测角色-a" })).toBeDisabled();
   await user.click(await screen.findByRole("button", { name: "登录" }));
-  const dialog = within(await screen.findByRole("dialog", { name: "登录" }));
+  // 测试环境里 antd 的 id 都是 test-id，和编辑抽屉撞了，按密码框找弹窗
+  const dialog = within((await screen.findByLabelText("密码")).closest<HTMLElement>('[role="dialog"]')!);
   expect(dialog.getByText(`名字 ${OWNER}`)).toBeInTheDocument();
   const input = dialog.getByLabelText("密码");
   const login = dialog.getByRole("button", { name: /^登\s*录$/ });
@@ -124,7 +125,7 @@ test("服务端提示先登录时可输入密码，登录后刷新权限，清�
 
   await user.type(input, password);
   await user.click(login);
-  await waitFor(() => expect(screen.getByRole("button", { name: /检\s*测/ })).toBeEnabled());
+  await waitFor(() => expect(screen.getByRole("button", { name: "检测角色-a" })).toBeEnabled());
   expect(readUserToken(OWNER) === token).toBe(true);
   await user.click(screen.getByRole("button", { name: "清除" }));
   expect(readUserToken(OWNER)).toBe("");
@@ -195,6 +196,7 @@ test("可以连续新建多个角色，每个都显示在列表里（比如执�
   const add = await screen.findByRole("button", { name: /新增角色/ });
   await waitFor(() => expect(add).toBeEnabled());
   await user.click(add);
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: /close|关闭/i }));
   await user.click(add);
   // 两个新建草稿都在列表里，而且按钮不会变成「继续编辑」把第二次点击吞掉
   expect(await screen.findAllByText("新建未保存")).toHaveLength(2);
@@ -230,7 +232,7 @@ function serveWithModels(roles: RoleView[]) {
 test("模型名是下拉：选项来自本机检测到的模型，选中带推理档位的模型会自动填档位", { timeout: 20000 }, async () => {
   serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
   const user = await openPage();
-  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  await user.click(await screen.findByRole("button", { name: "角色-a" }));
   const box = await screen.findByRole("combobox", { name: "模型名称" });
   await user.clear(box);
   await user.click(box);
@@ -252,7 +254,7 @@ test("角色用的来源在节点上还没检查过，页面自动触发一次�
 test("执行员也能选 Gemini（agy）作来源", { timeout: 20000 }, async () => {
   serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
   const user = await openPage();
-  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  await user.click(await screen.findByRole("button", { name: "角色-a" }));
   await user.click(await screen.findByRole("combobox", { name: /模型来源/ }));
   // antd 的下拉是虚拟列表，role=option 只有前几项；真正可见的选项用文字找
   const geminiTexts = await screen.findAllByText(/Gemini（agy/);
@@ -265,7 +267,7 @@ test("执行员也能选 Gemini（agy）作来源", { timeout: 20000 }, async ()
 test("默认模型下拉也列出本机检测到的模型：选一个还没在列表里的，自动加进模型列表", { timeout: 20000 }, async () => {
   serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
   const user = await openPage();
-  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  await user.click(await screen.findByRole("button", { name: "角色-a" }));
   const box = await screen.findByRole("combobox", { name: "默认模型" });
   await user.click(box);
   // 角色列表里只有 m，检测到的两个也在下拉里
@@ -280,11 +282,26 @@ test("默认模型下拉也列出本机检测到的模型：选一个还没在�
 test("一键加入本机检测到的全部模型", { timeout: 20000 }, async () => {
   serveWithModels([role("a", "executor", "codex_exec", "ok", null)]);
   const user = await openPage();
-  await user.click(await screen.findByRole("button", { name: /^角色-a/ }));
+  await user.click(await screen.findByRole("button", { name: "角色-a" }));
   await user.click(await screen.findByRole("button", { name: /加入本机检测到的全部模型（2 个）/ }));
   await waitFor(() => expect(screen.getAllByRole("combobox", { name: "模型名称" })).toHaveLength(3));
   const names = screen.getAllByRole("combobox", { name: "模型名称" }).map((el) => (el as HTMLInputElement).value);
   expect(names).toEqual(["m", "gpt-6.2-sol", "gpt-6.2-astra"]);
   // 全加进来后按钮消失
   expect(screen.queryByRole("button", { name: /加入本机检测到的全部模型/ })).toBeNull();
+});
+
+test("表格里勾一行，用工具栏删除要二次确认，提交的是剩下的角色", async () => {
+  rememberReviewToken("synthetic-review-token-012345");
+  serve([role("a", "executor", "codex_exec", "ok", null), role("b", "judge", "claude_cli", "ok", null)]);
+  const user = await openPage();
+  await waitFor(() => expect(screen.getByRole("button", { name: "删除角色-a" })).toBeEnabled());
+  expect(screen.getByRole("button", { name: /^删\s*除$/ })).toBeDisabled();
+  await user.click(screen.getAllByRole("radio")[0]);
+  await user.click(screen.getByRole("button", { name: /^删\s*除$/ }));
+  await user.click(await screen.findByRole("button", { name: "确认删除" }));
+  await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => init?.method === "POST" && String(input) === `/api/nodes/${NODE}/roles`)).toBe(true));
+  const [, init] = fetchMock.mock.calls.find(([input, i]) => i?.method === "POST" && String(input) === `/api/nodes/${NODE}/roles`)!;
+  expect(String(init?.body)).toContain("角色-b");
+  expect(String(init?.body)).not.toContain("角色-a");
 });

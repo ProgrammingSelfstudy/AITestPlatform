@@ -28,13 +28,14 @@ function readRoute(): Route {
   if (!hash || hash === "#/nodes") return { page: "nodes" };
   if (hash === "#/tasks") return { page: "tasks" };
   if (hash === "#/scripts") return { page: "scripts" };
-  if (hash === "#/roles") return { page: "roles" };
   if (hash === "#/modules") return { page: "modules" };
   if (hash === "#/recorder") return { page: "recorder" };
   if (hash === "#/recorded") return { page: "recorded" };
   if (hash === "#/configs") return { page: "configs" };
   if (hash === "#/configs/accounts") return { page: "accounts" };
   if (hash === "#/configs/feishu") return { page: "feishu" };
+  // 「#/roles」是挪进参数配置之前的地址，留着让旧书签能用
+  if (hash === "#/configs/roles" || hash === "#/roles") return { page: "roles" };
   // 某个身份下的账号；「none」= 没选身份的账号
   const identityMatch = /^#\/configs\/accounts\/([A-Za-z0-9_-]+)$/.exec(hash);
   if (identityMatch) return { page: "account_identity", id: identityMatch[1] };
@@ -162,12 +163,11 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
   }, []);
   const nodes = route.page === "nodes";
   const scripts = route.page === "scripts";
-  const roles = route.page === "roles";
   const modules = route.page === "modules" || route.page === "module";
-  const configs = ["configs", "config", "accounts", "account_identity", "feishu"].includes(route.page);
+  const configs = ["configs", "config", "accounts", "account_identity", "feishu", "roles"].includes(route.page);
   const recorder = route.page === "recorder";
   const recorded = route.page === "recorded";
-  const tasks = !nodes && !scripts && !roles && !modules && !configs && !recorder && !recorded && route.page !== "missing";
+  const tasks = !nodes && !scripts && !modules && !configs && !recorder && !recorded && route.page !== "missing";
 
   if (loginRequired) return <LoginPage onDone={() => { setLoginRequired(false); setIdentityVersion((v) => v + 1); }} />;
 
@@ -225,13 +225,6 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
                 <polygon points="6 4 20 12 6 20 6 4" />
               </svg>
               <span>录制用例</span>
-            </a>
-            <a href="#/roles" aria-current={roles ? "page" : undefined}>
-              <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                <circle cx="12" cy="8" r="4" />
-                <path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1" />
-              </svg>
-              <span>角色与模型</span>
             </a>
             <a href="#/configs" aria-current={configs ? "page" : undefined}>
               <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -294,7 +287,16 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
           {route.page === "scripts" && <ScriptsPage />}
           {route.page === "recorder" && <RecorderPage />}
           {route.page === "recorded" && <RecordedCasesPage />}
-          {route.page === "roles" && <RolesPage />}
+          {route.page === "roles" && (
+            <>
+              <nav className="config-crumb" aria-label="配置层级">
+                <a href="#/configs">参数配置</a>
+                <span className="breadcrumb-sep" aria-hidden="true">/</span>
+                <strong>角色与模型（roles）</strong>
+              </nav>
+              <RolesPage />
+            </>
+          )}
           {route.page === "modules" && <ModulesPage />}
           {route.page === "configs" && <ConfigsPage />}
           {route.page === "accounts" && <AccountsPage />}

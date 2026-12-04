@@ -9,6 +9,9 @@ import { useUnsavedWarning } from "./unsavedWarning";
 
 export const NEED_ADMIN_HINT = "只有管理员能改：点右上角登录管理员账号";
 
+/** 内置入口：点进单独的设置页，不能改删 */
+const BUILTIN = ["feishu", "roles"];
+
 export function StatusTag({ status }: { status: ConfigStatus }) {
   return status === "normal" ? <Tag color="success">正常</Tag> : <Tag>停用</Tag>;
 }
@@ -131,14 +134,15 @@ export default function ConfigsPage() {
       dataIndex: "code",
       render: (code: string) => <a className="mono" href={`#/configs/${encodeURIComponent(code)}`}>{code}</a>,
     },
-    { title: "配置项数", dataIndex: "item_count", width: 100 },
+    // 角色在各节点本机，服务端没有统一的条数
+    { title: "配置项数", dataIndex: "item_count", width: 100, render: (count: number, row) => (row.code === "roles" ? "—" : count) },
     { title: "备注信息", dataIndex: "remark", ellipsis: true },
     { title: "状态", dataIndex: "status", width: 90, render: (status: ConfigStatus) => <StatusTag status={status} /> },
     { title: "更新时间", dataIndex: "updated_at", width: 180, render: (value: string) => formatDate(value) },
     {
       title: "操作",
       width: 150,
-      render: (_: unknown, row) => row.code === "feishu" ? <a href="#/configs/feishu">进入配置</a> : (
+      render: (_: unknown, row) => BUILTIN.includes(row.code) ? <a href={`#/configs/${row.code}`}>进入配置</a> : (
         <Tooltip title={canWrite ? undefined : NEED_ADMIN_HINT}>
           <span>
             <Button type="link" size="small" disabled={!canWrite} onClick={() => setDrawer({ open: true, editing: row })}>修改</Button>

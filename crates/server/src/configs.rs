@@ -746,7 +746,7 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
         ("group_roster", code) => return check_roster(code, value),
-        (FEISHU, _) => return builtin_entry(FEISHU),
+        (code @ (FEISHU | ROLES), _) => return builtin_entry(code),
         _ => return Ok(()),
     };
     match value.trim().parse::<u32>() {
@@ -755,14 +755,17 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
     }
 }
 
-/// 「飞书推送」只是进飞书设置页的入口：不能改、不能删，也没有配置项。
+/// 内置入口：只是进单独设置页的链接，不能改、不能删，也没有配置项。
 const FEISHU: &str = "feishu";
+const ROLES: &str = "roles";
 
 fn builtin_entry(code: &str) -> Result<(), ApiError> {
-    if code == FEISHU {
-        return Err((StatusCode::CONFLICT, "「飞书推送」是内置入口，点编码进去配置机器人".to_string()));
-    }
-    Ok(())
+    let name = match code {
+        FEISHU => "飞书推送",
+        ROLES => "角色与模型",
+        _ => return Ok(()),
+    };
+    Err((StatusCode::CONFLICT, format!("「{name}」是内置入口，点编码进去配置")))
 }
 
 /// 群编制模板：编码是岗位（同岗位第二个加 `_数字`），值是职责。

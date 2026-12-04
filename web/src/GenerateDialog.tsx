@@ -1255,7 +1255,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
             {rolesLoaded && !nodeRolesOffline && writerRoles.length === 0 && (
               <div className="mod-field-error">
                 该节点还没有配置「测试用例」岗位角色。
-                <a className="mod-link" href="#/roles" onClick={onClose}>
+                <a className="mod-link" href="#/configs/roles" onClick={onClose}>
                   前往「角色与模型」配置
                 </a>
               </div>
@@ -1303,7 +1303,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
             {rolesLoaded && !nodeRolesOffline && judgeRoles.length === 0 && (
               <div className="mod-field-error">
                 该节点还没有配置「判定员」岗位角色。
-                <a className="mod-link" href="#/roles" onClick={onClose}>
+                <a className="mod-link" href="#/configs/roles" onClick={onClose}>
                   前往「角色与模型」配置
                 </a>
               </div>

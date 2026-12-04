@@ -158,3 +158,11 @@ test("一级列表：飞书推送是内置入口，编码进单独页面，不�
   expect(screen.getByRole("link", { name: "进入配置" })).toHaveAttribute("href", "#/configs/feishu");
   expect(screen.queryByRole("button", { name: /删\s?除/ })).not.toBeInTheDocument();
 });
+
+test("一级列表：角色与模型是内置入口，不显示配置项数", async () => {
+  fetchMock.mockImplementation(async () => Response.json(page([type({ id: 10, name: "角色与模型", code: "roles", item_count: 0 })], true)));
+  render(<ConfigsPage />);
+  expect(await screen.findByRole("link", { name: "进入配置" })).toHaveAttribute("href", "#/configs/roles");
+  expect(screen.getByText("—")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /删\s?除/ })).not.toBeInTheDocument();
+});
