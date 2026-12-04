@@ -1,4 +1,4 @@
-//! 有密码的名字使用浏览器会话。节点登记的无密码名字沿用名字识别。
+//! 有密码的名字使用浏览器会话。没有密码的名字只能查看和做不花额度、不占手机的记录。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,36 +25,9 @@ pub async fn create_user(pool: &PgPool, name: &str) -> Result<String, sqlx::Erro
     Ok(token)
 }
 
-/// 凭个人令牌找用户。令牌按摘要精确匹配，摘要列有唯一索引。
-pub(crate) async fn user_by_token<'e>(db: impl sqlx::PgExecutor<'e>, token: &str) -> Result<Option<Uuid>, sqlx::Error> {
-    if token.is_empty() {
-        return Ok(None);
-    }
-    sqlx::query_scalar("select id from users where token_hash = $1").bind(secret_hash(token)).fetch_optional(db).await
-}
-
 /// 按用户名找用户（本机管理命令用）。
 pub async fn user_by_name(pool: &PgPool, name: &str) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar("select id from users where name = $1").bind(name).fetch_optional(pool).await
-}
-
-/// 节点属主检查结果。
-#[derive(Debug, PartialEq)]
-pub enum NodeOwner {
-    /// 节点不存在（交给创建任务的校验报「没有这个节点」）
-    Missing,
-    Owned,
-    /// 属于别人，或还没有属主
-    NotYours,
-}
-
-pub async fn check_node_owner(pool: &PgPool, node: Uuid, user: Uuid) -> Result<NodeOwner, sqlx::Error> {
-    let row: Option<Option<Uuid>> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_optional(pool).await?;
-    Ok(match row {
-        None => NodeOwner::Missing,
-        Some(Some(owner)) if owner == user => NodeOwner::Owned,
-        Some(_) => NodeOwner::NotYours,
-    })
 }
 
 // ---------------------------------------------------------------- 浏览器身份
@@ -88,14 +61,6 @@ fn percent_decode(text: &str) -> Option<String> {
 pub fn name_from_headers(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get("x-user-name")?.to_str().ok()?;
     clean_name(&percent_decode(raw)?)
-}
-
-/// 节点带 `NODE_USER_NAME` 连上来时登记名字，已有记录时沿用原来的身份和密码设置。
-pub(crate) async fn ensure_user<'e>(db: impl sqlx::PgExecutor<'e>, name: &str) -> Result<Uuid, sqlx::Error> {
-    sqlx::query_scalar("insert into users (name) values ($1) on conflict (name) do update set name = excluded.name returning id")
-        .bind(name)
-        .fetch_one(db)
-        .await
 }
 
 pub enum BrowserUser {
@@ -159,51 +124,36 @@ pub(crate) async fn end_session(pool: &PgPool, headers: &HeaderMap) -> Result<()
     Ok(())
 }
 
-/// 测试用：登记一个名字（集成测试在 server 之外，访问不到 `pub(crate)` 的 [`ensure_user`]）。
-#[doc(hidden)]
-pub async fn ensure_user_for_test(pool: &PgPool, name: &str) -> Result<Uuid, sqlx::Error> {
-    ensure_user(pool, name).await
+/// 这个用户设了密码没有。花额度、占手机的操作只认设了密码并登录着的账号。
+pub(crate) async fn has_password(pool: &PgPool, user: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select password_hash is not null from users where id = $1").bind(user).fetch_one(pool).await
 }
 
 /// 创建名字的结果。
 pub enum Register {
     Created,
-    /// 名字已经有人登记（节点启动登记的或别人创建的）
+    /// 名字已经有人登记
     Taken,
-    /// 要认领的节点不存在，或已经有主人了（不能抢别人的节点）
-    NodeUnavailable,
 }
 
 pub const MIN_PASSWORD_CHARS: usize = 6;
 pub const MAX_PASSWORD_CHARS: usize = 128;
 
 /// 页面上创建名字：名字合格、密码长度合格，名字没被占才登记，密码只存 argon2 哈希。
-/// `claim_node`：顺便认领一个还没有主人的节点（同一个事务：认领不成，名字也不创建）。
-pub async fn register_with_password(pool: &PgPool, name: &str, password: &str, claim_node: Option<Uuid>) -> anyhow::Result<Register> {
+pub async fn register_with_password(pool: &PgPool, name: &str, password: &str) -> anyhow::Result<Register> {
     let password = password.to_string();
     // argon2 吃 CPU，放到阻塞线程里算，别卡住异步运行时
     let hash = tokio::task::spawn_blocking(move || Argon2::default().hash_password(password.as_bytes()).map(|h| h.to_string()))
         .await?
         .map_err(|e| anyhow::anyhow!("计算密码哈希失败：{e}"))?;
-    let mut tx = pool.begin().await?;
     let user: Option<Uuid> = sqlx::query_scalar("insert into users (name, password_hash) values ($1, $2) on conflict (name) do nothing returning id")
         .bind(name)
         .bind(hash)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(pool)
         .await?;
-    let Some(user) = user else { return Ok(Register::Taken) };
-    if let Some(node) = claim_node {
-        // 只认领「存在且没有主人」的节点；条件写在 update 里，两个人同时认领也只有一个成功
-        let claimed = sqlx::query("update nodes set owner_user_id = $1 where id = $2 and owner_user_id is null")
-            .bind(user)
-            .bind(node)
-            .execute(&mut *tx)
-            .await?;
-        if claimed.rows_affected() != 1 {
-            return Ok(Register::NodeUnavailable); // 事务随之回滚，名字不会被创建
-        }
+    if user.is_none() {
+        return Ok(Register::Taken);
     }
-    tx.commit().await?;
     Ok(Register::Created)
 }
 
@@ -293,7 +243,8 @@ pub async fn list_names(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar("select name from users order by name").fetch_all(pool).await
 }
 
-pub const NEED_NAME_MESSAGE: &str = "先在页面顶部填「我是谁」（你的名字，和你启动节点时设的 NODE_USER_NAME 一致）";
+pub const NEED_NAME_MESSAGE: &str = "先在右上角登录账号";
+pub const NEED_PASSWORD_MESSAGE: &str = "这个名字没有设密码，不能做会花额度或占手机的操作：请在右上角登录一个设了密码的账号";
 pub(crate) const NEED_LOGIN_MESSAGE: &str = "这个名字设了密码，请先登录";
 
 #[cfg(test)]

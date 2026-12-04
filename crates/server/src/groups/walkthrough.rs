@@ -28,9 +28,9 @@ pub struct Host {
     pub executor: RoleModel,
 }
 
-pub async fn find_host(app: &AppState, creator: Uuid) -> Result<Result<Host, String>, sqlx::Error> {
-    let owned: Vec<Uuid> = sqlx::query_scalar("select id from nodes where owner_user_id = $1 order by id").bind(creator).fetch_all(app.pool()).await?;
-    for node in owned {
+pub async fn find_host(app: &AppState) -> Result<Result<Host, String>, sqlx::Error> {
+    let nodes: Vec<Uuid> = sqlx::query_scalar("select id from nodes order by id").fetch_all(app.pool()).await?;
+    for node in nodes {
         if !app.node_connected(node).await {
             continue;
         }
@@ -42,7 +42,7 @@ pub async fn find_host(app: &AppState, creator: Uuid) -> Result<Result<Host, Str
             return Ok(Ok(Host { node, executor }));
         }
     }
-    Ok(Err("建群人没有在线且执行员角色检测通过的节点，走查没法跑".into()))
+    Ok(Err("没有在线且执行员角色检测通过的节点，走查没法跑".into()))
 }
 
 /// 群里有没有还没结束的走查。

@@ -429,14 +429,13 @@ pub(crate) struct RegressRequest {
     node_id: Uuid,
 }
 
-/// 回归只能用发起人自己的节点和手机（规则 9），所以需要确认发起人和节点属主。
-async fn require_owner(state: &ApiState, headers: &axum::http::HeaderMap, node_id: Uuid) -> Result<(), Failure> {
-    let user = require_browser_user(state, headers).await?;
-    match crate::users::check_node_owner(state.app.pool(), node_id, user).await.map_err(|e| internal(&e))? {
-        crate::users::NodeOwner::Owned => Ok(()),
-        crate::users::NodeOwner::Missing => Err(fail(StatusCode::NOT_FOUND, "没有这个节点")),
-        crate::users::NodeOwner::NotYours => Err(fail(StatusCode::FORBIDDEN, "只能使用自己的节点发起回归")),
+/// 要登录；节点要存在。
+async fn require_node_user(state: &ApiState, headers: &axum::http::HeaderMap, node_id: Uuid) -> Result<(), Failure> {
+    require_browser_user(state, headers).await?;
+    if !state.app.node_exists(node_id).await.map_err(|e| internal(&e))? {
+        return Err(fail(StatusCode::NOT_FOUND, "没有这个节点"));
     }
+    Ok(())
 }
 
 fn request_failure(error: RequestError) -> Failure {
@@ -448,10 +447,10 @@ fn request_failure(error: RequestError) -> Failure {
     }
 }
 
-/// `POST /api/scripts/{id}/regress`：在自己的节点上排一次回归。只有已获准的版本能回归；不花模型额度，但会占用节点的手机。
+/// `POST /api/scripts/{id}/regress`：在节点上排一次回归。只有已获准的版本能回归；不花模型额度，但会占用节点的手机。
 /// 请求只是排队，由节点自己领取、在自己的手机上跑，结果通过 `regressions` 接口记录。
 pub(crate) async fn request_regression(State(state): State<ApiState>, RoutePath(id): RoutePath<String>, headers: axum::http::HeaderMap, Json(body): Json<RegressRequest>) -> Result<(StatusCode, Json<serde_json::Value>), Failure> {
-    require_owner(&state, &headers, body.node_id).await?;
+    require_node_user(&state, &headers, body.node_id).await?;
     let script_id: Uuid = id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, "没有这个脚本"))?;
     let request_id = regress_requests::create(state.app.pool(), script_id, body.node_id).await.map_err(request_failure)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": request_id}))))
@@ -461,7 +460,7 @@ pub(crate) async fn request_regression(State(state): State<ApiState>, RoutePath(
 pub(crate) async fn cancel_request(State(state): State<ApiState>, RoutePath(id): RoutePath<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, Failure> {
     let id: Uuid = id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, "没有这个回归请求"))?;
     let node = regress_requests::node_of(state.app.pool(), id).await.map_err(|e| internal(&e))?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这个回归请求"))?;
-    require_owner(&state, &headers, node).await?;
+    require_node_user(&state, &headers, node).await?;
     regress_requests::cancel(state.app.pool(), id).await.map_err(request_failure)?;
     Ok(StatusCode::NO_CONTENT)
 }

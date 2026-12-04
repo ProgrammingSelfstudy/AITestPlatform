@@ -25,8 +25,6 @@ export interface NodeView {
   caps: { node_version: string; os: string; model_sources: ModelSourceCap[] };
   devices: Device[];
   last_seen: string;
-  /** 节点主人的名字（启动节点时的 NODE_USER_NAME）；没有属主为空。用来显示「这是谁的节点」 */
-  owner?: string | null;
 }
 
 export type RunStatus = "queued" | "assigned" | "running" | "judging" | "finished" | "blocked" | "cancelled" | "node_lost";
@@ -298,12 +296,12 @@ export interface NodeRoles {
   /** 节点离线时拿不到角色，页面要明确提示 */
   online: boolean;
   roles: RoleView[];
-  /** 这个节点是不是你的：没填名字为 null（只读），填了名字是 true / false。数据大家都能看，只有主人能改、能检测（花他的额度） */
+  /** 你能不能用这个节点发起任务：没填名字为 null。数据大家都能看 */
   mine: boolean | null;
   /** 名字没登记等原因，原样显示 */
   name_problem: string | null;
-  /** 节点还没有主人，当前名字可以认领 */
-  unowned?: boolean;
+  /** 能不能改角色、做检测（管理员） */
+  can_manage?: boolean;
 }
 
 /** 保存时提交的角色。api_key 只在需要新设或更换 Key 时填；不填表示保持原来的。 */
@@ -420,7 +418,7 @@ export const fetchScripts = (project: string, signal?: AbortSignal) =>
 export const fetchCases = (project: string, signal?: AbortSignal) =>
   get<CaseSummary[]>(`/api/projects/${encodeURIComponent(project)}/cases`, signal);
 
-/** `userName` 是发起人的名字（只记名字、靠自觉）。服务端据此确认所选节点是他的：数据大家都能跑，但只能用自己的节点、花自己的额度。 */
+/** `userName` 是发起人的账号名。要是设了密码并登录着的账号；任务记在这个账号名下。 */
 export async function createTask(task: NewTask, token: string, userName: string): Promise<{ task_id: string; run_ids: string[]; skipped: { code: string; reason: string }[] }> {
   const response = await post("/api/tasks", task, token, userHeaders(userName));
   return response.json();
@@ -435,7 +433,7 @@ export async function decideScript(id: string, action: "approve" | "retire" | "r
   await post(`/api/scripts/${encodeURIComponent(id)}/${action}`, { note }, token);
 }
 
-/** 在自己的节点上排一次回归：审核口令加个人令牌（和发起任务同一套），个人令牌只在本次请求中使用。 */
+/** 在节点上排一次回归：审核口令加个人令牌（和发起任务同一套），个人令牌只在本次请求中使用。 */
 export async function requestRegression(scriptId: string, nodeId: string, token: string, userName: string): Promise<void> {
   await post(`/api/scripts/${encodeURIComponent(scriptId)}/regress`, { node_id: nodeId }, token, userHeaders(userName));
 }
@@ -468,7 +466,7 @@ export function evidenceUrl(run: RunDetail, name: string): string | undefined {
   return run.file_urls[name];
 }
 
-// ---------------------------------------------------------------- 角色与模型配置（每个节点各自一份，只能操作自己的节点）
+// ---------------------------------------------------------------- 角色与模型配置（只有管理员能改）
 
 const rolesPath = (nodeId: string) => `/api/nodes/${encodeURIComponent(nodeId)}/roles`;
 /** 「我是谁」用百分号编码传名字。已登录时一并带上该名字的会话令牌。 */
@@ -495,21 +493,6 @@ export async function saveNodeRoles(nodeId: string, roles: RoleInput[], token: s
   await post(rolesPath(nodeId), { roles }, token, userHeaders(userName));
 }
 
-/** 解除节点和主人的绑定。只有主人能解除。解除后别人可以认领；节点若仍带原来的 NODE_USER_NAME 重启会再绑回去。 */
-export async function releaseNode(nodeId: string, token: string, userName: string): Promise<void> {
-  await post(`/api/nodes/${encodeURIComponent(nodeId)}/release`, {}, token, userHeaders(userName));
-}
-
-/** 认领一个没有主人的节点（要先说明你是谁；有密码的名字要先登录）。已经有主人不能抢。 */
-export async function claimNode(nodeId: string, userName: string): Promise<void> {
-  await post(`/api/nodes/${encodeURIComponent(nodeId)}/claim`, {}, "", userHeaders(userName));
-}
-
-/** 管理员强制解除：用管理员账号（名字 + 密码）验证，不要求是节点主人，也不需要复核口令。 */
-export async function forceReleaseNode(nodeId: string, name: string, password: string): Promise<void> {
-  await post(`/api/nodes/${encodeURIComponent(nodeId)}/force-release`, { name, password }, "");
-}
-
 /** 节点还没有任何角色时，用服务端模板（config/models.json）初始化，不带 Key。 */
 export async function initNodeRoles(nodeId: string, token: string, userName: string): Promise<void> {
   await post(`${rolesPath(nodeId)}/init-template`, {}, token, userHeaders(userName));
@@ -534,7 +517,7 @@ export async function resumeCasegenRequest(requestId: string, token: string, use
   await post(`/api/casegen-requests/${encodeURIComponent(requestId)}/resume`, {}, token, userHeaders(userName));
 }
 
-/** 创建任务（生成用例）：模块、需求文档、UI 链接、区域截图都必填，缺哪项服务端说哪项；只能发到自己的节点 */
+/** 创建任务（生成用例）：模块、需求文档、UI 链接、区域截图都必填，缺哪项服务端说哪项；要登录账号 */
 export async function createCasegenRequest(project: string, input: CasegenInput, token: string, userName: string): Promise<{ request_id: string; module_id: string; doc_id: string }> {
   const response = await post(`/api/projects/${encodeURIComponent(project)}/casegen-requests`, input, token, userHeaders(userName));
   return response.json();
@@ -585,7 +568,7 @@ export interface NodeApps {
   apps: AppView[];
   mine: boolean | null;
   name_problem: string | null;
-  unowned?: boolean;
+  can_manage?: boolean;
 }
 
 export async function fetchNodeApps(nodeId: string, userName: string, signal?: AbortSignal): Promise<NodeApps> {
@@ -605,8 +588,8 @@ export async function scanNodeApp(nodeId: string, source: string, userName: stri
 // ---------------------------------------------------------------- 谁在用
 
 /** 创建名字：名字没被占就登记成功；密码服务端只存哈希。不需要复核口令。 */
-export async function createUser(name: string, password: string, claimNode?: string): Promise<string> {
-  const response = await post("/api/users", { name, password, ...(claimNode ? { claim_node: claimNode } : {}) }, "");
+export async function createUser(name: string, password: string): Promise<string> {
+  const response = await post("/api/users", { name, password }, "");
   const result = await response.json().catch(() => null) as { name?: unknown } | null;
   if (typeof result?.name !== "string" || !result.name) throw new Error("创建名字的响应格式无效");
   return result.name;
@@ -674,7 +657,7 @@ export async function sendAdminMessage(message: string, token: string, userName:
   await post("/api/admin/messages", moduleId ? { message, module_id: moduleId } : { message }, token, userHeaders(userName));
 }
 
-/** 确认一条提议：服务端重新核对后用你的身份、在你的节点上执行。返回结果说明和下一步（打开预填的表单、或任务编号）。 */
+/** 确认一条提议：服务端重新核对后用你的身份在节点上执行。返回结果说明和下一步（打开预填的表单、或任务编号）。 */
 export async function confirmProposal(id: string, token: string, userName: string): Promise<{ result: string; next: { open_generate?: { module: string }; task_id?: string } | null }> {
   const response = await post(`/api/admin/proposals/${encodeURIComponent(id)}/confirm`, {}, token, userHeaders(userName));
   return response.json();
@@ -1109,7 +1092,7 @@ export async function deleteRecordedCase(id: string, token: string, userName: st
   await post(`/api/recorded-cases/${encodeURIComponent(id)}/delete`, {}, token, userHeaders(userName));
 }
 
-/** 在自己的节点上排一次试跑。服务端校验节点是发起人的（谁发起谁用自己的手机）。 */
+/** 在节点上排一次试跑，要登录账号。 */
 export async function createTrial(caseId: string, body: NewTrial, token: string, userName: string): Promise<{ id: string }> {
   const response = await post(`/api/recorded-cases/${encodeURIComponent(caseId)}/trials`, body, token, userHeaders(userName));
   return (await response.json()) as { id: string };

@@ -244,7 +244,7 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
         </div>
         <div className="sidebar-note">
           <div className="sidebar-note-title">执行隔离规则</div>
-          <div>任务只能在发起人自己的节点上执行，凭据仅在节点运行时注入。</div>
+          <div>任务都在服务器这台电脑的节点上执行，凭据仅在节点运行时注入。</div>
         </div>
       </aside>
       <div className="app-body">

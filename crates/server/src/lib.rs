@@ -32,7 +32,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use std::net::SocketAddr;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
@@ -69,8 +71,6 @@ pub struct NodeView {
     pub caps: Caps,
     pub devices: Vec<DeviceInfo>,
     pub last_seen: DateTime<Utc>,
-    /// 节点主人的名字；还没有属主（没带 NODE_USER_NAME 的节点）为空
-    pub owner: Option<String>,
 }
 
 /// 一个节点当前的连接：服务端要主动给节点发消息（派发、取消）时，往发件箱里放。
@@ -250,32 +250,14 @@ impl AppState {
             }
             Some(None) | None => Some(new_node_secret()),
         };
-        // 节点属主：带了个人令牌就必须有效；节点已有属主时必须是同一个人；还没有属主就绑定
-        // 名字优先（只记名字、靠自觉）；老节点仍可带个人令牌（令牌必须有效）
-        let presented = match (hello.user_name.as_deref(), hello.user_token.as_deref()) {
-            (Some(name), _) => {
-                let name = users::clean_name(name).ok_or(RegisterError::Unauthorized)?;
-                Some(users::ensure_user(&mut *tx, &name).await?)
-            }
-            (None, Some(token)) => Some(users::user_by_token(&mut *tx, token).await?.ok_or(RegisterError::Unauthorized)?),
-            (None, None) => None,
-        };
-        let current_owner: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node_id).fetch_optional(&mut *tx).await?.flatten();
-        let new_owner = match (current_owner, presented) {
-            (Some(owner), Some(who)) if owner != who => return Err(RegisterError::Unauthorized),
-            (None, Some(who)) => Some(who),
-            _ => None,
-        };
         sqlx::query(
-            "insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, $2, true, now(), $3, $4)
+            "insert into nodes (id, caps, online, last_seen, secret_hash) values ($1, $2, true, now(), $3)
              on conflict (id) do update set caps = excluded.caps, online = true, last_seen = now(),
-                 secret_hash = coalesce($3, nodes.secret_hash),
-                 owner_user_id = coalesce($4, nodes.owner_user_id)",
+                 secret_hash = coalesce($3, nodes.secret_hash)",
         )
         .bind(node_id)
         .bind(caps)
         .bind(issued.as_deref().map(secret_hash))
-        .bind(new_owner)
         .execute(&mut *tx)
         .await?;
         if conns.contains_key(&node_id) {
@@ -601,7 +583,7 @@ impl AppState {
             });
         }
         let mut out = Vec::new();
-        for r in sqlx::query("select n.id, n.caps, n.online, n.last_seen, u.name as owner from nodes n left join users u on u.id = n.owner_user_id order by n.id").fetch_all(&mut *tx).await? {
+        for r in sqlx::query("select n.id, n.caps, n.online, n.last_seen from nodes n order by n.id").fetch_all(&mut *tx).await? {
             let id: Uuid = r.get("id");
             let caps: serde_json::Value = r.get("caps");
             out.push(NodeView {
@@ -610,7 +592,6 @@ impl AppState {
                 caps: serde_json::from_value(caps).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
                 devices: devices.remove(&id).unwrap_or_default(),
                 last_seen: r.get("last_seen"),
-                owner: r.get("owner"),
             });
         }
         tx.commit().await?;
@@ -777,8 +758,28 @@ async fn api_case(
     }
 }
 
-async fn ws_node(ws: WebSocketUpgrade, State(st): State<AppState>) -> impl IntoResponse {
+/// 单机部署：执行节点只在起服务的这台电脑上。没有连接地址信息（测试里直接调路由）时放行。
+fn from_this_machine(extensions: &axum::http::Extensions) -> bool {
+    extensions.get::<ConnectInfo<SocketAddr>>().is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback())
+}
+
+async fn ws_node(extensions: axum::http::Extensions, ws: WebSocketUpgrade, State(st): State<AppState>) -> axum::response::Response {
+    if !from_this_machine(&extensions) {
+        tracing::warn!("拒绝了从别的电脑连来的执行节点");
+        return (StatusCode::FORBIDDEN, "执行节点只能在起服务的这台电脑上运行").into_response();
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, st))
+}
+
+#[cfg(test)]
+#[test]
+fn 只有本机地址能连节点() {
+    for (peer, ok) in [("127.0.0.1:5", true), ("[::1]:5", true), ("[::ffff:127.0.0.1]:5", true), ("192.168.1.20:5", false), ("10.0.0.3:5", false)] {
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        assert_eq!(from_this_machine(&ext), ok, "{peer}");
+    }
+    assert!(from_this_machine(&axum::http::Extensions::new()));
 }
 
 enum Recv {

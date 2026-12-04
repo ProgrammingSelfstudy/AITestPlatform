@@ -141,11 +141,11 @@ test("父页面正在保存时按钮禁用", async () => {
   expect(await screen.findByRole("button", { name: /用这些模型新增角色/ })).toBeDisabled();
 });
 
-test("只读（不是节点主人或没填名字）：能看到上次的检查结果，但不触发检查、不能创建角色", async () => {
+test("只读（不是管理员或没登录）：能看到上次的检查结果，但不触发检查、不能创建角色", async () => {
   serve([codex]);
   const user = userEvent.setup();
-  mount(() => {}, existing, false, "这是别人的节点：你能看，但只能修改和使用自己的节点");
-  expect(await screen.findByText(/这是别人的节点/)).toBeInTheDocument();
+  mount(() => {}, existing, false, "你现在是只读：只有管理员能改");
+  expect(await screen.findByText(/你现在是只读：只有管理员能改/)).toBeInTheDocument();
   expect(await screen.findByText("检测到并可用")).toBeInTheDocument();
   await user.click(screen.getByText("Codex").closest("button")!);
   // 看得到上一次的结果，但不发检查请求，也没有「重新检查」「创建角色」
@@ -153,14 +153,14 @@ test("只读（不是节点主人或没填名字）：能看到上次的检查�
   expect(scanCalls()).toHaveLength(0);
   expect(screen.queryByRole("button", { name: /重新检查/ })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /新增角色/ })).not.toBeInTheDocument();
-  expect(screen.getByText(/只有节点主人能用这些模型创建角色/)).toBeInTheDocument();
+  expect(screen.getByText(/只有管理员能用这些模型创建角色/)).toBeInTheDocument();
 });
 
-test("只读且这个节点还没检查过：说明只有节点主人能触发检查", async () => {
+test("只读且这个节点还没检查过：说明只有管理员能触发检查", async () => {
   serve([]);
   const user = userEvent.setup();
   mount(() => {}, existing, false, "你现在是只读");
   await user.click((await screen.findByText("Codex")).closest("button")!);
-  expect(await screen.findByText(/只有节点主人能触发检查/)).toBeInTheDocument();
+  expect(await screen.findByText(/只有管理员能触发检查/)).toBeInTheDocument();
   expect(scanCalls()).toHaveLength(0);
 });

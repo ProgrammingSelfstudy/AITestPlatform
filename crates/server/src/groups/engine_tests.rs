@@ -20,9 +20,9 @@ fn report(roles: &[&str], status: CheckStatus) -> protocol::RolesReport {
     serde_json::from_value(json!({ "roles": roles })).expect("角色摘要的测试数据要和协议一致")
 }
 
-/// 给建群人接一个假节点，三个 AI 成员的角色都检测通过。
+/// 接一个假节点，三个 AI 成员的角色都检测通过。
 async fn node(w: &World) -> (Uuid, UnboundedReceiver<ServerMsg>) {
-    let id: Uuid = sqlx::query_scalar("insert into nodes (id, caps, online, owner_user_id, last_seen) values (gen_random_uuid(), '{}', true, $1, now()) returning id").bind(w.user).fetch_one(w.state.pool()).await.unwrap();
+    let id: Uuid = sqlx::query_scalar("insert into nodes (id, caps, online, last_seen) values (gen_random_uuid(), '{}', true, now()) returning id").fetch_one(w.state.pool()).await.unwrap();
     let rx = w.state.connect_fake_node(id).await;
     w.state.set_roles_report_for_test(id, report(&["role-老张", "role-小王", "role-小李"], CheckStatus::Ok));
     (id, rx)
@@ -178,7 +178,7 @@ async fn 节点不在线_角色没检测通过_额度用完_断线_超时都如�
     let w = world().await;
     let pool = w.state.pool();
     say(pool, w.group, w.chair, "human", "开始吧", &[w.lead]).await;
-    assert!(matches!(advance(w.state.clone(), w.group).await.unwrap(), Decision::Stop(r) if r.contains("没有在线的节点")));
+    assert!(matches!(advance(w.state.clone(), w.group).await.unwrap(), Decision::Stop(r) if r.contains("节点没有在线")));
     assert_eq!(group_row(pool, w.group).await.2, 0, "没发出去不扣轮数");
 
     let (n, mut rx) = node(&w).await;

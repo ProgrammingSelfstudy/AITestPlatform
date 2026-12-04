@@ -365,11 +365,11 @@ pub(crate) async fn api_send(State(state): State<ApiState>, headers: HeaderMap, 
     if state.app.admin_asks().lock().unwrap().values().any(|a| a.user == user && a.module == input.module_id) {
         return Err((StatusCode::CONFLICT, "管理员还在回答上一句，等它回完再说".into()));
     }
-    // 找一个能回答的节点：你的、在线的、管理员角色检测通过的。用的是你自己的模型和额度
-    let owned: Vec<Uuid> = sqlx::query_scalar("select id from nodes where owner_user_id = $1 order by id").bind(user).fetch_all(pool).await.map_err(|e| internal("查询节点失败", e))?;
+    // 找一个能回答的节点：在线的、管理员角色检测通过的
+    let nodes: Vec<Uuid> = sqlx::query_scalar("select id from nodes order by id").fetch_all(pool).await.map_err(|e| internal("查询节点失败", e))?;
     let mut chosen: Option<(Uuid, String)> = None;
     let mut why_not: Vec<String> = vec![];
-    for node in owned.iter().filter(|n| input.node_id.is_none_or(|want| want == **n)) {
+    for node in nodes.iter().filter(|n| input.node_id.is_none_or(|want| want == **n)) {
         if !state.app.node_connected(*node).await {
             why_not.push(format!("节点 {} 不在线", &node.to_string()[..8]));
             continue;
@@ -384,8 +384,8 @@ pub(crate) async fn api_send(State(state): State<ApiState>, headers: HeaderMap, 
         }
     }
     let Some((node, role_id)) = chosen else {
-        let detail = if owned.is_empty() { "你名下还没有节点（启动节点时设 NODE_USER_NAME 为你的名字）".to_string() } else { why_not.join("；") };
-        return Err(bad(format!("没有能回答的节点：{detail}。请先在「角色与模型」页给你的节点配一个「管理员」角色并检测通过")));
+        let detail = if nodes.is_empty() { "还没有节点连上来".to_string() } else { why_not.join("；") };
+        return Err(bad(format!("没有能回答的节点：{detail}。请管理员在「角色与模型」页配一个「管理员」角色并检测通过")));
     };
     let context = match input.module_id {
         Some(module) => module_context(pool, PROJECT, module).await,
@@ -435,7 +435,7 @@ pub(crate) async fn api_confirm(State(state): State<ApiState>, Path(id): Path<St
         .ok_or((StatusCode::NOT_FOUND, "没有这条待确认的提议（可能不是你的，或已经处理过）".to_string()))?;
     let proposal = AdminProposal { kind: row.get("kind"), args: row.get("args"), why: row.get("why") };
     let node: Uuid = row.get("node_id");
-    let outcome = execute(&state, user, node, &proposal).await;
+    let outcome = execute(&state, node, &proposal).await;
     let (status, result, extra) = match outcome {
         Ok((result, extra)) => ("confirmed", result, extra),
         Err(reason) => ("failed", reason, serde_json::Value::Null),
@@ -447,7 +447,7 @@ pub(crate) async fn api_confirm(State(state): State<ApiState>, Path(id): Path<St
     Ok(Json(serde_json::json!({ "result": result, "next": extra })))
 }
 
-async fn execute(state: &ApiState, user: Uuid, node: Uuid, p: &AdminProposal) -> Result<(String, serde_json::Value), String> {
+async fn execute(state: &ApiState, node: Uuid, p: &AdminProposal) -> Result<(String, serde_json::Value), String> {
     let pool = state.app.pool();
     // 再核对一遍：这段时间里模块、用例可能变了
     let args = match check_proposal(pool, PROJECT, p).await.map_err(|e| format!("核对提议失败：{e}"))? {
@@ -466,19 +466,15 @@ async fn execute(state: &ApiState, user: Uuid, node: Uuid, p: &AdminProposal) ->
             Ok((format!("请在表单里补上「{module}」的 UI 链接和区域截图后提交"), serde_json::json!({ "open_generate": { "module": module } })))
         }
         "run_tests" => {
-            // 节点必须还是这个人的、在线、并且有检测通过的执行员和判定员角色
-            match crate::users::check_node_owner(pool, node, user).await.map_err(|e| e.to_string())? {
-                crate::users::NodeOwner::Owned => {}
-                _ => return Err("这个节点已经不是你的了，不能用它发起测试".into()),
-            }
+            // 节点要在线、并且有检测通过的执行员和判定员角色
             if !state.app.node_connected(node).await {
-                return Err("你的节点不在线，没法发起测试".into());
+                return Err("节点不在线，没法发起测试".into());
             }
             let (executor, judge) = default_task_roles(state, node)?;
             let codes: Vec<String> = args.get("case_codes").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let created = runs::create_task(pool, &NewTask { project: PROJECT.into(), node_id: node, case_codes: codes.clone(), executor, judge }).await.map_err(|e| e.to_string())?;
             runs::skip_account_runs(pool, created.task_id).await.map_err(|e| e.to_string())?;
-            Ok((format!("已用你的节点发起测试：{} 条用例，任务 {}", created.run_ids.len(), &created.task_id.to_string()[..8]), serde_json::json!({ "task_id": created.task_id })))
+            Ok((format!("已发起测试：{} 条用例，任务 {}", created.run_ids.len(), &created.task_id.to_string()[..8]), serde_json::json!({ "task_id": created.task_id })))
         }
         other => Err(format!("不认识的提议类型 {other}")),
     }

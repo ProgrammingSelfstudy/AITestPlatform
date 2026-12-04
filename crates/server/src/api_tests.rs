@@ -129,6 +129,15 @@ async fn request(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
+    if !headers.iter().any(|(k, _)| *k == "x-user-token") {
+        let mut map = axum::http::HeaderMap::new();
+        if let Some((_, v)) = headers.iter().find(|(k, _)| *k == "x-user-name") {
+            map.insert("x-user-name", v.parse().unwrap());
+        }
+        if let Some(name) = users::name_from_headers(&map) {
+            request = request.header("x-user-token", crate::test_support::session_token(&name));
+        }
+    }
     let response = call_http(
         app.clone().into_service::<Body>(),
         request.body(body.into()).unwrap(),
@@ -411,27 +420,27 @@ fn role_json(id: &str, slot: &str, source: &str, model: &str) -> Value {
 }
 
 #[tokio::test]
-async fn 角色接口_查看公开_修改和检测只能是节点主人() {
+async fn 角色接口_查看公开_修改和检测只能是管理员() {
     let world = World::new().await;
     let path = format!("/api/nodes/{}/roles", world.node);
-    // 查看是公开的：不填名字也能看，只是不知道「是不是你的」
+    // 查看是公开的：不填名字也能看
     let (status, _, bytes) = request(&world.app, Method::GET, &path, &[], "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&bytes)["mine"].is_null());
-    // 填了名字：是主人 mine=true；别人 mine=false；没登记的名字 mine=false 并说明原因
-    sqlx::query("insert into users (name) values ('other-user')").execute(world.state.pool()).await.unwrap();
-    let mine = |name: &'static str| {
+    crate::test_support::login_as(world.state.pool(), "other-user").await;
+    let view = |name: &'static str| {
         let (app, path) = (world.app.clone(), path.clone());
         async move { json_body(&request(&app, Method::GET, &path, &user_headers(name), "").await.2) }
     };
-    assert_eq!(mine(USER_NAME).await["mine"], true);
-    assert_eq!(mine("other-user").await["mine"], false);
-    let unknown = mine("nobody").await;
+    let admin = view(USER_NAME).await;
+    assert_eq!((admin["mine"].as_bool(), admin["can_manage"].as_bool()), (Some(true), Some(true)));
+    let other = view("other-user").await;
+    assert_eq!((other["mine"].as_bool(), other["can_manage"].as_bool()), (Some(true), Some(false)));
+    let unknown = view("nobody").await;
     assert_eq!(unknown["mine"], false);
-    assert!(unknown["name_problem"].as_str().unwrap().contains("还没有登记"), "{unknown}");
-    // 不存在的节点 404
+    assert!(unknown["name_problem"].as_str().unwrap().contains("nobody"), "{unknown}");
     assert_eq!(request(&world.app, Method::GET, &format!("/api/nodes/{}/roles", Uuid::new_v4()), &[], "").await.0, StatusCode::NOT_FOUND);
-    // 修改和检测（花额度）：没填名字 / 名字没登记 401；别人的节点 403；没有属主的节点 403
+    // 修改和检测：只有管理员
     let write = |name: Option<&'static str>| {
         let mut h = review_headers(REVIEW_TOKEN);
         if let Some(name) = name {
@@ -440,11 +449,10 @@ async fn 角色接口_查看公开_修改和检测只能是节点主人() {
         let (app, path) = (world.app.clone(), format!("{path}/init-template"));
         async move { request(&app, Method::POST, &path, &h, "{}").await.0 }
     };
-    assert_eq!(write(None).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(write(Some("nobody")).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(write(Some("other-user")).await, StatusCode::FORBIDDEN, "别人的节点：能看，不能改");
-    sqlx::query("update nodes set owner_user_id = null where id = $1").bind(world.node).execute(world.state.pool()).await.unwrap();
-    assert_eq!(write(Some(USER_NAME)).await, StatusCode::FORBIDDEN, "没有属主的节点谁都不能改");
+    assert_eq!(write(None).await, StatusCode::FORBIDDEN);
+    assert_eq!(write(Some("nobody")).await, StatusCode::FORBIDDEN);
+    assert_eq!(write(Some("other-user")).await, StatusCode::FORBIDDEN, "普通账号能看能用，不能改角色");
+    assert_ne!(write(Some(USER_NAME)).await, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -456,7 +464,7 @@ async fn 角色接口_离线不返回角色_保存先校验再转发() {
     let (status, headers, bytes) = request(&world.app, Method::GET, &path, &user_headers(USER_NAME), "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-    assert_eq!(json_body(&bytes), json!({"online": false, "roles": [], "mine": true, "name_problem": null, "unowned": false}));
+    assert_eq!(json_body(&bytes), json!({"online": false, "roles": [], "mine": true, "name_problem": null, "can_manage": true}));
     // 保存：无效配置先被拒（400），不会因为节点离线而掩盖
     let post = |body: String| {
         let mut headers = review_headers(REVIEW_TOKEN);
@@ -528,12 +536,6 @@ async fn 创建任务用节点上报的角色_没检测通过或没配置都拒�
     let task = json_body(&bytes)["task_id"].clone();
     let (_, _, detail) = request(&world.app, Method::GET, &format!("/api/tasks/{}", task.as_str().unwrap()), &[], "").await;
     assert_eq!(json_body(&detail)["judge"]["source"], "agy");
-    // 别人拿自己的令牌往这个节点发任务：403，不泄露角色情况
-    sqlx::query("insert into users (name) values ('another-person')").execute(world.state.pool()).await.unwrap();
-    let mut headers = review_headers(REVIEW_TOKEN);
-    headers.push(("x-user-name", "another-person"));
-    let (status, _, _) = request(&world.app, Method::POST, "/api/tasks", &headers, payload(world.node, &["TC-04"]).to_string()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 // ---------------------------------------------------------------- 模块与用例生成请求
@@ -550,7 +552,7 @@ fn casegen_body(node: Uuid, module: &str) -> Value {
 }
 
 #[tokio::test]
-async fn 模块和生成请求_必填校验_去重_只能用自己的节点() {
+async fn 模块和生成请求_必填校验_去重_要登录账号() {
     let world = World::new().await;
     let path = "/api/projects/hafa/casegen-requests";
     // 必填缺项：400，并说明缺什么
@@ -568,14 +570,14 @@ async fn 模块和生成请求_必填校验_去重_只能用自己的节点() {
         assert!(text(&bytes).contains(expect), "{key}：{}", text(&bytes));
         assert!(!text(&bytes).contains("hunter2"), "错误里不能回显密码");
     }
-    // 项目不存在：404；别人的令牌往这个节点发：403
+    // 项目不存在：404；没设密码的名字不能发起：401
     let (status, _, _) = browser_post(&world.app, "/api/projects/不存在的项目/casegen-requests", casegen_body(world.node, "m")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    sqlx::query("insert into users (name) values ('casegen-other')").execute(world.state.pool()).await.unwrap();
+    sqlx::query("insert into users (name) values ('casegen-nopass')").execute(world.state.pool()).await.unwrap();
     let mut headers = review_headers(REVIEW_TOKEN);
-    headers.push(("x-user-name", "casegen-other"));
+    headers.push(("x-user-name", "casegen-nopass"));
     let (status, _, _) = request(&world.app, Method::POST, path, &headers, casegen_body(world.node, "语聊房").to_string()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     // 成功：201；同模块同节点再提交：409
     let (status, _, bytes) = browser_post(&world.app, path, casegen_body(world.node, "语聊房")).await;
     assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
@@ -874,7 +876,7 @@ async fn 逐条生成_一条一条入库_失败保留已有的_继续只生成�
     assert_eq!(status_of_case(&world, &code1).await.0, "reviewed_ok");
 
     // 继续生成：只有发起人能点；没通过校验的那条改回待生成，已生成的不动
-    sqlx::query("insert into users (name) values ('unrelated')").execute(world.state.pool()).await.unwrap();
+    crate::test_support::login_as(world.state.pool(), "unrelated").await;
     let resume_as = |name: &'static str| {
         let mut h = review_headers(REVIEW_TOKEN);
         h.push(("x-user-name", name));
@@ -979,7 +981,7 @@ async fn 评审员的意见只是意见_要人确认才能执行() {
     node_put(&world, world.node, review_path, json!({"ok": false, "detail": "x", "reviews": []})).await;
     assert_eq!(status_of_case(&world, &codes[0]).await.0, "reviewed_ok");
     // 人的决定：个人令牌必须是发起这个模块生成请求的人
-    sqlx::query("insert into users (name) values ('unrelated')").execute(world.state.pool()).await.unwrap();
+    crate::test_support::login_as(world.state.pool(), "unrelated").await;
     let decide = |code: &str, token: &'static str, body: Value| {
         let mut h = review_headers(REVIEW_TOKEN);
         h.push(("x-user-name", token));
@@ -1035,7 +1037,7 @@ async fn 评审员没跑成时用例全部转待人工确认() {
 }
 
 #[tokio::test]
-async fn 应用环境检查接口_查看公开_检查只能是节点主人_离线不返回结果() {
+async fn 应用环境检查接口_查看公开_检查只能是管理员_离线不返回结果() {
     let world = World::new().await;
     let apps = format!("/api/nodes/{}/apps", world.node);
     // 查看是公开的：不填名字也能看（只是 mine 为空）
@@ -1057,7 +1059,7 @@ async fn 应用环境检查接口_查看公开_检查只能是节点主人_离�
     let sources: Vec<&str> = view["apps"].as_array().unwrap().iter().map(|a| a["source"].as_str().unwrap()).collect();
     assert_eq!(sources, ["claude_cli", "codex_exec", "agy", "deepseek"]);
     assert!(view["apps"].as_array().unwrap().iter().all(|a| a["scanned"] == false), "离线时不返回上一次的结果");
-    // 触发检查：不认识的应用 404；离线 409；别人的节点 403
+    // 触发检查：不认识的应用 404；离线 409；不是管理员 403
     let scan = |source: &str, token: &'static str| {
         let mut h = review_headers(REVIEW_TOKEN);
         h.push(("x-user-name", token));
@@ -1066,45 +1068,26 @@ async fn 应用环境检查接口_查看公开_检查只能是节点主人_离�
     };
     assert_eq!(scan("不存在的应用", USER_NAME).await, StatusCode::NOT_FOUND);
     assert_eq!(scan("agy", USER_NAME).await, StatusCode::CONFLICT);
-    sqlx::query("insert into users (name) values ('apps-other')").execute(world.state.pool()).await.unwrap();
+    crate::test_support::login_as(world.state.pool(), "apps-other").await;
     assert_eq!(scan("agy", "apps-other").await, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
-async fn 数据大家共用_我可以用自己的节点和额度跑别人的用例_但不能用别人的节点() {
+async fn 数据和节点大家共用_别的账号能用同一个节点跑别人的用例_记下是谁发起的() {
     let world = World::new().await;
-    // 测试用户生成并批准了一批用例；另一个人（runner）有自己的节点
     let (module, _, codes) = generated_module(&world, "共用的模块").await;
     sqlx::query("update test_cases set review_status = 'approved' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    let runner: Uuid = sqlx::query_scalar("insert into users (name) values ('runner') returning id").fetch_one(world.state.pool()).await.unwrap();
-    let runner_node = Uuid::new_v4();
-    sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1, $2, true, $3)")
-        .bind(runner_node)
-        .bind(json!({"model_sources": [{"source": "claude_cli"}, {"source": "codex_exec"}]}))
-        .bind(runner)
-        .execute(world.state.pool())
-        .await
-        .unwrap();
-    sqlx::query("insert into devices (node_id, serial, platform, status) values ($1,'runner设备','android','idle')").bind(runner_node).execute(world.state.pool()).await.unwrap();
-    let run_as = |name: &'static str, node: Uuid| {
-        let mut h = review_headers(REVIEW_TOKEN);
-        h.push(("x-user-name", name));
-        let (app, body) = (world.app.clone(), payload(node, &[&codes[0]]).to_string());
-        async move { request(&app, Method::POST, "/api/tasks", &h, body).await }
-    };
+    crate::test_support::login_as(world.state.pool(), "runner").await;
     // 数据是公开的：不填名字也能看到别人的模块和用例
     let (status, _, bytes) = request(&world.app, Method::GET, &format!("/api/modules/{module}/cases"), &[], "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&bytes)[0]["review_status"], "approved");
-    // runner 用自己的节点跑测试用户的用例：可以，任务落在 runner 自己的节点上（花的是 runner 的额度）
-    let (status, _, bytes) = run_as("runner", runner_node).await;
+    let mut headers = review_headers(REVIEW_TOKEN);
+    headers.push(("x-user-name", "runner"));
+    let (status, _, bytes) = request(&world.app, Method::POST, "/api/tasks", &headers, payload(world.node, &[&codes[0]]).to_string()).await;
     assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
     let node_of_run: Uuid = sqlx::query_scalar("select node_id from tasks order by created_at desc limit 1").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(node_of_run, runner_node);
-    // 但 runner 不能把任务派到测试用户的节点（那是用别人的额度）
-    let (status, _, bytes) = run_as("runner", world.node).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{}", text(&bytes));
-    assert!(text(&bytes).contains("各人自己的额度"), "{}", text(&bytes));
+    assert_eq!(node_of_run, world.node);
 }
 
 // ---------------------------------------------------------------- 管理员：只提议，人点确认才执行
@@ -1262,7 +1245,7 @@ async fn 管理员_提议先核对_确认才执行_管理员自己什么也不�
     // run_tests 里只留下真的存在且已批准的那一条用例
     assert_eq!(proposals.iter().find(|p| p["kind"] == "run_tests").unwrap()["args"]["case_codes"], json!([codes[0]]));
     // 别人（没填名字 / 另一个人）不能确认你的提议
-    sqlx::query("insert into users (name) values ('admin-other')").execute(world.state.pool()).await.unwrap();
+    crate::test_support::login_as(world.state.pool(), "admin-other").await;
     assert_eq!(admin_post(&world, "admin-other", format!("/api/admin/proposals/{create_id}/confirm"), json!({})).await.0, StatusCode::NOT_FOUND);
     assert_eq!(request(&world.app, Method::POST, &format!("/api/admin/proposals/{create_id}/confirm"), &review_headers(REVIEW_TOKEN), "{}").await.0, StatusCode::UNAUTHORIZED);
     // 确认新建模块：真的建了；再点一次不会再建（已经处理过）
@@ -1362,7 +1345,7 @@ async fn 管理员_回答失败如实显示_别的节点冒送的回答被忽略
     crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, answer(ask.ask_id, "重复", vec![])).await.unwrap();
     assert_eq!(admin_chat(&world, USER_NAME).await["messages"].as_array().unwrap().len(), 2);
     // 别人看不到你的对话
-    sqlx::query("insert into users (name) values ('admin-peek')").execute(world.state.pool()).await.unwrap();
+    crate::test_support::login_as(world.state.pool(), "admin-peek").await;
     assert_eq!(admin_chat(&world, "admin-peek").await["messages"].as_array().unwrap().len(), 0);
 }
 
@@ -1383,15 +1366,12 @@ impl World {
         let app = temp.app(state.clone());
         let node = Uuid::new_v4();
         let caps = json!({"model_sources": [{"source": "claude_cli"}, {"source": "codex_exec"}]});
-        // 测试用户（只记名字）；节点属于该用户
-        let user: Uuid = sqlx::query_scalar("insert into users (name) values ('测试用户') returning id")
-            .fetch_one(state.pool())
-            .await
-            .unwrap();
-        sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1,$2,true,$3)")
+        // 测试用户：登录着的管理员
+        crate::test_support::login_as(state.pool(), "测试用户").await;
+        sqlx::query("update users set is_admin = true where name = '测试用户'").execute(state.pool()).await.unwrap();
+        sqlx::query("insert into nodes (id, caps, online) values ($1,$2,true)")
             .bind(node)
             .bind(caps)
-            .bind(user)
             .execute(state.pool())
             .await
             .unwrap();
@@ -1489,30 +1469,17 @@ async fn 创建任务业务校验失败返回400及原因() {
 }
 
 #[tokio::test]
-async fn 创建任务只能用自己的节点() {
+async fn 创建任务要登录账号() {
     let world = World::new().await;
-    let post_as = |token: Option<&'static str>, node: Uuid| {
-        let app = world.app.clone();
-        async move {
-            let mut headers = review_headers(REVIEW_TOKEN);
-            if let Some(token) = token {
-                headers.push(("x-user-name", token));
-            }
-            request(&app, Method::POST, "/api/tasks", &headers, payload(node, &["TC-04"]).to_string()).await.0
+    sqlx::query("insert into users (name) values ('nopass')").execute(world.state.pool()).await.unwrap();
+    for name in [None, Some("nobody"), Some("nopass")] {
+        let mut headers = review_headers(REVIEW_TOKEN);
+        if let Some(name) = name {
+            headers.push(("x-user-name", name));
         }
-    };
-    assert_eq!(post_as(None, world.node).await, StatusCode::UNAUTHORIZED, "没带个人令牌");
-    assert_eq!(post_as(Some("nobody"), world.node).await, StatusCode::UNAUTHORIZED, "令牌无效");
-    // 另一个用户拿自己的有效令牌，不能用别人的节点
-    let other_token = "other-name";
-    sqlx::query("insert into users (name) values ('other-name')")
-        .execute(world.state.pool())
-        .await
-        .unwrap();
-    assert_eq!(post_as(Some(other_token), world.node).await, StatusCode::FORBIDDEN, "不是自己的节点");
-    // 还没有属主的节点谁都不能用
-    sqlx::query("update nodes set owner_user_id = null where id = $1").bind(world.node).execute(world.state.pool()).await.unwrap();
-    assert_eq!(post_as(Some(USER_NAME), world.node).await, StatusCode::FORBIDDEN, "无属主节点");
+        let status = request(&world.app, Method::POST, "/api/tasks", &headers, payload(world.node, &["TC-04"]).to_string()).await.0;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{name:?}");
+    }
     let count: i64 = sqlx::query_scalar("select count(*) from tasks").fetch_one(world.state.pool()).await.unwrap();
     assert_eq!(count, 0, "被拒绝的请求不能留下任务");
 }
@@ -2392,30 +2359,6 @@ async fn 页面创建名字_要密码_重名拒绝_库里只存哈希() {
     assert!(String::from_utf8_lossy(&body).contains("小明"));
 }
 
-#[tokio::test]
-async fn 创建名字时认领节点_只能认领没主人的_认领不成名字也不创建() {
-    let temp = TempPaths::with_config();
-    let state = test_state(config()).await;
-    let app = temp.app(state.clone());
-    let (free, owned) = (Uuid::new_v4(), Uuid::new_v4());
-    let someone: Uuid = sqlx::query_scalar("insert into users (name) values ('别人') returning id").fetch_one(state.pool()).await.unwrap();
-    for (id, owner) in [(free, None), (owned, Some(someone))] {
-        sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', true, now(), 'x', $2)")
-            .bind(id).bind(owner).execute(state.pool()).await.unwrap();
-    }
-    let body = |name: &str, node: Uuid| json!({"name": name, "password": "secret-123", "claim_node": node}).to_string();
-
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, body("小明", owned)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let n: i64 = sqlx::query_scalar("select count(*) from users where name = '小明'").fetch_one(state.pool()).await.unwrap();
-    assert_eq!(n, 0, "认领不成，名字不能留下");
-
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, body("小明", free)).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let owner: String = sqlx::query_scalar("select u.name from nodes n join users u on u.id = n.owner_user_id where n.id = $1").bind(free).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(owner, "小明");
-}
-
 async fn post_credentials(app: &Router, path: &str, name: &str, password: &str) -> (StatusCode, HeaderMap, Bytes) {
     request(app, Method::POST, path, &WRITE_HEADERS, json!({ "name": name, "password": password }).to_string()).await
 }
@@ -2443,7 +2386,7 @@ async fn 页面名字登录_失败提示一致_会话只存摘要且有效一年
     let password = Uuid::new_v4().to_string();
     let wrong = Uuid::new_v4().to_string();
     assert_eq!(post_credentials(&app, "/api/users", "测试用户", &password).await.0, StatusCode::CREATED);
-    users::ensure_user(state.pool(), "节点用户").await.unwrap();
+    sqlx::query("insert into users (name) values ('节点用户')").execute(state.pool()).await.unwrap();
 
     for (name, attempted) in [("不存在", &password), ("节点用户", &password), ("测试用户", &wrong)] {
         let (status, _, body) = post_credentials(&app, "/api/login", name, attempted).await;
@@ -2469,7 +2412,7 @@ async fn 页面名字登录_失败提示一致_会话只存摘要且有效一年
 }
 
 #[tokio::test]
-async fn 登录和管理员强制解除_失败按名字累计_五次后锁定_成功重置() {
+async fn 登录失败按名字累计_五次后锁定_别的名字不受影响() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
@@ -2478,69 +2421,59 @@ async fn 登录和管理员强制解除_失败按名字累计_五次后锁定_�
     for name in ["root", "other"] {
         assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
     }
-    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
-    let force = format!("/api/nodes/{}/force-release", Uuid::new_v4());
-
-    assert_eq!(post_credentials(&app, "/api/login", "root", &wrong).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(post_credentials(&app, &force, "root", &password).await.0, StatusCode::NOT_FOUND, "密码验证通过后才查节点");
-    for path in ["/api/login", &force, &force, "/api/login", &force] {
-        assert_eq!(post_credentials(&app, path, " root ", &wrong).await.0, StatusCode::FORBIDDEN);
+    for name in ["root", " root ", "root", " root ", "root"] {
+        assert_eq!(post_credentials(&app, "/api/login", name, &wrong).await.0, StatusCode::FORBIDDEN);
     }
-    for path in ["/api/login", &force] {
-        let (status, _, body) = post_credentials(&app, path, "root", &password).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(text(&body).contains("5 分钟"));
-    }
+    let (status, _, body) = post_credentials(&app, "/api/login", "root", &password).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(text(&body).contains("5 分钟"));
     assert_eq!(post_credentials(&app, "/api/login", "other", &password).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn 浏览器发起人_有密码须带同名会话_公开查看和无密码名字照常() {
+async fn 浏览器发起人_要用设了密码并登录着的账号_公开查看照常() {
     let temp = TempPaths::with_config();
     let state = with_token(test_state(config()).await, Some(REVIEW_TOKEN));
     let app = temp.app(state.clone());
-    let (node, legacy_node) = (Uuid::new_v4(), Uuid::new_v4());
-    let legacy_user = users::ensure_user(state.pool(), "node-user").await.unwrap();
-    for (id, owner) in [(node, None), (legacy_node, Some(legacy_user))] {
-        sqlx::query("insert into nodes (id, caps, owner_user_id) values ($1, '{}', $2)")
-            .bind(id).bind(owner).execute(state.pool()).await.unwrap();
-    }
+    let node = Uuid::new_v4();
+    sqlx::query("insert into nodes (id, caps) values ($1, '{}')").bind(node).execute(state.pool()).await.unwrap();
+    sqlx::query("insert into users (name) values ('node-user')").execute(state.pool()).await.unwrap();
     let password = Uuid::new_v4().to_string();
-    let signup = json!({ "name": "测试用户", "password": password, "claim_node": node });
-    assert_eq!(request(&app, Method::POST, "/api/users", &WRITE_HEADERS, signup.to_string()).await.0, StatusCode::CREATED);
-    assert_eq!(post_credentials(&app, "/api/users", "other", &password).await.0, StatusCode::CREATED);
+    for name in ["测试用户", "other"] {
+        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+    }
     let token = login_token(&app, "测试用户", &password).await;
     let other_token = login_token(&app, "other", &password).await;
-    let no_session = session_headers(USER_NAME, None);
-    let owner_session = session_headers(USER_NAME, Some(&token));
-    let release = format!("/api/nodes/{node}/release");
-
     let roles = format!("/api/nodes/{node}/roles");
-    let (status, _, body) = request(&app, Method::GET, &roles, &no_session, "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_body(&body), json!({ "online": false, "roles": [], "mine": false, "name_problem": users::NEED_LOGIN_MESSAGE, "unowned": false }));
-    let (status, _, body) = request(&app, Method::GET, &roles, &owner_session, "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_body(&body)["mine"], true);
+    let view = |headers: Vec<(&'static str, String)>| {
+        let (app, roles) = (app.clone(), roles.clone());
+        async move {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            json_body(&request(&app, Method::GET, &roles, &headers, "").await.2)
+        }
+    };
+    // 登录着：能用；不是管理员：不能改角色
+    let mine = view(vec![("x-user-name", USER_NAME.into()), ("x-user-token", token.clone())]).await;
+    assert_eq!((mine["mine"].as_bool(), mine["can_manage"].as_bool()), (Some(true), Some(false)));
+    let nopass = view(vec![("x-user-name", "node-user".into())]).await;
+    assert_eq!((nopass["mine"].as_bool(), nopass["name_problem"].as_str()), (Some(false), Some(users::NEED_PASSWORD_MESSAGE)));
 
     for (path, body) in [
-        (release.clone(), "{}".into()),
-        (CREATE_ROUTE.into(), payload(node, &["TC-04"]).to_string()),
-        (format!("/api/modules/{}/approve-reviewed", Uuid::new_v4()), "{}".into()),
+        (CREATE_ROUTE.to_string(), payload(node, &["TC-04"]).to_string()),
         (format!("/api/scripts/{}/regress", Uuid::new_v4()), json!({ "node_id": node }).to_string()),
         ("/api/admin/messages".into(), json!({ "message": "你好" }).to_string()),
     ] {
-        let (status, _, body) = request(&app, Method::POST, &path, &no_session, body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
-        assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
+        // 没带会话、带别人的会话：要登录；没设密码的名字：要用设了密码的账号
+        for (headers, expected) in [
+            (session_headers(USER_NAME, None), users::NEED_LOGIN_MESSAGE),
+            (session_headers(USER_NAME, Some(&other_token)), users::NEED_LOGIN_MESSAGE),
+            (session_headers("node-user", None), users::NEED_PASSWORD_MESSAGE),
+        ] {
+            let (status, _, reply) = request(&app, Method::POST, &path, &headers, body.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(text(&reply), expected, "{path}");
+        }
     }
-    let (status, _, body) = request(&app, Method::POST, &release, &session_headers(USER_NAME, Some(&other_token)), "{}").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
-    assert_eq!(request(&app, Method::POST, &release, &owner_session, "{}").await.0, StatusCode::NO_CONTENT);
-
-    let legacy_release = format!("/api/nodes/{legacy_node}/release");
-    assert_eq!(request(&app, Method::POST, &legacy_release, &session_headers("node-user", None), "{}").await.0, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -2570,104 +2503,6 @@ async fn 会话注销和过期后都不能再用() {
     let (status, _, body) = request(&app, Method::POST, &dismiss, &other_session, "{}").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
-}
-
-#[tokio::test]
-async fn 解除节点绑定_只有主人能解除_解除后没有主人() {
-    let temp = TempPaths::with_config();
-    let state = with_token(test_state(config()).await, Some(REVIEW_TOKEN));
-    let app = temp.app(state.clone());
-    let node = Uuid::new_v4();
-    let owner: Uuid = sqlx::query_scalar("insert into users (name) values ('测试用户') returning id").fetch_one(state.pool()).await.unwrap();
-    sqlx::query("insert into users (name) values ('别人')").execute(state.pool()).await.unwrap();
-    sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', true, now(), 'x', $2)")
-        .bind(node).bind(owner).execute(state.pool()).await.unwrap();
-    let path = format!("/api/nodes/{node}/release");
-    let as_user = |name: &'static str| {
-        let mut h = review_headers(REVIEW_TOKEN);
-        h.push(("x-user-name", name));
-        h
-    };
-
-    // 不是主人（别人 / 没填名字）：拒绝，绑定不变
-    for headers in [as_user("%E5%88%AB%E4%BA%BA"), review_headers(REVIEW_TOKEN)] {
-        let (status, _, _) = request(&app, Method::POST, &path, &headers, "{}").await;
-        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status}");
-    }
-    let still: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(still, Some(owner));
-
-    // 主人解除成功
-    let (status, _, _) = request(&app, Method::POST, &path, &as_user(USER_NAME), "{}").await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let after: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(after, None);
-}
-
-#[tokio::test]
-async fn 管理员强制解除节点绑定_要管理员账号和密码_不是主人也行() {
-    let temp = TempPaths::with_config();
-    let state = with_token(test_state(config()).await, Some(REVIEW_TOKEN));
-    let app = temp.app(state.clone());
-    let node = Uuid::new_v4();
-    let owner: Uuid = sqlx::query_scalar("insert into users (name) values ('别人') returning id").fetch_one(state.pool()).await.unwrap();
-    sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', false, now(), 'x', $2)")
-        .bind(node).bind(owner).execute(state.pool()).await.unwrap();
-    // 管理员 = 页面创建的名字 + is_admin（由运行服务端的人设置）；普通名字即使密码对也不行
-    let (s1, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, json!({"name": "root", "password": "right-pass1"}).to_string()).await;
-    let (s2, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, json!({"name": "normal", "password": "right-pass1"}).to_string()).await;
-    assert_eq!((s1, s2), (StatusCode::CREATED, StatusCode::CREATED));
-    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
-    let path = format!("/api/nodes/{node}/force-release");
-    let try_as = |name: &str, password: &str| json!({"name": name, "password": password}).to_string();
-
-    for (n, p) in [("root", "wrong-pass1"), ("normal", "right-pass1"), ("nobody", "right-pass1")] {
-        let (status, _, _) = request(&app, Method::POST, &path, &WRITE_HEADERS, try_as(n, p)).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{n}");
-    }
-    let still: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(still, Some(owner));
-
-    let (status, _, _) = request(&app, Method::POST, "/api/nodes/00000000-0000-0000-0000-000000000000/force-release", &WRITE_HEADERS, try_as("root", "right-pass1")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = request(&app, Method::POST, &path, &WRITE_HEADERS, try_as("root", "right-pass1")).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let after: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(after, None);
-}
-
-#[tokio::test]
-async fn 认领节点_没主人才能认领_别人的不能抢_要先说明是谁() {
-    let temp = TempPaths::with_config();
-    let state = test_state(config()).await;
-    let app = temp.app(state.clone());
-    let (free, taken) = (Uuid::new_v4(), Uuid::new_v4());
-    sqlx::query("insert into users (name) values ('测试用户')").execute(state.pool()).await.unwrap();
-    let other: Uuid = sqlx::query_scalar("insert into users (name) values ('别人') returning id").fetch_one(state.pool()).await.unwrap();
-    for (id, owner) in [(free, None), (taken, Some(other))] {
-        sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', true, now(), 'x', $2)")
-            .bind(id).bind(owner).execute(state.pool()).await.unwrap();
-    }
-    let mut me = WRITE_HEADERS.to_vec();
-    me.push(("x-user-name", USER_NAME));
-    let free_path = format!("/api/nodes/{free}/claim");
-
-    // 没说明是谁：401，节点仍没主人
-    let (status, _, _) = request(&app, Method::POST, &free_path, &WRITE_HEADERS, "{}").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // 查看时告诉前端「没有主人，可认领」
-    let (_, _, body) = request(&app, Method::GET, &format!("/api/nodes/{free}/roles"), &[("x-user-name", USER_NAME)], "").await;
-    assert!(String::from_utf8_lossy(&body).contains("\"unowned\":true"), "{}", String::from_utf8_lossy(&body));
-    // 认领成功，再认领一次也成功（已经是自己的）
-    for _ in 0..2 {
-        let (status, _, _) = request(&app, Method::POST, &free_path, &me, "{}").await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-    }
-    // 别人的节点不能抢
-    let (status, _, _) = request(&app, Method::POST, &format!("/api/nodes/{taken}/claim"), &me, "{}").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let owner: Uuid = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(taken).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(owner, other);
 }
 
 #[tokio::test]
@@ -3450,8 +3285,8 @@ async fn 老模块对话迁进群表_id不变_多人合并() {
     let pool = state.pool();
     let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('mig') returning id").fetch_one(pool).await.unwrap();
     let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1, '语聊房') returning id").bind(project).fetch_one(pool).await.unwrap();
-    let a: Uuid = sqlx::query_scalar("insert into users (name) values ('甲') returning id").fetch_one(pool).await.unwrap();
-    let b: Uuid = sqlx::query_scalar("insert into users (name) values ('乙') returning id").fetch_one(pool).await.unwrap();
+    let a: Uuid = crate::test_support::login_as(pool, "甲").await;
+    let b: Uuid = crate::test_support::login_as(pool, "乙").await;
     let node = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1,'{}',true,$2)").bind(node).bind(a).execute(pool).await.unwrap();
 
@@ -3489,7 +3324,7 @@ async fn 群成员必须是人或ai_且不能同时绑两种角色() {
     let state = test_state(config()).await;
     let pool = state.pool();
     let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('chk') returning id").fetch_one(pool).await.unwrap();
-    let user: Uuid = sqlx::query_scalar("insert into users (name) values ('丙') returning id").fetch_one(pool).await.unwrap();
+    let user: Uuid = crate::test_support::login_as(pool, "丙").await;
     let group: Uuid = sqlx::query_scalar("insert into groups (project_id, creator_user_id) values ($1,$2) returning id").bind(project).bind(user).fetch_one(pool).await.unwrap();
     // 人没有 user_id → 拒绝
     assert!(sqlx::query("insert into group_members (group_id, kind, name, post) values ($1,'human','x','chair')").bind(group).execute(pool).await.is_err());

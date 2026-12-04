@@ -16,7 +16,7 @@ function serve(roles: RoleView[], flowValue: string | null) {
   fetchMock.mockImplementation(async (input) => {
     const path = String(input);
     if (path === "/api/nodes") return Response.json(nodes);
-    if (path === `/api/nodes/${NODE}/roles`) return Response.json({ online: true, mine: true, name_problem: null, unowned: false, roles });
+    if (path === `/api/nodes/${NODE}/roles`) return Response.json({ online: true, mine: true, name_problem: null, can_manage: true, roles });
     if (path.startsWith("/api/configs/flow_template") && flowValue) {
       const item = { id: 1, name: "研发测试流程", code: "rd_test", value: flowValue, label: "", group_name: "", sort: 1, remark: "", status: "normal", updated_at: "2026-11-24T00:00:00Z", updated_by: null };
       return Response.json({ type: { id: 1, name: "流程模板", code: "flow_template", remark: "", status: "normal", item_count: 1, updated_at: "2026-11-24T00:00:00Z", updated_by: null }, can_write: false, items: { total: 1, page: 1, page_size: 100, can_write: false, rows: [item] } });
@@ -31,7 +31,7 @@ afterEach(() => { vi.unstubAllGlobals(); fetchMock.mockReset(); localStorage.cle
 async function openAsOwner() {
   const user = userEvent.setup();
   render(<GenerateDialog onClose={() => {}} />);
-  await user.type(await screen.findByPlaceholderText(/你的名字/), "小明");
+  await user.type(await screen.findByPlaceholderText(/登录账号的名字/), "小明");
   return user;
 }
 
@@ -75,7 +75,7 @@ function serveWithCheck(roles: RoleView[], flowValue: string | null) {
     }
     if (path === `/api/nodes/${NODE}/roles`) {
       const now = roles.map((r) => (checked.includes(r.id) ? { ...r, check: { status: "ok", detail: null, checked_at: "2026-11-25T00:00:00Z" } } : r));
-      return Response.json({ online: true, mine: true, name_problem: null, unowned: false, roles: now });
+      return Response.json({ online: true, mine: true, name_problem: null, can_manage: true, roles: now });
     }
     return base(input, init);
   });
@@ -124,4 +124,18 @@ test("没有配置流程模板时不显示流程选择，照常手动选角色",
   await openAsOwner();
   expect(await screen.findByText(/^牛马测试用例（/)).toBeInTheDocument();
   expect(screen.queryByText("在「参数配置」里的流程模板中配置")).not.toBeInTheDocument();
+});
+
+test("普通账号不能检测：没检测的角色提示找管理员，不发检测请求", async () => {
+  serve([role("r1", "case_writer", "牛马测试用例", "codex_exec", "unchecked"), role("r3", "judge", "找茬", "claude_cli", "ok")], JSON.stringify({ case_writer: "牛马测试用例", judge: "找茬" }));
+  const base = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input, init) => {
+    if (String(input) === `/api/nodes/${NODE}/roles`) {
+      return Response.json({ online: true, mine: true, name_problem: null, can_manage: false, roles: [role("r1", "case_writer", "牛马测试用例", "codex_exec", "unchecked")] });
+    }
+    return base(input, init);
+  });
+  await openAsOwner();
+  expect(await screen.findByText(/请管理员到「角色与模型」页检测/)).toBeInTheDocument();
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 });

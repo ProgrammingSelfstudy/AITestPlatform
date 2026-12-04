@@ -65,7 +65,7 @@ interface Pending {
   action: Action;
 }
 
-/** 发起回归或取消排队：先选自己的节点（取消不用），再填「我是谁」（名字，记在本浏览器 1 年）。 */
+/** 发起回归或取消排队：先选节点（取消不用），再填「我是谁」（名字，记在本浏览器 1 年）。 */
 interface RegressPending {
   script: ScriptRow;
   cancel: boolean;
@@ -516,7 +516,7 @@ export default function ScriptsPage() {
                 <strong>生命周期：</strong>通过的执行在节点上运行 <code className="mono">node gen-script / self-check / heal</code> 生成与自检（候选 → 真机自检通过 → 人工获准）。同一用例同时只有一个已获准版本，获准只代表可被平台选来回归。
               </p>
               <p>
-                <strong>回归与自愈：</strong>已获准版本可在自己的节点上发起「回归」（不花模型额度，但会占用该节点手机并排队领取）。回归失败不会改脚本状态；节点运行 <code className="mono">node heal</code> 后，仅确认定位失效才产出修复候选，业务错误保留失败，分不清交人工判断。
+                <strong>回归与自愈：</strong>已获准版本可发起「回归」（不花模型额度，但会占用该节点手机并排队领取）。回归失败不会改脚本状态；节点运行 <code className="mono">node heal</code> 后，仅确认定位失效才产出修复候选，业务错误保留失败，分不清交人工判断。
               </p>
             </div>
           </details>
@@ -683,7 +683,7 @@ export default function ScriptsPage() {
           <p>
             {regress.cancel
               ? "只能取消还在排队的请求；节点已经领走、手机正在跑的取消不了。"
-              : "请求会排在你选的节点上，由它在自己的手机上跑这个已获准的版本。只能用自己的节点。"}
+              : "请求会排在节点上，由它在接着的手机上跑这个已获准的版本。"}
           </p>
           {!regress.cancel && (
             <Select aria-label="节点" style={{ width: "100%", marginBottom: 12 }} placeholder="选择在线节点" value={regressNode}
@@ -694,7 +694,7 @@ export default function ScriptsPage() {
                 disabled: !candidate.online,
               })) ?? []} />
           )}
-          <Input aria-label="我是谁" autoComplete="off" maxLength={40} placeholder="我是谁（你的名字，用来确认节点是你的）"
+          <Input aria-label="我是谁" autoComplete="off" maxLength={40} placeholder="我是谁（登录账号名）"
             value={userName} onChange={(event) => {
               setUserName(event.target.value);
               if (actionError === NEED_LOGIN_MESSAGE) setActionError(null);

@@ -149,19 +149,21 @@ function UploadIcon() {
 }
 
 /** 选中的角色还不能用时，提交前说清楚是为什么、该怎么办 */
-function roleNotReady(role: RoleView, label: string): string {
+function roleNotReady(role: RoleView, label: string, canCheck: boolean): string {
   const status = role.check.status;
   if (status === "checking") return `${label}角色「${role.name}」正在检测，等检测通过再提交`;
+  if (!canCheck) return `${label}角色「${role.name}」还没检测通过，请管理员到「角色与模型」页检测`;
   if (status === "unchecked") return `${label}角色「${role.name}」还没检测，点它下面的「立即检测」`;
   return `${label}角色「${role.name}」检测未通过（${CHECK_STATUS_META[status].text}），可以点「重新检测」再试`;
 }
 
 /** 选中角色的检测进度：检测中给提示，没通过给原因和「重新检测」；通过了不打扰 */
-function RoleCheckNotice({ role, onRetry }: { role: RoleView | null; onRetry: (role: RoleView) => void }) {
-  if (!role) return <div className="mod-field-hint">选一个角色后会自动检测（用你自己的额度调一次模型），通过后才能提交。</div>;
+function RoleCheckNotice({ role, canCheck, onRetry }: { role: RoleView | null; canCheck: boolean; onRetry: (role: RoleView) => void }) {
+  if (!role) return <div className="mod-field-hint">{canCheck ? "选一个角色后会自动检测（调一次模型），通过后才能提交。" : "只能提交检测通过的角色。"}</div>;
   const status = role.check.status;
   if (status === "ok") return null;
   if (status === "checking") return <div className="mod-field-hint">正在检测「{role.name}」…通常几秒到半分钟，检测通过后才能提交。</div>;
+  if (!canCheck) return <div className="mod-field-error">「{role.name}」还没检测通过，请管理员到「角色与模型」页检测。</div>;
   if (status === "unchecked") {
     return (
       <div className="mod-field-hint">
@@ -308,7 +310,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
   const [writerRole, setWriterRole] = useState("");
   const [reviewerRole, setReviewerRole] = useState("");
 
-  // 选了角色就自动检测：让节点用你自己的额度真调一次模型。口令、「我是谁」缺失时走统一的写操作提示
+  // 选了角色就自动检测：让节点真调一次模型。口令、「我是谁」缺失时走统一的写操作提示
   const checkWrite = useGuardedWrite(trimmedName);
   const autoChecked = useRef<Set<string>>(new Set());
   const pendingChecks = useRef<Map<string, RoleView>>(new Map());
@@ -380,8 +382,11 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     };
   }, [nodeId, trimmedName, rolesRefreshSeq]);
 
+  // 检测只有管理员能发起
+  const canCheck = rolesState.data?.can_manage !== false;
+
   function requestCheck(role: RoleView) {
-    if (!nodeId || !trimmedName) return;
+    if (!nodeId || !trimmedName || !canCheck) return;
     if (role.check.status === "ok" || role.check.status === "checking") return;
     const key = `${nodeId}\0${trimmedName}`;
     // 先在页面上标成「检测中」，让人立刻看到已经开始；没发出去或失败时，下面的轮询会读回真实状态
@@ -771,7 +776,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               ? "当前节点没有配置「测试用例」角色，请先前往「角色与模型」配置"
               : "请选择一个测试用例角色（选了会自动检测）";
         } else if (writerPicked.check.status !== "ok") {
-          nextErrors.writerRole = roleNotReady(writerPicked, "测试用例");
+          nextErrors.writerRole = roleNotReady(writerPicked, "测试用例", canCheck);
         }
         const reviewerPicked = judgeRoles.find((r) => r.id === reviewerRole);
         if (!reviewerPicked) {
@@ -780,7 +785,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               ? "当前节点没有配置「判定员」角色，请先前往「角色与模型」配置"
               : "请选择一个判定员（评审员）角色（选了会自动检测）";
         } else if (reviewerPicked.check.status !== "ok") {
-          nextErrors.reviewerRole = roleNotReady(reviewerPicked, "判定员");
+          nextErrors.reviewerRole = roleNotReady(reviewerPicked, "判定员", canCheck);
         }
       }
     }
@@ -1155,7 +1160,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               allowClear
               disabled={busy}
               value={userName}
-              placeholder="你的名字，和启动节点时设的 NODE_USER_NAME 一致"
+              placeholder="你登录账号的名字"
               onChange={(event) => {
                 setUserName(event.target.value);
                 setErrors((prev) => ({ ...prev, userName: undefined }));
@@ -1261,7 +1266,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               </div>
             )}
             {rolesLoaded && !nodeRolesOffline && writerRoles.length > 0 && (
-              <RoleCheckNotice role={selectedWriterRoleObj} onRetry={requestCheck} />
+              <RoleCheckNotice role={selectedWriterRoleObj} canCheck={canCheck} onRetry={requestCheck} />
             )}
             {errors.writerRole && <div className="mod-field-error">{errors.writerRole}</div>}
           </div>
@@ -1309,7 +1314,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               </div>
             )}
             {rolesLoaded && !nodeRolesOffline && judgeRoles.length > 0 && (
-              <RoleCheckNotice role={selectedJudgeRoleObj} onRetry={requestCheck} />
+              <RoleCheckNotice role={selectedJudgeRoleObj} canCheck={canCheck} onRetry={requestCheck} />
             )}
             {errors.reviewerRole && <div className="mod-field-error">{errors.reviewerRole}</div>}
             {checkWrite.error && <div className="mod-field-error">{checkWrite.error}</div>}

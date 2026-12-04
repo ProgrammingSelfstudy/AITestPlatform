@@ -453,7 +453,7 @@ pub(crate) async fn api_create_request(
     let Json(mut input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式无效，或内容太大（截图合计不要超过约 18MB）".to_string()))?;
     // 先校验必填和格式，再校验身份和节点属主：缺项的提示不依赖库
     let validated = validate(&input).map_err(|e| api_error(e, "校验失败"))?;
-    let user = crate::api::owner_check(&state, &headers, input.node_id).await?;
+    let user = crate::api::require_browser_user(&state, &headers).await?;
     if !state.app.node_exists(input.node_id).await.map_err(|e| internal("查询节点失败", e))? {
         return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
     }

@@ -27,7 +27,7 @@ async fn world() -> World {
     let user: Uuid = sqlx::query_scalar("insert into users (name) values ('测试员') returning id").fetch_one(pool).await.unwrap();
     let (node, other_node) = (Uuid::new_v4(), Uuid::new_v4());
     for n in [node, other_node] {
-        sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1, $2::jsonb, true, $3)").bind(n).bind(CAPS).bind(user).execute(pool).await.unwrap();
+        sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(n).bind(CAPS).execute(pool).await.unwrap();
         sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'DEV1', 'android', 'idle')").bind(n).execute(pool).await.unwrap();
     }
     sqlx::query(
@@ -235,20 +235,6 @@ async fn 并发新建同编号只允许一次写入_并发覆盖各自留有历�
     let history = trials::versions(pool, id).await.unwrap();
     assert_eq!(history.iter().map(|v| v.version).collect::<Vec<_>>(), vec![2, 1]);
     assert_eq!(history[1].title, initial_title);
-}
-
-#[tokio::test]
-async fn 排队后换了节点属主会取消旧主人的试跑() {
-    let w = world().await;
-    let pool = w.st.pool();
-    let (case, _) = trials::save_case(pool, w.project, w.user, &case("TC-TRANSFER", "any", "")).await.unwrap();
-    let old = trials::create_trial(pool, case, w.user, &trial(w.node, "identity")).await.unwrap();
-    let new_owner: Uuid = sqlx::query_scalar("insert into users (name) values ('新属主') returning id").fetch_one(pool).await.unwrap();
-    sqlx::query("update nodes set owner_user_id = $2 where id = $1").bind(w.node).bind(new_owner).execute(pool).await.unwrap();
-    let new_trial = trials::create_trial(pool, case, new_owner, &trial(w.node, "none")).await.unwrap();
-    assert_eq!(trials::claim(pool, w.node).await.unwrap().unwrap().id, new_trial);
-    assert_eq!(status(&w.st, "select status from trial_runs where id = $1", old).await, "cancelled");
-    assert_eq!(status(&w.st, "select status from test_accounts where id = $1", w.host_account).await, "idle");
 }
 
 #[tokio::test]

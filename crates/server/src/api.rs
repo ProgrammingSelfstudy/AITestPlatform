@@ -137,9 +137,6 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/admin/proposals/{id}/dismiss", post(crate::admin::api_dismiss))
         .route("/api/nodes/{id}/apps", get(node_apps))
         .route("/api/nodes/{id}/apps/{source}/scan", post(scan_node_app))
-        .route("/api/nodes/{id}/release", post(release_node).route_layer(authorize_write.clone()))
-        .route("/api/nodes/{id}/force-release", post(force_release_node))
-        .route("/api/nodes/{id}/claim", post(claim_node))
         .route("/api/nodes/{id}/roles/init-template", post(init_node_roles).route_layer(authorize_write.clone()))
         .route("/api/nodes/{id}/roles/{role}/check", post(check_node_role).route_layer(authorize_write.clone()))
         .route(
@@ -420,56 +417,62 @@ async fn models(State(state): State<ApiState>) -> Result<impl IntoResponse, ApiE
 
 // ---------------------------------------------------------------- 节点的角色与模型配置（每个节点各自一份）
 
+/// 花额度、占手机、改平台数据的操作：要用设了密码的账号登录。
 pub(crate) async fn require_browser_user(state: &ApiState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
-    users::browser_user(state.app.pool(), headers)
+    let user = users::browser_user(state.app.pool(), headers)
         .await
         .map_err(|e| internal("校验用户失败", e))?
         .require()
-        .map_err(|message| (StatusCode::UNAUTHORIZED, message.into()))
-}
-
-/// 保存角色、检测和检查本机应用都需要确认发起人和节点属主。
-/// 别人的节点、没有属主的节点一律 403，不存在 404。**只读的查看不走这里**——数据是公开的，谁都能看，只是不能用别人的额度。
-async fn require_owned(state: &ApiState, headers: &axum::http::HeaderMap, id: &str) -> Result<Uuid, ApiError> {
-    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
-    let user = require_browser_user(state, headers).await?;
-    match crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))? {
-        crate::users::NodeOwner::Owned => Ok(node),
-        crate::users::NodeOwner::Missing => Err((StatusCode::NOT_FOUND, "没有这个节点".to_string())),
-        crate::users::NodeOwner::NotYours => Err((StatusCode::FORBIDDEN, "这是别人的节点：你能看，但只能修改和使用自己的节点（用的是各人自己的额度）".to_string())),
+        .map_err(|message| (StatusCode::UNAUTHORIZED, message.to_string()))?;
+    if !users::has_password(state.app.pool(), user).await.map_err(|e| internal("校验用户失败", e))? {
+        return Err((StatusCode::UNAUTHORIZED, users::NEED_PASSWORD_MESSAGE.into()));
     }
+    Ok(user)
 }
 
-/// 只读查看用：节点要存在；顺便告诉前端「这个节点是不是你的」，好决定哪些按钮可用。
-/// 没填名字时 `mine = null`。名字未登记或需要登录时 `mine = false`，并返回提示。
+/// 节点上的角色配置、检测和本机应用检查只给管理员。节点不存在 404。
+/// **只读的查看不走这里**——数据是公开的，谁都能看。
+async fn require_node_admin(state: &ApiState, headers: &axum::http::HeaderMap, id: &str) -> Result<Uuid, ApiError> {
+    crate::configs::require_admin(state, headers).await?;
+    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
+    if !state.app.node_exists(node).await.map_err(|e| internal("查询节点失败", e))? {
+        return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
+    }
+    Ok(node)
+}
+
+/// 只读查看用：节点要存在；顺便告诉前端当前账号能不能用、能不能管，好决定哪些按钮可用。
+/// 没填名字时 `mine = null`。名字未登记、需要登录或没设密码时 `mine = false`，并返回提示。
 async fn viewer(state: &ApiState, headers: &axum::http::HeaderMap, id: &str) -> Result<(Uuid, Viewer), ApiError> {
     let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
     let exists = state.app.node_exists(node).await.map_err(|e| internal("查询节点失败", e))?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
     }
+    let refused = |why: String| Viewer { mine: Some(false), name_problem: Some(why), can_manage: false };
     let viewer = match users::browser_user(state.app.pool(), headers).await.map_err(|e| internal("校验用户失败", e))? {
         BrowserUser::Identified(user) => {
-            let owned = matches!(crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))?, crate::users::NodeOwner::Owned);
-            // 节点没有主人：这个名字可以认领它（页面显示「认领这个节点」）
-            let unowned: bool = !owned
-                && sqlx::query_scalar("select owner_user_id is null from nodes where id = $1").bind(node).fetch_one(state.app.pool()).await.map_err(|e| internal("查询节点属主失败", e))?;
-            let name_problem = unowned.then(|| "这个节点还没有主人：点「认领这个节点」就归你，用的是你自己的额度".to_string());
-            Viewer { mine: Some(owned), name_problem, unowned }
+            if users::has_password(state.app.pool(), user).await.map_err(|e| internal("校验用户失败", e))? {
+                let can_manage = crate::configs::require_admin(state, headers).await.is_ok();
+                Viewer { mine: Some(true), name_problem: None, can_manage }
+            } else {
+                refused(users::NEED_PASSWORD_MESSAGE.into())
+            }
         }
-        BrowserUser::Unspecified => Viewer { mine: None, name_problem: None, unowned: false },
-        BrowserUser::Unregistered(name) => Viewer { mine: Some(false), name_problem: Some(format!("「{name}」还没有登记：没有任何节点是用这个名字（NODE_USER_NAME）启动的")), unowned: false },
-        BrowserUser::LoginRequired => Viewer { mine: Some(false), name_problem: Some(users::NEED_LOGIN_MESSAGE.into()), unowned: false },
+        BrowserUser::Unspecified => Viewer { mine: None, name_problem: None, can_manage: false },
+        BrowserUser::Unregistered(name) => refused(format!("没有「{name}」这个账号")),
+        BrowserUser::LoginRequired => refused(users::NEED_LOGIN_MESSAGE.into()),
     };
     Ok((node, viewer))
 }
 
 #[derive(Serialize)]
 struct Viewer {
+    /// 能不能用这个节点发起任务
     mine: Option<bool>,
     name_problem: Option<String>,
-    /// 节点还没有主人，当前名字可以认领
-    unowned: bool,
+    /// 能不能改角色、触发检测（管理员）
+    can_manage: bool,
 }
 
 #[derive(Serialize)]
@@ -501,7 +504,7 @@ async fn set_node_roles(
     headers: axum::http::HeaderMap,
     body: Result<Json<SetRolesRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
+    let node = require_node_admin(&state, &headers, &id).await?;
     let Json(request) = body.map_err(|_| bad_request("角色配置格式无效"))?;
     let configs: Vec<RoleConfig> = request.roles.iter().map(|r| r.config.clone()).collect();
     // 岗位上限来自参数配置（role_limit），配置缺失或写坏时用代码里的默认值
@@ -539,25 +542,13 @@ async fn push_roles(state: &ApiState, node: Uuid, roles: Vec<protocol::RoleSet>)
 
 /// 用服务端 `models.json` 里的角色给节点做初始配置（不带 Key）。只在节点还没有任何角色时允许，不覆盖已有配置。
 async fn init_node_roles(State(state): State<ApiState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
+    let node = require_node_admin(&state, &headers, &id).await?;
     if state.app.roles_report(node).is_some_and(|r| !r.roles.is_empty()) {
         return Err((StatusCode::CONFLICT, "节点已经有角色配置，不能用模板覆盖".to_string()));
     }
     let (_, models) = read_models(&state.paths.models).await?;
     let roles = models.roles.into_iter().map(|config| protocol::RoleSet { config, api_key: None }).collect();
     push_roles(&state, node, roles).await
-}
-
-/// 解除节点绑定：只有这个节点的主人能解除。解除后节点没有主人，任何人可以认领。
-/// 注意：节点若仍用原来的 `NODE_USER_NAME` 启动，重新连上来会再绑回去。
-async fn release_node(State(state): State<ApiState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
-    clear_owner(&state, node).await
-}
-
-async fn clear_owner(state: &ApiState, node: Uuid) -> Result<StatusCode, ApiError> {
-    sqlx::query("update nodes set owner_user_id = null where id = $1").bind(node).execute(state.app.pool()).await.map_err(|e| internal("解除节点绑定失败", e))?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -575,48 +566,8 @@ fn password_locked() -> ApiError {
     (StatusCode::TOO_MANY_REQUESTS, "密码尝试次数过多，请等待 5 分钟后再试".into())
 }
 
-/// 认领一个没有主人的节点：要先说明你是谁（有密码的名字要登录）。
-/// 已经是你的：直接成功；属于别人：409，不能抢；认领和占用在同一条 update 里，两人同时认领只有一个成功。
-async fn claim_node(State(state): State<ApiState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
-    let user = require_browser_user(&state, &headers).await?;
-    let done = sqlx::query("update nodes set owner_user_id = $1 where id = $2 and owner_user_id is null")
-        .bind(user)
-        .bind(node)
-        .execute(state.app.pool())
-        .await
-        .map_err(|e| internal("认领节点失败", e))?;
-    if done.rows_affected() == 1 {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    match crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))? {
-        crate::users::NodeOwner::Owned => Ok(StatusCode::NO_CONTENT),
-        crate::users::NodeOwner::Missing => Err((StatusCode::NOT_FOUND, "没有这个节点".to_string())),
-        crate::users::NodeOwner::NotYours => Err((StatusCode::CONFLICT, "这个节点已经有主人了，不能认领；让主人或管理员先解除绑定".to_string())),
-    }
-}
-
-/// 管理员强制解除：用管理员账号（名字 + 密码）验证，不要求是节点主人，节点离线也行。
-async fn force_release_node(State(state): State<ApiState>, Path(id): Path<String>, body: Result<Json<Credentials>, JsonRejection>) -> Result<StatusCode, ApiError> {
-    let Json(body) = body.map_err(|e| (e.status(), "管理员账号或密码格式无效".into()))?;
-    let name = body.name.trim();
-    let checked = state.app.0.password_auth.check(state.app.pool(), name, body.password, true)
-        .await.map_err(|_| credential_error("校验管理员失败"))?;
-    match checked {
-        PasswordCheck::Matched(_) => {}
-        PasswordCheck::Rejected => return Err((StatusCode::FORBIDDEN, "管理员账号或密码不对".into())),
-        PasswordCheck::Locked => return Err(password_locked()),
-    }
-    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
-    if !state.app.node_exists(node).await.map_err(|e| internal("查询节点失败", e))? {
-        return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
-    }
-    tracing::warn!("管理员 {name} 强制解除节点 {node} 的绑定");
-    clear_owner(&state, node).await
-}
-
 async fn check_node_role(State(state): State<ApiState>, Path((id, role)): Path<(String, String)>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
+    let node = require_node_admin(&state, &headers, &id).await?;
     if !state.app.roles_report(node).is_some_and(|r| r.roles.iter().any(|x| x.config.id == role)) {
         return Err((StatusCode::NOT_FOUND, "节点上没有这个角色".to_string()));
     }
@@ -628,7 +579,7 @@ async fn check_node_role(State(state): State<ApiState>, Path((id, role)): Path<(
 
 // ---------------------------------------------------------------- 登记名字和浏览器会话
 
-/// 所有登记过的名字（节点启动带 `NODE_USER_NAME` 时登记），给页面「我是谁」做提示。名字不是机密。
+/// 所有登记过的名字，给页面「我是谁」做提示。名字不是机密。
 async fn list_users(State(state): State<ApiState>) -> Result<impl IntoResponse, ApiError> {
     let names = crate::users::list_names(state.app.pool()).await.map_err(|e| internal("查询用户失败", e))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(names)))
@@ -638,9 +589,6 @@ async fn list_users(State(state): State<ApiState>) -> Result<impl IntoResponse, 
 struct NewUser {
     name: String,
     password: String,
-    /// 顺便认领的节点（没有主人的才行）；不填就只创建名字
-    #[serde(default)]
-    claim_node: Option<Uuid>,
 }
 
 /// 页面上创建名字：输入名字和密码，名字没被占就登记成功。密码只存哈希，不回显、不进日志。
@@ -653,10 +601,9 @@ async fn create_user(State(state): State<ApiState>, body: Result<Json<NewUser>, 
     if !(crate::users::MIN_PASSWORD_CHARS..=crate::users::MAX_PASSWORD_CHARS).contains(&chars) {
         return Err((StatusCode::BAD_REQUEST, format!("密码要 {} 到 {} 个字符", crate::users::MIN_PASSWORD_CHARS, crate::users::MAX_PASSWORD_CHARS)));
     }
-    match users::register_with_password(state.app.pool(), &name, &body.password, body.claim_node).await.map_err(|_| credential_error("创建名字失败"))? {
+    match users::register_with_password(state.app.pool(), &name, &body.password).await.map_err(|_| credential_error("创建名字失败"))? {
         crate::users::Register::Created => Ok((StatusCode::CREATED, Json(serde_json::json!({ "name": name })))),
         crate::users::Register::Taken => Err((StatusCode::CONFLICT, format!("「{name}」已经有人用了，换一个名字"))),
-        crate::users::Register::NodeUnavailable => Err((StatusCode::CONFLICT, "这个节点不存在，或已经有主人了；名字没有创建，请换一个节点或不选节点".to_string())),
     }
 }
 
@@ -721,7 +668,7 @@ async fn node_apps(State(state): State<ApiState>, Path(id): Path<String>, header
 /// 让节点检查本机有没有这个应用、怎么登录的、有哪些模型。只跑本地命令，不调模型、不花额度，所以不要审核口令，
 /// 但仍要个人令牌且节点是自己的。
 async fn scan_node_app(State(state): State<ApiState>, Path((id, source)): Path<(String, String)>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
+    let node = require_node_admin(&state, &headers, &id).await?;
     let source = parse_source(&source).ok_or((StatusCode::NOT_FOUND, "没有这个应用".to_string()))?;
     if !state.app.send_to(node, protocol::ServerMsg::ScanApp { source }).await {
         return Err((StatusCode::CONFLICT, "节点离线，无法检查本机环境".to_string()));
@@ -768,15 +715,6 @@ fn run_error(error: RunError, action: &str) -> ApiError {
     (status, error.to_string())
 }
 
-/// 校验发起人和节点属主（规则 9：只能用自己的节点）。节点不存在时交给后面的校验。
-pub(crate) async fn owner_check(state: &ApiState, headers: &axum::http::HeaderMap, node: Uuid) -> Result<Uuid, ApiError> {
-    let user = require_browser_user(state, headers).await?;
-    match crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))? {
-        crate::users::NodeOwner::NotYours => Err((StatusCode::FORBIDDEN, "只能使用自己的节点发起任务（数据大家都能看、都能跑，但用的是各人自己的额度）".to_string())),
-        crate::users::NodeOwner::Owned | crate::users::NodeOwner::Missing => Ok(user),
-    }
-}
-
 async fn create_task(
     State(state): State<ApiState>,
     headers: axum::http::HeaderMap,
@@ -794,7 +732,7 @@ async fn create_task(
     let mut owner_checked = false;
     let candidates: Vec<RoleConfig> = match report {
         Some(report) => {
-            owner_check(&state, &headers, request.node_id).await?;
+            require_browser_user(&state, &headers).await?;
             owner_checked = true;
             if report.roles.is_empty() {
                 return Err(bad_request("该节点还没有配置角色，请先在「角色与模型」页配置，或用模板初始化"));
@@ -849,7 +787,7 @@ async fn create_task(
         }
     }
     if !owner_checked {
-        owner_check(&state, &headers, request.node_id).await?;
+        require_browser_user(&state, &headers).await?;
     }
     let task = NewTask {
         project: request.project,

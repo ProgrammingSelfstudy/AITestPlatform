@@ -13,7 +13,7 @@ import "./admin.css";
 /**
  * 管理员：读需求文档和各模块现状，和你聊天，**只提议，你点确认才执行**。
  * - 管理员没有任何工具：不能读文件、不能调接口、不能自己派任务，也不能批准用例；
- * - 提议是卡片：「确认」才由服务端用你的身份、在你的节点上执行；「忽略」不执行任何东西；
+ * - 提议是卡片：「确认」才由服务端用你的身份、在节点上执行；「忽略」不执行任何东西；
  * - 回答由你自己节点上的管理员角色生成，花的是你自己的额度（规则 9）。
  */
 
@@ -28,7 +28,7 @@ function describe(p: AdminProposal): { title: string; detail: string } {
   if (p.kind === "create_module") return { title: `新建模块「${p.args.name ?? ""}」`, detail: "确认后建一个空模块，之后可以给它生成用例" };
   if (p.kind === "generate_cases") return { title: `给模块「${p.args.module ?? ""}」生成用例`, detail: "需要你补上 UI 链接和区域截图，所以确认后会打开预填好的表单，由你提交" };
   const codes = p.args.case_codes ?? [];
-  return { title: `对模块「${p.args.module ?? ""}」发起测试（${codes.length} 条已批准的用例）`, detail: `确认后用你的节点建测试任务：${codes.join("、")}` };
+  return { title: `对模块「${p.args.module ?? ""}」发起测试（${codes.length} 条已批准的用例）`, detail: `确认后建测试任务：${codes.join("、")}` };
 }
 
 type Pending = { kind: "send"; text: string } | { kind: "confirm"; proposal: AdminProposal };
@@ -137,12 +137,12 @@ export default function AdminChat({ moduleId }: { moduleId?: string }) {
 
       <div className="adm-who">
         <label htmlFor="adm-name">我是谁</label>
-        <Input id="adm-name" aria-label="我是谁" autoComplete="off" allowClear maxLength={40} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder="你的名字（和启动节点时设的 NODE_USER_NAME 一致）" />
+        <Input id="adm-name" aria-label="我是谁" autoComplete="off" allowClear maxLength={40} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder="你登录账号的名字" />
         <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={loadError} onForget={forget}
           onCreated={setUserName} onLogin={() => { setError(null); reload(); }} className="adm-who-hint" />
       </div>
 
-      {!trimmedName && <Alert type="info" showIcon title="先填「我是谁」" description="对话是各人自己的；回答由你自己节点上的管理员角色生成，用你自己的额度。你的节点要先在「角色与模型」页配一个「管理员」角色并检测通过。" />}
+      {!trimmedName && <Alert type="info" showIcon title="先填「我是谁」" description="对话是各人自己的；回答由节点上的「管理员」角色生成。要先由管理员在「角色与模型」页配好并检测通过。" />}
       {loadError && <Alert type="error" showIcon title="无法读取对话" description={loadError} />}
       {error && <Alert type="error" showIcon title="没有成功" description={<span className="adm-wrap">{error}</span>} closable onClose={() => setError(null)} />}
       {notice && <Alert type="success" showIcon title="已执行" description={<span className="adm-wrap">{notice}</span>} closable onClose={() => setNotice(null)} />}

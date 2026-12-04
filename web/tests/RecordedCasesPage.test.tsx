@@ -22,7 +22,7 @@ const recorded = (over: Partial<RecordedCase> = {}): RecordedCase => ({
 });
 
 const nodes: NodeView[] = [{
-  node_id: NODE, online: true, owner: "测试员", caps: { node_version: "t", os: "macos", model_sources: [] }, last_seen: "2026-11-27T08:00:00Z",
+  node_id: NODE, online: true, caps: { node_version: "t", os: "macos", model_sources: [] }, last_seen: "2026-11-27T08:00:00Z",
   devices: [{ serial: "RF8Y406QHZX", platform: "android", model: "SM_A165F", os_version: "16", screen_w: 1080, screen_h: 2340, status: "idle" }],
 }];
 
@@ -86,8 +86,8 @@ test("试跑：要账号的用例不能选「不用账号」；选手机和用�
   await userEvent.click(await screen.findByRole("button", { name: /试\s*跑/ }));
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByRole("radio", { name: "不用账号" })).toBeDisabled();
-  // 自己只有一个在线节点：自动选上
-  await waitFor(() => expect(within(dialog).getByText(/测试员 的节点/)).toBeInTheDocument());
+  // 只有一个在线节点：自动选上
+  await waitFor(() => expect(within(dialog).getByText(/执行节点 ·/)).toBeInTheDocument());
   await userEvent.click(within(dialog).getByLabelText("手机"));
   await userEvent.click(await screen.findByText(/SM_A165F · RF8Y406QHZX · 空闲/));
   await userEvent.click(within(dialog).getByLabelText("用户类型"));

@@ -69,7 +69,7 @@ export default function NodesPage() {
       <div className="page-heading">
         <div className="page-title-block">
           <Typography.Title level={3}>节点与设备</Typography.Title>
-          <p className="page-desc">实时监控在线执行节点、模型来源能力与真机空闲状态；任务只能在发起人自己的节点上执行，离线节点自动降低视觉权重。</p>
+          <p className="page-desc">实时监控在线执行节点、模型来源能力与真机空闲状态；任务在服务器这台电脑上执行，离线节点自动降低视觉权重。</p>
         </div>
       </div>
       {error ? (

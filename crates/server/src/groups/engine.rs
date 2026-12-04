@@ -155,11 +155,11 @@ pub fn advance(app: AppState, group: Uuid) -> Advance {
     })
 }
 
-/// 建群人的节点里找一个在线、且这个角色检测通过的。
-async fn node_for_role(app: &AppState, creator: Uuid, role: &str) -> Result<Result<Uuid, String>, sqlx::Error> {
-    let owned: Vec<Uuid> = sqlx::query_scalar("select id from nodes where owner_user_id = $1 order by id").bind(creator).fetch_all(app.pool()).await?;
+/// 在线节点里找一个这个角色检测通过的。
+async fn node_for_role(app: &AppState, role: &str) -> Result<Result<Uuid, String>, sqlx::Error> {
+    let nodes: Vec<Uuid> = sqlx::query_scalar("select id from nodes order by id").fetch_all(app.pool()).await?;
     let mut online = false;
-    for node in owned {
+    for node in nodes {
         if !app.node_connected(node).await {
             continue;
         }
@@ -170,9 +170,9 @@ async fn node_for_role(app: &AppState, creator: Uuid, role: &str) -> Result<Resu
         }
     }
     Ok(Err(if online {
-        format!("建群人在线的节点上没有检测通过的角色「{role}」，请到「角色与模型」页检测后再继续")
+        format!("在线的节点上没有检测通过的角色「{role}」，请管理员到「角色与模型」页检测后再继续")
     } else {
-        "建群人没有在线的节点，节点上线后再继续".into()
+        "节点没有在线，上线后再继续".into()
     }))
 }
 
@@ -190,7 +190,7 @@ async fn start(app: &AppState, group: Uuid, member_id: Uuid) -> Result<Option<St
         Server(openai::ServerRole, i64),
     }
     let via = match (&member.node_role_id, member.server_role_id) {
-        (Some(role), _) => match node_for_role(app, creator, role).await? {
+        (Some(role), _) => match node_for_role(app, role).await? {
             Ok(node) => Via::Node(node, role.clone()),
             Err(why) => return Ok(Some(why)),
         },
@@ -339,8 +339,7 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
 
     // 走查要看节点在不在线，得在开事务之前查
     let host = if done.actions.iter().any(|a| a.kind == "request_walkthrough") {
-        let creator: Uuid = sqlx::query_scalar("select creator_user_id from groups where id = $1").bind(group).fetch_one(pool).await?;
-        walkthrough::find_host(app, creator).await?
+        walkthrough::find_host(app).await?
     } else {
         Err(String::new())
     };

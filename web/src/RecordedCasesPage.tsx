@@ -50,7 +50,7 @@ export default function RecordedCasesPage() {
       <h1 className="page-title">录制用例</h1>
       <p className="page-subtitle">在「录制测试」里录好并保存到平台的用例。可以指定自己节点上的手机、选账号试跑；账号密码只在执行节点运行时注入，页面只看到昵称。</p>
       <Space style={{ marginBottom: 12 }} wrap>
-        <Input aria-label="我是谁" style={{ width: 260 }} maxLength={40} placeholder="我是谁（你的名字，试跑只能用自己的节点）" value={userName} onChange={(e) => changeName(e.target.value)} />
+        <Input aria-label="我是谁" style={{ width: 260 }} maxLength={40} placeholder="我是谁（登录账号名）" value={userName} onChange={(e) => changeName(e.target.value)} />
         <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={write.error} onForget={() => { forgetUserName(); setUserName(""); setExpiresAt(null); }} onLogin={() => write.setError(null)} />
       </Space>
       {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 12 }} />}
@@ -253,9 +253,9 @@ function TrialDialog({ recorded, userName, onClose, onCreated }: { recorded: Rec
         setNodes(n);
         setIdentities(ids.options);
         setAccounts(accs);
-        // 默认选自己的在线节点（只有一个时）
-        const mine = n.filter((x) => x.online && x.owner && x.owner === userName.trim());
-        if (mine.length === 1) setNodeId(mine[0].node_id);
+        // 只有一个在线节点时默认选它
+        const online = n.filter((x) => x.online);
+        if (online.length === 1) setNodeId(online[0].node_id);
       })
       .catch((e) => { if (!ac.signal.aborted) setLoadError(e instanceof Error ? e.message : String(e)); });
     return () => ac.abort();
@@ -279,13 +279,13 @@ function TrialDialog({ recorded, userName, onClose, onCreated }: { recorded: Rec
       {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 8 }} />}
       <Space direction="vertical" style={{ width: "100%" }}>
         <div>
-          <div className="trial-label">节点（只能用自己的节点）</div>
+          <div className="trial-label">节点</div>
           <Select aria-label="节点" style={{ width: "100%" }} value={nodeId} loading={!nodes} placeholder="选择节点"
             onChange={(v) => { setNodeId(v); setSerial(undefined); }}
             options={(nodes ?? []).map((n) => ({
               value: n.node_id,
               disabled: !n.online,
-              label: `${n.owner ? `${n.owner} 的节点` : "无属主节点"} · ${n.node_id.slice(0, 8)} · ${n.online ? `在线，${n.devices.length} 台手机` : "离线"}`,
+              label: `执行节点 · ${n.node_id.slice(0, 8)} · ${n.online ? `在线，${n.devices.length} 台手机` : "离线"}`,
             }))} />
         </div>
         <div>

@@ -84,10 +84,10 @@ struct Writer {
     reviewer: Option<String>,
 }
 
-/// 建群人在线节点上检测通过的测试用例角色；成员自己绑的就是这类角色时优先用它。
-async fn find_writer(app: &AppState, creator: Uuid, preferred: Option<&str>, reviewer: Option<&str>) -> Result<Option<Writer>, sqlx::Error> {
-    let owned: Vec<Uuid> = sqlx::query_scalar("select id from nodes where owner_user_id = $1 order by id").bind(creator).fetch_all(app.pool()).await?;
-    for node in owned {
+/// 在线节点上检测通过的测试用例角色；成员自己绑的就是这类角色时优先用它。
+async fn find_writer(app: &AppState, preferred: Option<&str>, reviewer: Option<&str>) -> Result<Option<Writer>, sqlx::Error> {
+    let nodes: Vec<Uuid> = sqlx::query_scalar("select id from nodes order by id").fetch_all(app.pool()).await?;
+    for node in nodes {
         if !app.node_connected(node).await {
             continue;
         }
@@ -124,7 +124,7 @@ async fn start(app: &AppState, group: Uuid) -> Result<Option<String>, sqlx::Erro
     let creator: Uuid = t.get("creator_user_id");
     let (preferred, reviewer): (Option<String>, Option<String>) = (t.get("writer_role"), t.get("reviewer_role"));
     // 看节点在不在线要在开事务之前
-    let writer = find_writer(app, creator, preferred.as_deref(), reviewer.as_deref()).await?;
+    let writer = find_writer(app, preferred.as_deref(), reviewer.as_deref()).await?;
 
     let mut tx = pool.begin().await?;
     let g = sqlx::query("select status, budget_casegen, used_casegen from groups where id = $1 for update").bind(group).fetch_one(&mut *tx).await?;

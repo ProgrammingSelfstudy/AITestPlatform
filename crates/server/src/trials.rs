@@ -546,21 +546,12 @@ async fn pick_account(conn: &mut PgConnection, project: Uuid, serial: &str, iden
 pub async fn claim(pool: &PgPool, node_id: Uuid) -> Result<Option<Claimed>, sqlx::Error> {
     // 超时清理单独提交，不和后面的早退放在同一个事务里
     expire_stale(pool, Some(node_id)).await?;
-    let queued: Vec<(Uuid, String, Option<Uuid>)> = sqlx::query_as("select id, serial, requested_by from trial_runs where node_id = $1 and status = 'queued' order by requested_at, id")
+    let queued: Vec<(Uuid, String)> = sqlx::query_as("select id, serial from trial_runs where node_id = $1 and status = 'queued' order by requested_at, id")
         .bind(node_id)
         .fetch_all(pool)
         .await?;
-    for (trial_id, serial, requested_by) in queued {
+    for (trial_id, serial) in queued {
         let mut tx = pool.begin().await?;
-        // 属主可在排队期间变化。持有共享行锁直到领取提交，避免节点刚换人又派发旧主人的任务。
-        let owner: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1 for share")
-            .bind(node_id).fetch_one(&mut *tx).await?;
-        if owner.is_none() || owner != requested_by {
-            sqlx::query("update trial_runs set status = 'cancelled', detail = '节点属主已变更', finished_at = clock_timestamp() where id = $1 and status = 'queued'")
-                .bind(trial_id).execute(&mut *tx).await?;
-            tx.commit().await?;
-            continue;
-        }
         // 先锁设备行，和派发 run、领取回归串行化；占用按事实判断（活跃 run、运行中的回归和试跑）
         let device: Option<(Uuid, String)> = sqlx::query_as("select id, status from devices where node_id = $1 and serial = $2 for update").bind(node_id).bind(&serial).fetch_optional(&mut *tx).await?;
         let Some((device_id, status)) = device else { continue };

@@ -277,11 +277,25 @@ fn enc(name: &str) -> String {
     name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// 造一个用户并把节点交给他，返回请求头里用的名字（已编码）。
-async fn owner_token(w: &World, name: &str) -> String {
-    let user = server::users::ensure_user_for_test(w.st.pool(), name).await.unwrap();
-    sqlx::query("update nodes set owner_user_id = $1 where id = $2").bind(user).bind(w.node).execute(w.st.pool()).await.unwrap();
+/// 登记一个登录着的账号，返回请求头里用的名字（已编码）。
+async fn login(w: &World, name: &str) -> String {
+    server::test_support::login_as(w.st.pool(), name).await;
     enc(name)
+}
+
+/// 请求头里的名字解码后对应的测试会话令牌。
+fn session(encoded: &str) -> String {
+    let (mut out, mut rest) = (Vec::new(), encoded.as_bytes());
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'%' {
+            out.push(u8::from_str_radix(std::str::from_utf8(&tail[..2]).unwrap(), 16).unwrap());
+            rest = &tail[2..];
+        } else {
+            out.push(b);
+            rest = tail;
+        }
+    }
+    server::test_support::session_token(&String::from_utf8(out).unwrap())
 }
 
 /// 页面发起：POST /api/scripts/{id}/regress，返回状态码和正文。
@@ -289,6 +303,7 @@ async fn page_request(w: &World, script: Uuid, token: &str, node: Uuid) -> (u16,
     let response = reqwest::Client::new()
         .post(format!("http://{}/api/scripts/{script}/regress", w.addr))
         .header("x-user-name", token)
+        .header("x-user-token", session(token))
         .header("x-requested-with", "ai-test-platform")
         .json(&json!({"node_id": node}))
         .send()
@@ -306,7 +321,7 @@ async fn request_row(w: &World, id: &str) -> (String, String, Option<String>) {
 async fn 页面发起回归_节点领取跑完回报_结论和请求状态都记下() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
 
@@ -330,7 +345,7 @@ async fn 页面发起回归_节点领取跑完回报_结论和请求状态都记
 async fn 回归失败是结论_请求算完成_环境问题没有结论_请求算失败() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "FAIL").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -343,7 +358,7 @@ async fn 回归失败是结论_请求算完成_环境问题没有结论_请求�
 
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "ENVFAIL").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -356,15 +371,15 @@ async fn 回归失败是结论_请求算完成_环境问题没有结论_请求�
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn 只能发到自己的节点_只有获准版本_不能重复排队() {
+async fn 要登录账号_只有获准版本_不能重复排队() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
-    server::users::ensure_user_for_test(w.st.pool(), "乙").await.unwrap();
+    let token = login(&w, "甲").await;
+    sqlx::query("insert into users (name) values ('乙')").execute(w.st.pool()).await.unwrap(); // 没设密码
     let stranger = enc("乙");
     let script = approved(&w, "PASS").await;
     let candidate_script = candidate(&w, "PASS2").await;
 
-    assert_eq!(page_request(&w, script, &stranger, w.node).await.0, 403, "别人的节点不能用");
+    assert_eq!(page_request(&w, script, &stranger, w.node).await.0, 401, "没设密码的名字不能占手机");
     assert_eq!(page_request(&w, script, "u_bad", w.node).await.0, 401);
     assert_eq!(page_request(&w, script, "", w.node).await.0, 401);
     assert_eq!(page_request(&w, script, &token, Uuid::new_v4()).await.0, 404, "没有这个节点");
@@ -381,7 +396,7 @@ async fn 只能发到自己的节点_只有获准版本_不能重复排队() {
 async fn 回归占着手机时不派任务_设备忙时不领回归() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     page_request(&w, script, &token, w.node).await;
@@ -411,7 +426,7 @@ async fn 排队期间脚本被下线_不回归_不占手机() {
     use server::scripts::{transition, ScriptStatus};
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -443,14 +458,14 @@ async fn 获准版本换了就不回归_不把别的版本的结果记成这次(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 带节点凭证不能替人排队_页面身份可以() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let post = |extra: Option<(&'static str, String)>| {
         let url = format!("http://{}/api/scripts/{script}/regress", w.addr);
         let token = token.clone();
         let node = w.node;
         async move {
-            let mut request = reqwest::Client::new().post(url).header("x-user-name", token).header("x-requested-with", "ai-test-platform").json(&json!({"node_id": node}));
+            let mut request = reqwest::Client::new().post(url).header("x-user-name", &token).header("x-user-token", session(&token)).header("x-requested-with", "ai-test-platform").json(&json!({"node_id": node}));
             if let Some((name, value)) = extra {
                 request = request.header(name, value);
             }
@@ -466,20 +481,20 @@ async fn 带节点凭证不能替人排队_页面身份可以() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn 取消只能取消排队中的_且只能是自己的节点() {
+async fn 取消只能取消排队中的_要登录账号() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
-    server::users::ensure_user_for_test(w.st.pool(), "乙").await.unwrap();
+    let token = login(&w, "甲").await;
+    sqlx::query("insert into users (name) values ('乙')").execute(w.st.pool()).await.unwrap(); // 没设密码
     let stranger = enc("乙");
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
     let cancel = |token: String, id: String| {
         let url = format!("http://{}/api/regression-requests/{id}/cancel", w.addr);
-        async move { reqwest::Client::new().post(url).header("x-user-name", token).header("x-requested-with", "ai-test-platform").header("content-type", "application/json").send().await.unwrap().status().as_u16() }
+        async move { reqwest::Client::new().post(url).header("x-user-name", &token).header("x-user-token", session(&token)).header("x-requested-with", "ai-test-platform").header("content-type", "application/json").send().await.unwrap().status().as_u16() }
     };
-    assert_eq!(cancel(stranger, id.clone()).await, 403);
-    assert_eq!(request_row(&w, &id).await.0, "queued", "别人取消不了");
+    assert_eq!(cancel(stranger, id.clone()).await, 401);
+    assert_eq!(request_row(&w, &id).await.0, "queued", "没设密码的名字取消不了");
     assert_eq!(cancel(token.clone(), id.clone()).await, 204);
     assert_eq!(request_row(&w, &id).await.0, "cancelled");
     assert_eq!(cancel(token.clone(), id.clone()).await, 409, "已经取消，不能再取消（请求存在，只是状态不对）");
@@ -496,7 +511,7 @@ async fn 取消只能取消排队中的_且只能是自己的节点() {
 async fn 节点重启作废没回报的请求_超时也会释放设备() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -520,7 +535,7 @@ async fn 节点重启作废没回报的请求_超时也会释放设备() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 别的节点的请求不会被本节点领走_回报也不行() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let other = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(other).bind(CAPS).execute(w.st.pool()).await.unwrap();
@@ -545,7 +560,7 @@ async fn device_status(w: &World, node: Uuid) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 超时清理在设备看起来忙时也要生效_不能被早退回滚() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
@@ -567,7 +582,7 @@ async fn 超时清理在设备看起来忙时也要生效_不能被早退回滚(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 后台定时清理不依赖节点轮询_释放设备() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
@@ -584,7 +599,7 @@ async fn 后台定时清理不依赖节点轮询_释放设备() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 领取时设备行被真正改写_回报后放回空闲_有任务时不放() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     page_request(&w, script, &token, w.node).await;
     let claimed = regress_requests::claim(w.st.pool(), w.node, "DEV0").await.unwrap().unwrap();
@@ -603,7 +618,7 @@ async fn 领取时设备行被真正改写_回报后放回空闲_有任务时不
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 回报请求结果的状态码分得清_不存在_不是你的_已不是运行中() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let other = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(other).bind(CAPS).execute(w.st.pool()).await.unwrap();
@@ -620,7 +635,7 @@ async fn 回报请求结果的状态码分得清_不存在_不是你的_已不�
 async fn 回归期间持有本地设备锁_本地的录屏和收尾没结束就不碰手机() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
@@ -643,7 +658,7 @@ async fn 回归期间持有本地设备锁_本地的录屏和收尾没结束就�
 async fn 回归的输出和请求说明里不带设备序列号() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "SERIAL").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;

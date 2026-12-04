@@ -32,10 +32,10 @@ function serve(roles: RoleView[], online = true) {
     const path = String(input);
     if (init?.method === "POST") return new Response(null, { status: 202 });
     if (path === "/api/nodes") return Response.json(nodes);
-    // 查看是公开的：谁都能看。mine：没填名字为 null；填了名字，是节点主人为 true，否则 false
+    // 查看是公开的：谁都能看。mine：没登录为 null；登录了都能用；can_manage：是不是管理员
     if (path === `/api/nodes/${NODE}/roles`) {
       const name = nameOf(init);
-      return Response.json({ online, roles, mine: name === null ? null : name === OWNER, name_problem: null });
+      return Response.json({ online, roles, mine: name === null ? null : true, can_manage: name === OWNER, name_problem: null });
     }
     // 页面顶部的「选应用」面板也会读应用检查结果；这里不关心内容，给一个正常的空结果，免得它因为 404 反复报错重绘
     if (path === `/api/nodes/${NODE}/apps`) return Response.json({ online, mine: nameOf(init) === OWNER ? true : null, name_problem: null, apps: ["claude_cli", "codex_exec", "agy", "deepseek"].map((source) => ({ source, scanned: false })) });
@@ -77,13 +77,13 @@ test("没登录也能看角色，但是只读：不能检查、不能创建，�
   expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 });
 
-test("登录的是别人的账号：能看，但不能改（节点是别人的，用的是他的额度）", async () => {
+test("登录的是普通账号：能看，但不能改角色", async () => {
   serve([role("a", "executor", "codex_exec", "ok", null)]);
   const user = userEvent.setup();
   rememberUserName("路人甲");
   render(<RolesPage />);
   expect((await screen.findAllByText("角色-a")).length).toBeGreaterThan(0);
-  expect((await screen.findAllByText(/这是别人的节点/)).length).toBeGreaterThan(0);
+  expect((await screen.findAllByText(/只有管理员能检查本机环境/)).length).toBeGreaterThan(0);
   // 编辑抽屉默认不开：点名称打开，里面的按钮不能用
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "角色-a" }));
@@ -164,7 +164,7 @@ function serveWithModels(roles: RoleView[]) {
     const path = String(input);
     if (init?.method === "POST") return new Response(null, { status: 202 });
     if (path === "/api/nodes") return Response.json(nodes);
-    if (path === `/api/nodes/${NODE}/roles`) return Response.json({ online: true, roles, mine: nameOf(init) === OWNER, name_problem: null });
+    if (path === `/api/nodes/${NODE}/roles`) return Response.json({ online: true, roles, mine: true, can_manage: nameOf(init) === OWNER, name_problem: null });
     if (path === `/api/nodes/${NODE}/apps`) {
       return Response.json({
         online: true, mine: nameOf(init) === OWNER ? true : null, name_problem: null,

@@ -1,6 +1,6 @@
-import { Button, Input, Modal, Select } from "antd";
-import { useEffect, useState } from "react";
-import { createUser, fetchNodes, loginUser, logoutUser, type NodeView } from "./api";
+import { Button, Input, Modal } from "antd";
+import { useState } from "react";
+import { createUser, loginUser, logoutUser } from "./api";
 import { cleanName, formatExpiry, NEED_LOGIN_MESSAGE, readUserName, readUserToken, rememberUserName } from "./identity";
 
 const linkStyle = { background: "none", border: "none", padding: 0, color: "var(--accent)", cursor: "pointer", font: "inherit", textDecoration: "underline" } as const;
@@ -23,32 +23,16 @@ export default function IdentityHint({ userName, expiresAt, nameProblem, onForge
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
-  const [nodes, setNodes] = useState<NodeView[]>([]);
-  const [claim, setClaim] = useState<string | undefined>();
   const [error, setError] = useState("");
   const [logoutError, setLogoutError] = useState("");
   const creating = dialog?.kind === "create";
   const submitLabel = creating ? "创建" : "登录";
   const currentName = cleanName(userName);
 
-  // 只有创建时需要列出可认领的节点。
-  useEffect(() => {
-    if (!creating) return;
-    const ctl = new AbortController();
-    fetchNodes(ctl.signal).then((all) => {
-      if (!ctl.signal.aborted) setNodes(all.filter((n) => n.online && !n.owner));
-    }).catch(() => {
-      if (!ctl.signal.aborted) setNodes([]);
-    });
-    return () => ctl.abort();
-  }, [creating]);
-
   const close = () => {
     setDialog(null);
     setName("");
     setPassword("");
-    setClaim(undefined);
-    setNodes([]);
     setError("");
   };
 
@@ -69,7 +53,7 @@ export default function IdentityHint({ userName, expiresAt, nameProblem, onForge
     setError("");
     let created = "";
     try {
-      if (creating) created = await createUser(clean, password, claim);
+      if (creating) created = await createUser(clean, password);
       const signedIn = await loginUser(created || clean, password);
       rememberUserName(signedIn);
       if (created) onCreated?.(signedIn);
@@ -93,7 +77,7 @@ export default function IdentityHint({ userName, expiresAt, nameProblem, onForge
 
   return (
     <span className={className} role="status">
-      {expiresAt ? `已记住，到期 ${formatExpiry(expiresAt)}（只保存在这个浏览器）` : "填你的名字，和启动节点时设的 NODE_USER_NAME 一致；会在这个浏览器记 1 年"}{" "}
+      {expiresAt ? `已记住，到期 ${formatExpiry(expiresAt)}（只保存在这个浏览器）` : "填你登录账号的名字；会在这个浏览器记 1 年"}{" "}
       {(expiresAt || readUserToken(currentName)) && <button type="button" onClick={clear} style={linkStyle}>清除</button>}{" "}
       {currentName && nameProblem === NEED_LOGIN_MESSAGE && (
         <button type="button" onClick={() => setDialog({ kind: "login", name: currentName })} style={linkStyle}>登录</button>
@@ -110,16 +94,6 @@ export default function IdentityHint({ userName, expiresAt, nameProblem, onForge
           ) : dialog?.kind === "login" && <div>名字 {dialog.name}</div>}
           <Input.Password aria-label="密码" placeholder={creating ? "密码（至少 6 个字符）" : "密码"} value={password}
             onChange={(e) => setPassword(e.target.value)} onPressEnter={submit} autoComplete="off" disabled={busy} />
-          {creating && (
-            <Select
-              allowClear
-              placeholder={nodes.length ? "认领一个没有主人的在线节点（可不选）" : "现在没有可认领的节点（节点没设 NODE_USER_NAME 才没有主人）"}
-              value={claim}
-              onChange={setClaim}
-              options={nodes.map((n) => ({ value: n.node_id, label: `${n.caps.os} · ${n.node_id.slice(0, 8)}` }))}
-              disabled={busy}
-            />
-          )}
           {error && <div role="alert" style={{ color: "var(--danger, #cf1322)" }}>{error}</div>}
           <Button type="primary" aria-label={submitLabel} aria-busy={busy} disabled={busy} loading={busy} onClick={submit}>{submitLabel}</Button>
         </div>

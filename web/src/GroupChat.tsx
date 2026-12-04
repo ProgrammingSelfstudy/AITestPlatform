@@ -80,7 +80,7 @@ export default function GroupChat({ moduleId }: { moduleId?: string }) {
     <div className="grp-page">
       <div className="grp-who">
         <label htmlFor="grp-name">我是谁</label>
-        <Input id="grp-name" aria-label="我是谁" autoComplete="off" allowClear maxLength={40} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder="你的名字（和启动节点时设的 NODE_USER_NAME 一致）" />
+        <Input id="grp-name" aria-label="我是谁" autoComplete="off" allowClear maxLength={40} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder="你登录账号的名字" />
         <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={null} onForget={forget} onCreated={setUserName} onLogin={() => { setError(null); reload(); }} />
       </div>
 
@@ -91,7 +91,7 @@ export default function GroupChat({ moduleId }: { moduleId?: string }) {
         <div className="grp-card grp-empty">
           <p>{moduleId ? "这个模块还没有群。组建后给 AI 成员绑上模型、给预算，它们才会开始讨论。" : "这个项目还没有总监群。总监负责汇总各模块群的汇报、裁决组长交上来的争议。"}</p>
           <Button type="primary" disabled={!me || busy} onClick={() => void act(() => createGroup(moduleId ? { module_id: moduleId } : { project }, me))}>组建{kind}</Button>
-          {!me && <p className="grp-muted">先填「我是谁」：群是谁建的，AI 就用谁的节点和额度。</p>}
+          {!me && <p className="grp-muted">先填「我是谁」：用你登录账号的名字。</p>}
         </div>
       )}
 
@@ -340,12 +340,12 @@ function Composer({ view, disabled, onSend }: { view: GroupView; disabled: boole
 interface Choice { value: string; label: string }
 
 function Members({ view, mine, busy, me, onBind }: { view: GroupView; mine: boolean; busy: boolean; me: string; onBind: (member: string, binding: { node_role_id?: string; server_role_id?: string }) => void }) {
-  // 可绑的模型：自己节点上的角色 + 服务端角色（OpenAI API）
+  // 可绑的模型：节点上的角色 + 服务端角色（OpenAI API）
   const load = useCallback(
     async (signal: AbortSignal): Promise<Choice[]> => {
       if (!mine) return [];
       const choices = new Map<string, string>();
-      const nodes = (await fetchNodes(signal)).filter((n) => n.online && n.owner === me);
+      const nodes = (await fetchNodes(signal)).filter((n) => n.online);
       for (const node of nodes) {
         for (const role of (await fetchNodeRoles(node.node_id, me, signal)).roles) {
           choices.set(`node:${role.id}`, `节点：${role.name}${role.check.status === "ok" ? "" : "（未检测通过）"}`);

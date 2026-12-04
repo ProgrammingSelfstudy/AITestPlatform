@@ -49,13 +49,13 @@ fn uuid(id: &str, what: &'static str) -> Result<Uuid, Failure> {
     id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, what))
 }
 
-async fn require_owner(state: &ApiState, headers: &HeaderMap, node_id: Uuid) -> Result<(), Failure> {
-    let user = require_browser_user(state, headers).await?;
-    match crate::users::check_node_owner(state.app.pool(), node_id, user).await.map_err(|e| internal(&e))? {
-        crate::users::NodeOwner::Owned => Ok(()),
-        crate::users::NodeOwner::Missing => Err(fail(StatusCode::NOT_FOUND, "没有这个节点")),
-        crate::users::NodeOwner::NotYours => Err(fail(StatusCode::FORBIDDEN, "只能用自己的节点试跑（谁发起谁用自己的手机）")),
+/// 要登录；节点要存在。
+async fn require_node_user(state: &ApiState, headers: &axum::http::HeaderMap, node_id: Uuid) -> Result<(), Failure> {
+    require_browser_user(state, headers).await?;
+    if !state.app.node_exists(node_id).await.map_err(|e| internal(&e))? {
+        return Err(fail(StatusCode::NOT_FOUND, "没有这个节点"));
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 页面
@@ -117,7 +117,7 @@ pub(crate) async fn delete(State(state): State<ApiState>, Path(id): Path<String>
 }
 
 pub(crate) async fn create_trial(State(state): State<ApiState>, Path(id): Path<String>, headers: HeaderMap, Json(body): Json<trials::NewTrial>) -> Result<impl IntoResponse, Failure> {
-    require_owner(&state, &headers, body.node_id).await?;
+    require_node_user(&state, &headers, body.node_id).await?;
     let user = require_browser_user(&state, &headers).await?;
     let id = uuid(&id, "没有这个录制用例")?;
     let trial = trials::create_trial(state.app.pool(), id, user, &body).await.map_err(failure)?;
@@ -127,7 +127,7 @@ pub(crate) async fn create_trial(State(state): State<ApiState>, Path(id): Path<S
 pub(crate) async fn cancel_trial(State(state): State<ApiState>, Path(id): Path<String>, headers: HeaderMap) -> Result<StatusCode, Failure> {
     let id = uuid(&id, "没有这个试跑")?;
     let node = trials::trial_node(state.app.pool(), id).await.map_err(|e| internal(&e))?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这个试跑"))?;
-    require_owner(&state, &headers, node).await?;
+    require_node_user(&state, &headers, node).await?;
     trials::cancel_trial(state.app.pool(), id).await.map_err(failure)?;
     Ok(StatusCode::NO_CONTENT)
 }

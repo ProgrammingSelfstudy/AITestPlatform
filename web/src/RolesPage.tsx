@@ -13,9 +13,6 @@ import {
   fetchRoleLimits,
   ROLE_SOURCES,
   saveNodeRoles,
-  releaseNode,
-  forceReleaseNode,
-  claimNode,
   type AppModel,
   type CheckStatus,
   type ModelRole,
@@ -85,7 +82,6 @@ const IDLE_POLL: RolesPollState = { status: "idle" };
 type WriteIntent =
   | { kind: "save"; payload: RoleInput[]; createdIds: string[] }
   | { kind: "init" }
-  | { kind: "release" }
   | { kind: "check"; roleId: string; roleName: string }
   | { kind: "delete"; roleId: string; roleName: string; payload: RoleInput[] };
 
@@ -215,7 +211,7 @@ export default function RolesPage() {
   const [form] = Form.useForm<RoleFormValues>();
 
   // 身份跟右上角登录的账号走（换账号时整页会重新挂载）；API Key 仍不落本地存储。
-  // 数据是公开的，谁都能看；只有节点主人能改、能检测（花他自己的额度）
+  // 数据是公开的，谁都能看；只有管理员能改角色、做检测
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const { name: userName } = useRememberedUserName();
   const trimmedName = userName.trim();
@@ -238,9 +234,9 @@ export default function RolesPage() {
     [nodes],
   );
 
-  // 首次检测到在线节点时默认选中第一个在线节点（不覆盖用户已选）
+  // 只有本机这一个节点：自动用在线的那个。它掉线时保留原值，好提示「节点离线」
   useEffect(() => {
-    if (!selectedNodeId && onlineNodes.length > 0) {
+    if (onlineNodes.length > 0 && !onlineNodes.some((n) => n.node_id === selectedNodeId)) {
       setSelectedNodeId(onlineNodes[0].node_id);
     }
   }, [onlineNodes, selectedNodeId]);
@@ -290,19 +286,20 @@ export default function RolesPage() {
     [loadedForNode, rolesPoll],
   );
   const isInitialLoading = canQueryRoles && !loadedForNode && !rolesError && !isNodeOffline;
-  // 名字变动时等这个名字的结果再判断是否是节点主人。
+  // 账号变动时等这个账号的结果再判断能不能改。
   const viewer = loadedForNode && rolesPoll.userName === trimmedName ? rolesPoll.payload : null;
-  const mine = viewer?.mine ?? null;
-  const canAct = Boolean(trimmedName) && mine === true && !isNodeOffline;
+  const canAct = Boolean(trimmedName) && viewer?.can_manage === true && !isNodeOffline;
   const readOnlyReason: string | undefined = !selectedNodeId
-    ? "先在上面选一个在线节点"
+    ? "节点没有在线"
     : canAct
       ? undefined
       : !trimmedName
-        ? "你现在是只读：点右上角登录账号后，才能检查本机环境、创建和修改角色（只能改自己的节点）"
+        ? "你现在是只读：点右上角登录管理员账号后，才能检查本机环境、创建和修改角色"
         : viewer?.mine === false
-          ? (viewer.name_problem ?? "这是别人的节点：你能看，但只能修改和使用自己的节点（用的是各人自己的额度）")
-          : undefined;
+          ? (viewer.name_problem ?? "请在右上角登录账号")
+          : viewer
+            ? "你现在是只读：只有管理员能检查本机环境、创建和修改角色；用这些角色发任务不受影响"
+            : undefined;
   const readOnly = !canAct;
 
   // 选中角色、本地未保存草稿、新增草稿
@@ -330,45 +327,6 @@ export default function RolesPage() {
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string; isDraftNew: boolean } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [adminOpen, setAdminOpen] = useState(false);
-  const [adminName, setAdminName] = useState("");
-  const [adminPassword, setAdminPassword] = useState("");
-  const [adminBusy, setAdminBusy] = useState(false);
-
-  const [claimBusy, setClaimBusy] = useState(false);
-
-  async function claimThisNode() {
-    if (!selectedNodeId || claimBusy) return;
-    setClaimBusy(true);
-    setActionError(null);
-    try {
-      await claimNode(selectedNodeId, trimmedName);
-      setActionNotice("已认领这个节点：现在它是你的，可以选应用、创建和检测角色了（用的是你自己的额度）。");
-      reloadRoles();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setClaimBusy(false);
-    }
-  }
-
-  async function forceRelease() {
-    if (!selectedNodeId || adminBusy) return;
-    setAdminBusy(true);
-    setActionError(null);
-    try {
-      await forceReleaseNode(selectedNodeId, adminName.trim(), adminPassword);
-      setAdminOpen(false);
-      setAdminPassword("");
-      setActionNotice("管理员已强制解除绑定：这个节点现在没有主人，别的账号可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
-      reloadRoles();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setAdminBusy(false);
-    }
-  }
-
   const busy = busyAction !== null;
 
   // 切换节点或换了名字时立即清理草稿与临时状态（避免残留任何未保存内容或 Key）
@@ -721,9 +679,6 @@ export default function RolesPage() {
         setDraftNewRoles(savedCreated);
         if (intent.createdIds.length > 0) setSelectedRoleId(intent.createdIds[0]);
         setActionNotice("角色配置已保存并下发到节点。");
-      } else if (intent.kind === "release") {
-        await releaseNode(selectedNodeId, token, trimmedName);
-        setActionNotice("已解除绑定：这个节点现在没有主人，别的账号可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
       } else if (intent.kind === "init") {
         await initNodeRoles(selectedNodeId, token, trimmedName);
         setActionNotice("已用平台模板初始化角色并下发到节点，请逐个检测后再使用。");
@@ -926,47 +881,17 @@ export default function RolesPage() {
   return (
     <div className="roles-page">
       <header className="roles-hero">
-        <p className="roles-hero-subnote">数据大家都能看，只有节点主人能改、能检测（用的是他自己的额度）；API Key 不回显、不落本地存储。</p>
+        <p className="roles-hero-subnote">角色配在起服务的这台电脑上，大家都能看、都能用；只有管理员能改、能检测。API Key 不回显、不落本地存储。</p>
         {/* 节点选择 */}
         <div className="roles-hero-controls">
           <div className="roles-control-field">
-            <label className="roles-control-label" htmlFor="roles-node-select">
-              <span>在线节点</span>
-              <span className="roles-control-hint">
-                {nodes ? `共 ${onlineNodes.length} 个在线` : "正在加载节点…"}
-              </span>
-            </label>
-            <Select<string>
-              id="roles-node-select"
-              aria-label="选择在线节点"
-              value={selectedNodeId || undefined}
-              onChange={(value) => setSelectedNodeId(value)}
-              disabled={!nodes || onlineNodes.length === 0 || busy}
-              placeholder={nodes && onlineNodes.length === 0 ? "当前没有在线节点" : "选择你的在线节点"}
-              options={onlineNodes.map((candidate) => ({
-                value: candidate.node_id,
-                label: `${candidate.node_id} · ${candidate.caps.os} · ${candidate.devices.length} 台设备`,
-              }))}
-            />
+            <span className="roles-control-hint">
+              {!nodes ? "正在加载节点…" : selectedNodeRecord ? `本机节点 ${selectedNodeId.slice(0, 8)} · ${selectedNodeRecord.caps.os} · ${selectedNodeRecord.devices.length} 台设备` : "节点没有在线"}
+            </span>
           </div>
 
           <div className="roles-control-meta">
             <span>自动轮询 {REFRESH_MS / 1000}s</span>
-            {canAct && (
-              <Button size="small" danger disabled={busy} loading={busyAction === "release"} onClick={() => void executeWrite({ kind: "release" })}>
-                解除节点绑定
-              </Button>
-            )}
-            {selectedNodeId && trimmedName && loadedForNode && rolesPoll.payload.unowned && (
-              <Button size="small" type="primary" loading={claimBusy} onClick={() => void claimThisNode()}>
-                认领这个节点
-              </Button>
-            )}
-            {selectedNodeId && !canAct && (
-              <Button size="small" danger disabled={busy} title="不是节点主人也能解除，要用管理员账号" onClick={() => setAdminOpen(true)}>
-                管理员强制解除
-              </Button>
-            )}
             {dirtyCount > 0 && (
               <span className="roles-dirty-pill">{dirtyCount} 项未保存</span>
             )}
@@ -985,7 +910,7 @@ export default function RolesPage() {
               type="warning"
               showIcon
               title="节点离线，无法读取和修改角色"
-              description="请确认该执行节点已启动并重新连上平台，或在顶部切换到其他在线节点。"
+              description="请确认本机的执行节点已启动并重新连上平台。"
             />
           )}
           {rolesError && !isNodeOffline && (
@@ -1016,22 +941,16 @@ export default function RolesPage() {
 
       {readOnlyReason && selectedNodeId && !isNodeOffline && <Alert type="info" showIcon title={readOnlyReason} />}
 
-      {/* 门禁态：未选节点 / 节点离线 / 首次加载中 */}
+      {/* 门禁态：没有在线节点 / 节点离线 / 首次加载中 */}
       {!selectedNodeId ? (
-        <section className="roles-gate-card" aria-label="等待选择在线节点">
-          <Empty
-            description={
-              nodes && onlineNodes.length === 0
-                ? "当前没有在线节点，请先启动自己的执行节点"
-                : "请先在顶部选择一个在线节点"
-            }
-          />
+        <section className="roles-gate-card" aria-label="节点没有在线">
+          <Empty description={nodes ? "节点没有在线，请先在这台电脑上启动执行节点" : "正在加载节点…"} />
         </section>
       ) : isNodeOffline ? (
         <section className="roles-gate-card" aria-label="节点离线">
           <h2 className="roles-gate-title">节点离线，无法读取和修改角色</h2>
           <p className="roles-gate-desc">
-            节点恢复在线后会自动同步角色配置，你也可以在顶部选择其他在线节点。
+            节点恢复在线后会自动同步角色配置。
           </p>
         </section>
       ) : isInitialLoading ? (
@@ -1067,7 +986,7 @@ export default function RolesPage() {
             }}
           />
 
-          {/* 选应用 → 检查本机环境 → 选模型创建角色；只有节点主人能点（只读时说明原因） */}
+          {/* 选应用 → 检查本机环境 → 选模型创建角色；只有管理员能点（只读时说明原因） */}
           {showApps && (
             <AppsPanel
               nodeId={selectedNodeId}
@@ -1435,23 +1354,6 @@ export default function RolesPage() {
           </Drawer>
         </>
       )}
-
-      {/* 管理员强制解除节点绑定 */}
-      <Modal
-        open={adminOpen}
-        title="管理员强制解除节点绑定"
-        okText="解除"
-        cancelText="取消"
-        okButtonProps={{ danger: true, loading: adminBusy, disabled: !adminName.trim() || !adminPassword }}
-        onOk={() => void forceRelease()}
-        onCancel={() => setAdminOpen(false)}
-        destroyOnHidden
-      >
-        <div style={{ display: "grid", gap: 12 }}>
-          <Input aria-label="管理员账号" placeholder="管理员账号" value={adminName} onChange={(e) => setAdminName(e.target.value)} autoComplete="off" />
-          <Input.Password aria-label="管理员密码" placeholder="管理员密码" value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} onPressEnter={() => void forceRelease()} autoComplete="new-password" />
-        </div>
-      </Modal>
 
       {/* 删除角色二次确认弹窗 */}
       {deleteTarget && (

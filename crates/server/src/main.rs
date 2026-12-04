@@ -104,12 +104,8 @@ async fn create_task(args: &[String]) -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL").context("请设置 DATABASE_URL")?;
     let pool = PgPoolOptions::new().max_connections(2).connect(&database_url).await.context("连接数据库失败")?;
     server::migrate(&pool).await.context("跑迁移失败")?;
-    // 规则 9：任务只能发到发起人自己的节点
-    let user_name = user.context("缺少 --user <用户名>（任务只能发到发起人自己的节点）")?;
-    let user_id = server::users::user_by_name(&pool, &user_name).await?.with_context(|| format!("没有这个用户：{user_name}（先用 server create-user 创建）"))?;
-    if server::users::check_node_owner(&pool, node_id, user_id).await? == server::users::NodeOwner::NotYours {
-        bail!("节点 {node_id} 不属于用户 {user_name}，不能用它的节点发起任务");
-    }
+    let user_name = user.context("缺少 --user <用户名>")?;
+    server::users::user_by_name(&pool, &user_name).await?.with_context(|| format!("没有这个用户：{user_name}（先用 server create-user 创建）"))?;
     let t = server::runs::create_task(
         &pool,
         &server::runs::NewTask {
@@ -250,7 +246,8 @@ async fn main() -> anyhow::Result<()> {
     state.spawn_housekeeping(Duration::from_secs(30));
     // 飞书同步：本机没有配置文件就什么都不发
     server::feishu::spawn(state.clone(), Duration::from_secs(5));
-    axum::serve(listener, if allow_lan { server::app_lan(state) } else { app(state) }).await?;
+    let router = if allow_lan { server::app_lan(state) } else { app(state) };
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 

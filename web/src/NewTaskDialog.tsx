@@ -228,7 +228,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode }: { 
       <Form form={form} layout="vertical" disabled={busy} onFinish={(fields) => submit(fields)} className="new-task-form" initialValues={{ userName: readUserName() }}>
         <Alert
           type="info" title="执行规则" showIcon
-          description="任务只能在发起人自己的节点上、用自己的模型来源执行；额度用完会暂停并通知，不会自动换计费方式。"
+          description="任务在服务器这台电脑的节点上、用它登录的模型来源执行；额度用完会暂停并通知，不会自动换计费方式。"
         />
         {error && <LoadError title="无法加载用例和模型" error={error} />}
         {nodeError && <LoadError title="无法加载节点" error={nodeError} />}
@@ -314,7 +314,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode }: { 
               </Form.Item>
             )}
             <Form.Item
-              name="userName" label="我是谁" extra={<span>填你的名字，用来确认所选节点是你的（只能用自己的节点，花自己的额度）。<IdentityHint
+              name="userName" label="我是谁" extra={<span>填你登录账号的名字，任务记在你名下。<IdentityHint
                 userName={userName} expiresAt={userNameExpiry()} nameProblem={submitError}
                 onForget={() => { forgetUserName(); form.setFieldValue("userName", ""); setSubmitError(null); }}
                 onCreated={(n) => form.setFieldValue("userName", n)} onLogin={() => setSubmitError(null)} /></span>}
