@@ -11,7 +11,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::engine::{self, advance};
-use super::post_label;
+use super::{STAGES, post_label, stage_label};
 use super::scheduler::Decision;
 use crate::api::{ApiState, require_browser_user};
 use crate::internal;
@@ -185,7 +185,16 @@ pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>
         .await
         .map_err(db)?
         .map(|r| json!({ "version": r.get::<i32, _>("version"), "content": r.get::<Value, _>("content"), "disputed": r.get::<Value, _>("disputed") }));
+    let summaries: Vec<Value> = sqlx::query("select stage, text, created_at from stage_summaries where group_id = $1 order by created_at")
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| json!({ "stage": r.get::<String, _>("stage"), "text": r.get::<String, _>("text"), "created_at": r.get::<DateTime<Utc>, _>("created_at") }))
+        .collect();
     let body = json!({
+        "summaries": summaries,
         "id": id, "module_id": g.get::<Option<Uuid>, _>("module_id"), "creator": g.get::<String, _>("creator"),
         "stage": g.get::<String, _>("stage"), "status": g.get::<String, _>("status"), "pause_reason": g.get::<String, _>("pause_reason"),
         "budget_turns": g.get::<i32, _>("budget_turns"), "used_turns": g.get::<i32, _>("used_turns"),
@@ -244,6 +253,9 @@ pub(crate) struct ControlBody {
     budget_turns: Option<i32>,
     #[serde(default)]
     budget_api_usd: Option<f64>,
+    /// 主席切换阶段
+    #[serde(default)]
+    stage: Option<String>,
 }
 
 pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(body): Json<ControlBody>) -> Result<Json<Value>, ApiError> {
@@ -253,6 +265,17 @@ pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uu
     }
     if body.budget_api_usd.is_some_and(|b| !(0.0..=MAX_BUDGET_USD).contains(&b)) {
         return Err(bad(format!("群的 OpenAI 上限要在 0 到 {MAX_BUDGET_USD} 美元之间")));
+    }
+    if let Some(stage) = &body.stage {
+        if !STAGES.contains(&stage.as_str()) {
+            return Err(bad("没有这个阶段"));
+        }
+        let mut tx = state.app.pool().begin().await.map_err(db)?;
+        let changed = sqlx::query("update groups set stage = $2 where id = $1 and stage <> $2").bind(id).bind(stage).execute(&mut *tx).await.map_err(db)?;
+        if changed.rows_affected() > 0 {
+            engine::system_message(&mut tx, id, &format!("主席把阶段切到「{}」", stage_label(stage)), false).await.map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
     }
     sqlx::query("update groups set status = $2, pause_reason = $3, budget_turns = coalesce($4, budget_turns), budget_api_micro = coalesce($5, budget_api_micro) where id = $1")
         .bind(id)

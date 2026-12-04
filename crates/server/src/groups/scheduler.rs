@@ -1,6 +1,6 @@
 //! 调度器：数据库状态机，不接 Temporal。决定下一个谁说话；每次只有一个 AI 在发言。
 //!
-//! 优先级：① 被 @ 还没回的 AI 成员（最早被 @ 的先）② 当前阶段负责的岗位（有新消息才说）。
+//! 优先级：⓪ 上一轮申请查东西、结果还没带给他的成员（同一人不能因此连说超过两轮，之后让被 @ 的人先说） ① 被 @ 还没回的 AI 成员（最早被 @ 的先）② 当前阶段负责的岗位（有新消息才说）。
 //! 先于这两条的停止条件：群被停住、发言轮数预算到上限（没设 = 不自动推进）、还有阻塞问题等主席回答。
 //! 不自动换节点、不换模型来源、不自动加预算（规则 1、9）。
 
@@ -48,6 +48,28 @@ pub async fn next(pool: &PgPool, group: Uuid) -> Result<Decision, sqlx::Error> {
         return Ok(Decision::Wait("有阻塞问题在等主席回答".into()));
     }
 
+    // ⓪ 申请了查东西的，让他接着把话说完
+    let reader: Option<Uuid> = sqlx::query_scalar(
+        "select a.member_id from group_actions a join group_members mem on mem.id = a.member_id
+         where a.group_id = $1 and a.kind = any($2) and a.status = 'pending' and (mem.node_role_id is not null or mem.server_role_id is not null)
+         order by a.created_at, a.id limit 1",
+    )
+    .bind(group)
+    .bind(&super::LOOKUPS[..])
+    .fetch_optional(pool)
+    .await?;
+    // 最近两轮 AI 发言都是他：这次让别人先说，没有别人要说再回到他
+    let hogging: bool = match reader {
+        Some(id) => {
+            let last: Vec<Option<Uuid>> = sqlx::query_scalar("select author_id from group_messages where group_id = $1 and author_kind = 'ai' and not is_error order by created_at desc limit 2").bind(group).fetch_all(pool).await?;
+            last.len() == 2 && last.iter().all(|a| *a == Some(id))
+        }
+        None => false,
+    };
+    if let Some(id) = reader.filter(|_| !hogging) {
+        return Ok(Decision::Speak(id));
+    }
+
     // ① 被 @ 还没回的 AI 成员
     let mentioned: Option<Uuid> = sqlx::query_scalar(
         "select mem.id from group_members mem
@@ -62,7 +84,7 @@ pub async fn next(pool: &PgPool, group: Uuid) -> Result<Decision, sqlx::Error> {
     .bind(group)
     .fetch_optional(pool)
     .await?;
-    if let Some(id) = mentioned {
+    if let Some(id) = mentioned.or(reader) {
         return Ok(Decision::Speak(id));
     }
 

@@ -253,3 +253,106 @@ async fn 服务端角色没设上限不调用_如实停住() {
     assert!(reason.contains("OpenAI"), "{reason}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+async fn doc(pool: &PgPool, content: &str) -> Uuid {
+    let id: Uuid = sqlx::query_scalar("insert into project_docs (project_id, sha256, content, created_at) select id, md5($1), $1, clock_timestamp() from projects limit 1 returning id").bind(content).fetch_one(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    super::requirements::ensure(&mut tx, id).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn codes(pool: &PgPool, doc: Uuid) -> Vec<(String, String)> {
+    sqlx::query("select code, title from requirement_items where doc_id = $1 order by seq").bind(doc).fetch_all(pool).await.unwrap().iter().map(|r| (r.get("code"), r.get("title"))).collect()
+}
+
+#[tokio::test]
+async fn 需求新版本里标题没变的沿用编号() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let v1 = doc(pool, "## 登录\n邮箱\n## 开房\n要等级").await;
+    let v2 = doc(pool, "## 签到\n每天\n## 开房\n改了\n## 登录\n邮箱").await;
+    assert_eq!(codes(pool, v1).await, [("REQ-01".into(), "登录".into()), ("REQ-02".into(), "开房".into())]);
+    assert_eq!(codes(pool, v2).await, [("REQ-03".into(), "签到".into()), ("REQ-02".into(), "开房".into()), ("REQ-01".into(), "登录".into())]);
+}
+
+#[tokio::test]
+async fn 输入包只带需求标题_读正文和搜旧消息在下一轮带进来_只带一次() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    doc(pool, "## 登录方式\n只支持邮箱验证码XYZ\n## 开房\n需要等级三").await;
+    let old = say(pool, w.group, w.chair, "human", "很久以前说过：房主要实名", &[]).await;
+    for i in 0..30 {
+        say(pool, w.group, w.chair, "human", &format!("闲聊{i}"), &[]).await;
+    }
+    say(pool, w.group, w.chair, "human", "小王看登录", &[w.login]).await;
+    advance(w.state.clone(), w.group).await.unwrap();
+    let t = turn(&mut rx);
+    assert!(t.packet.contains("REQ-01 登录方式") && !t.packet.contains("验证码XYZ"));
+    engine::on_node_done(&w.state, n, reply(&t, "我查一下", &["组长"], vec![("read_req", json!({"codes": ["REQ-01"]})), ("search_chat", json!({"query": "实名"})), ("read_req", json!({"codes": ["REQ-99"]}))])).await.unwrap();
+    // 查东西的人先接着说，哪怕他点了别人
+    let t = turn(&mut rx);
+    assert_eq!(t.member_id, w.login);
+    assert!(t.packet.contains("验证码XYZ") && t.packet.contains(&format!("[{old}]")), "{}", t.packet);
+    engine::on_node_done(&w.state, n, reply(&t, "看到了", &[], vec![])).await.unwrap();
+    let t = turn(&mut rx);
+    assert_eq!(t.member_id, w.lead);
+    assert!(!t.packet.contains("上一轮要查的内容"));
+    let got = statuses(pool, w.group).await;
+    assert_eq!(got.iter().filter(|(_, s)| s == "confirmed").count(), 2, "{got:?}");
+    assert_eq!(got.iter().filter(|(_, s)| s == "rejected").count(), 1, "{got:?}");
+}
+
+#[tokio::test]
+async fn 组长结束阶段_写纪要后停下等主席_纪要进以后的输入包() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    say(pool, w.group, w.chair, "human", "开始吧", &[w.lead]).await;
+    advance(w.state.clone(), w.group).await.unwrap();
+    let t = turn(&mut rx);
+    engine::on_node_done(&w.state, n, reply(&t, "摸底完了", &["小王"], vec![("close_stage", json!({"summary": "确认只有邮箱登录"}))])).await.unwrap();
+    assert!(rx.try_recv().is_err());
+    let (status, reason, _) = group_row(pool, w.group).await;
+    assert!(status == "paused" && reason.contains("摸底"), "{reason}");
+    let stage: String = sqlx::query_scalar("select stage from groups where id = $1").bind(w.group).fetch_one(pool).await.unwrap();
+    assert_eq!(stage, "discover", "阶段不自动切");
+    sqlx::query("update groups set status = 'active' where id = $1").bind(w.group).execute(pool).await.unwrap();
+    advance(w.state.clone(), w.group).await.unwrap();
+    assert!(turn(&mut rx).packet.contains("确认只有邮箱登录"));
+}
+
+#[tokio::test]
+async fn 需求很多时输入包大小有上限() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let big: String = (0..800).map(|i| format!("## 第{i}条很长的需求标题凑字数凑字数\n正文\n")).collect();
+    doc(pool, &big).await;
+    let members = super::context::members(pool, w.group).await.unwrap();
+    let packet = super::context::build(pool, w.group, &members[1]).await.unwrap();
+    assert!(packet.text.contains("条没列出"));
+    assert!(packet.text.chars().count() < super::context::REQ_INDEX_CHARS + 2000);
+}
+
+#[tokio::test]
+async fn 同一人连着查两轮后_先让被点名的人说_没答的问题进输入包() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    say(pool, w.group, w.chair, "human", "开始", &[w.lead]).await;
+    advance(w.state.clone(), w.group).await.unwrap();
+    let search = || vec![("search_chat", json!({"query": "开始"}))];
+    let t = turn(&mut rx);
+    let mut actions = search();
+    actions.push(("ask_chairman", json!({"question": "有测试环境吗？"})));
+    engine::on_node_done(&w.state, n, reply(&t, "我查查", &["小李"], actions)).await.unwrap();
+    let t = turn(&mut rx);
+    assert_eq!(t.member_id, w.lead, "第一次查完接着说");
+    assert!(t.packet.contains("不要换个说法重复问") && t.packet.contains("老张（组长）问：有测试环境吗？"));
+    engine::on_node_done(&w.state, n, reply(&t, "再查查", &[], search())).await.unwrap();
+    let t = turn(&mut rx);
+    assert_eq!(t.member_id, w.reviewer, "连着两轮了，被点名的先说");
+    engine::on_node_done(&w.state, n, reply(&t, "好", &[], vec![])).await.unwrap();
+    assert_eq!(turn(&mut rx).member_id, w.lead, "然后回到查东西的人");
+}

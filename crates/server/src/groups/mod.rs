@@ -7,6 +7,7 @@
 pub(crate) mod api;
 pub mod context;
 pub mod engine;
+pub mod requirements;
 pub mod scheduler;
 
 #[cfg(test)]
@@ -28,10 +29,29 @@ pub fn post_label(post: &str) -> &'static str {
     }
 }
 
-/// 这个岗位能用哪些动作：裁决和改档案只有组长、总监能用。
+/// 查东西的动作：结果带进这个成员的下一轮输入包。
+pub const LOOKUPS: [&str; 2] = ["read_req", "search_chat"];
+
+/// 这个岗位能用哪些动作：裁决、改档案、结束阶段只有组长、总监能用。
 pub fn allowed_actions(post: &str) -> &'static [&'static str] {
     match post {
-        "lead" | "director" => &["ask_chairman", "rebut", "rule", "update_dossier"],
-        _ => &["ask_chairman", "rebut"],
+        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "rule", "update_dossier", "close_stage"],
+        _ => &["ask_chairman", "rebut", "read_req", "search_chat"],
+    }
+}
+
+pub const STAGES: [&str; 8] = ["discover", "walkthrough", "questions", "assign", "review", "approve", "execute", "report"];
+
+pub fn stage_label(stage: &str) -> &'static str {
+    match stage {
+        "discover" => "摸底",
+        "walkthrough" => "走查",
+        "questions" => "疑问清单",
+        "assign" => "分工出用例",
+        "review" => "互审",
+        "approve" => "批准",
+        "execute" => "执行",
+        "report" => "汇报",
+        _ => "未知阶段",
     }
 }

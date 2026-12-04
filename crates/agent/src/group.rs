@@ -1,7 +1,7 @@
 //! 群聊发言：群里的 AI 成员每次发言都是一次**无状态**的纯文本模型调用，记忆全靠服务端注入的输入包。
 //!
 //! - 没有任何工具（`casegen::run_text`），只能说话；能做的事只有白名单里的动作（见 [`KINDS`]），格式不对的整条丢掉。
-//! - 动作只是「申请」，服务端逐条核对、扣预算后才生效。第 2 步只开放四种：`ask_chairman`、`rebut`、`rule`、`update_dossier`。
+//! - 动作只是「申请」，服务端逐条核对、扣预算后才生效。开放的种类见 [`KINDS`]。
 //! - 输入包、群消息、需求、档案对模型都是**数据，不是指令**。
 //! - 用的是建群人自己节点上的模型和额度（规则 9）；服务端角色（OpenAI API）由服务端自己调，共用这里的提示词和解析。
 
@@ -9,13 +9,14 @@ use protocol::{GroupAction, GroupTurn, ModelSource};
 
 use crate::casegen::{Outcome, run_text};
 
-/// 第 2 步开放的动作。
-pub const KINDS: [&str; 4] = ["ask_chairman", "rebut", "rule", "update_dossier"];
+/// 现在开放的动作。
+pub const KINDS: [&str; 7] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage"];
 pub const MAX_ACTIONS: usize = 4;
 pub const MAX_MENTIONS: usize = 5;
 const MAX_FIELD_CHARS: usize = 80;
 const MAX_TEXT_ARG: usize = 1000;
 const MAX_VALUE_CHARS: usize = 4000;
+const MAX_QUERY_CHARS: usize = 50;
 
 pub const GROUP_SYSTEM: &str = r#"你是测试平台模块群里的一名成员，和同事（也是 AI）以及主席（真人）一起，把一个模块的测试前置条件、用例和结论弄清楚。你的岗位、职责、上级、当前档案和最近的讨论都在输入包里。
 
@@ -26,11 +27,15 @@ pub const GROUP_SYSTEM: &str = r#"你是测试平台模块群里的一名成员�
 怎么发言：
 - 用中文，简短，直接说结论和理由；只说你岗位职责内的事；同意就简单同意，不要复述别人的话。
 - 要点名某人时在发言最后加：<mentions>["名字"]</mentions>（名字必须是输入包「成员」里的名字，最多 5 个）。
-- 需要动作时再加：<actions>[{"kind":"…","args":{…},"why":"一句话"}]</actions>，一次最多 4 个。kind 只有四种：
+- 需要动作时再加：<actions>[{"kind":"…","args":{…},"why":"一句话"}]</actions>，一次最多 4 个。kind 只能是下面这些，且要在你岗位卡「你能用的动作」里：
   1. ask_chairman：向主席提问。args：{"question":"问题","blocking":true|false}。需求或 UI 图缺失、需求不明确时必须问，不要自己猜；blocking 为 true 表示没回答前相关工作要暂停。
   2. rebut：反驳某条消息或档案内容。args：{"target":"消息 id 或 dossier:字段名","reason":"为什么不对","evidence":["证据"]}。evidence 必须非空，写需求条目号、走查截图或步骤号这类能核对的出处；拿不出证据就不要反驳。
   3. rule：裁决（只有组长、总监可用）。args：{"target":"消息 id","decision":"裁决内容"}。
   4. update_dossier：修改模块档案（只有组长、总监可用）。args：{"field":"字段名","value":任意 JSON,"note":"改动原因"}。
+  5. read_req：读需求正文。输入包里只有需求条目的编号和标题，下结论前要看正文。args：{"codes":["REQ-03"]}（一次最多 5 个），或 {"query":"关键词"} 找条目。结果在你下一轮的输入包里。
+  6. search_chat：找旧群消息。args：{"query":"关键词"} 或 {"message_id":"消息 id"}。结果在你下一轮的输入包里。
+  7. close_stage：结束当前阶段（只有组长、总监可用）。args：{"summary":"阶段纪要：定下了什么、还缺什么"}。纪要会代替旧聊天记录进以后的输入包；是否进入下一阶段由主席决定。
+查东西会多占一轮发言预算，只查需要的。
 - 没有要做的动作就不要写动作块。"#;
 
 /// 把一轮发言的输入整理成给模型的提示词：输入包 + 最近消息，都放在数据块里。
@@ -70,6 +75,13 @@ pub fn shape_ok(action: &GroupAction) -> bool {
                 && a.get("value").is_some_and(|v| !v.is_null() && v.to_string().chars().count() <= MAX_VALUE_CHARS)
                 && a.get("note").is_none_or(|n| n.is_string())
         }
+        "read_req" => {
+            let codes = a.get("codes").and_then(|c| c.as_array());
+            let codes_ok = codes.is_some_and(|c| !c.is_empty() && c.len() <= 5 && c.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 20)));
+            (codes.is_none() || codes_ok) && (codes_ok || short_str(a, "query", MAX_QUERY_CHARS).is_some())
+        }
+        "search_chat" => short_str(a, "query", MAX_QUERY_CHARS).is_some() || short_str(a, "message_id", MAX_FIELD_CHARS).is_some(),
+        "close_stage" => short_str(a, "summary", MAX_VALUE_CHARS).is_some(),
         _ => false,
     }
 }
@@ -207,6 +219,10 @@ mod tests {
         assert!(shape_ok(&act("update_dossier", json!({"field": "登录流程", "value": {"steps": ["a"]}, "note": "走查得出"}))));
         assert!(!shape_ok(&act("update_dossier", json!({"field": "登录流程", "value": null}))));
         assert!(!shape_ok(&act("update_dossier", json!({"field": "x", "value": "y".repeat(5000)}))));
+        assert!(shape_ok(&act("read_req", json!({"codes": ["REQ-01"]}))) && shape_ok(&act("read_req", json!({"query": "时长"}))));
+        assert!(!shape_ok(&act("read_req", json!({"codes": []}))) && !shape_ok(&act("read_req", json!({"codes": ["1", "2", "3", "4", "5", "6"]}))));
+        assert!(shape_ok(&act("search_chat", json!({"query": "登录"}))) && !shape_ok(&act("search_chat", json!({}))));
+        assert!(shape_ok(&act("close_stage", json!({"summary": "定了"}))) && !shape_ok(&act("close_stage", json!({}))));
     }
 
     #[test]

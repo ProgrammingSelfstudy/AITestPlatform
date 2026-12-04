@@ -318,6 +318,7 @@ pub async fn create_request(pool: &PgPool, project: &str, user: Uuid, input: &Ca
     .bind(&v.doc)
     .fetch_one(&mut *tx)
     .await?;
+    crate::groups::requirements::ensure(&mut tx, doc_id).await?;
     let inserted: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
         "insert into casegen_requests (project_id, module_id, doc_id, node_id, requested_by, ui_links, writer_role, reviewer_role)
          values ($1,$2,$3,$4,$5,$6,$7,$8) returning id",

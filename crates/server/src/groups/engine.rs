@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::context::{self, Member};
 use super::scheduler::{self, Decision};
-use super::{allowed_actions, post_label};
+use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label};
 use crate::reviews::Redactor;
 use crate::{AppState, openai};
 
@@ -324,7 +324,18 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         mentions.extend(find_members(&members, name).into_iter().filter(|id| *id != me.id));
     }
 
+    let project: Uuid = sqlx::query_scalar("select project_id from groups where id = $1").bind(group).fetch_one(pool).await?;
+    let doc = requirements::latest_doc(pool, project).await?;
+
     let mut tx = pool.begin().await?;
+    // 这一轮的输入包里已经带上了之前要查的内容
+    sqlx::query("update group_actions set status = 'confirmed', result = '结果已带给提问人', decided_at = clock_timestamp() where group_id = $1 and member_id = $2 and kind = any($3) and status = 'pending' and created_at <= $4")
+        .bind(group)
+        .bind(me.id)
+        .bind(&LOOKUPS[..])
+        .bind(pending.seen)
+        .execute(&mut *tx)
+        .await?;
     let message: Uuid = sqlx::query_scalar("insert into group_messages (group_id, author_kind, author_id, text, seen_until) values ($1,'ai',$2,$3,$4) returning id")
         .bind(group)
         .bind(me.id)
@@ -332,10 +343,11 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         .bind(pending.seen)
         .fetch_one(&mut *tx)
         .await?;
-    let turn = Turn { group, message, me, members: &members };
+    let turn = Turn { group, message, me, members: &members, doc };
     let mut notes = vec![];
     let mut evidence: Vec<Value> = vec![];
     let mut blocking = false;
+    let mut closed = None;
     for (i, action) in done.actions.iter().enumerate() {
         let mut action = action.clone();
         clean_value(&redactor, &mut action.args);
@@ -356,6 +368,7 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
                 mentions.extend(applied.mention);
                 evidence.extend(applied.evidence);
                 blocking |= applied.blocking;
+                closed = closed.or(applied.closed);
                 store_action(&mut tx, &turn, &action, applied.status, "").await?;
             }
             Err(why) => {
@@ -382,6 +395,13 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
     if blocking {
         system_message(&mut tx, group, "有阻塞问题在等主席回答，回答之前不再自动推进。", false).await?;
     }
+    if let Some(stage) = closed {
+        let reason = format!("组长认为「{}」阶段可以结束了，纪要已存档；要不要进入下一阶段由主席决定", stage_label(&stage));
+        let done = sqlx::query("update groups set status = 'paused', pause_reason = $2 where id = $1 and status = 'active'").bind(group).bind(&reason).execute(&mut *tx).await?;
+        if done.rows_affected() > 0 {
+            system_message(&mut tx, group, &format!("已停住：{reason}"), false).await?;
+        }
+    }
     tx.commit().await
 }
 
@@ -399,6 +419,8 @@ struct Turn<'a> {
     message: Uuid,
     me: &'a Member,
     members: &'a [Member],
+    /// 项目最新一版需求文档
+    doc: Option<Uuid>,
 }
 
 struct Applied {
@@ -406,11 +428,13 @@ struct Applied {
     mention: Vec<Uuid>,
     evidence: Vec<Value>,
     blocking: bool,
+    /// 结束了哪个阶段
+    closed: Option<String>,
 }
 
 impl Applied {
     fn done() -> Self {
-        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false }
+        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, closed: None }
     }
 }
 
@@ -502,6 +526,26 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
             disputed.remove(&field);
             content.insert(field, action.args.get("value").cloned().unwrap_or(Value::Null));
             new_dossier(conn, turn, version, content, disputed, arg(action, "note")).await?;
+        }
+        "read_req" => {
+            applied.status = "pending";
+            let codes: Vec<String> = action.args.get("codes").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
+            let known: i64 = sqlx::query_scalar("select count(*) from requirement_items where doc_id = $1 and code = any($2)").bind(turn.doc).bind(&codes).fetch_one(conn).await?;
+            if known == 0 && arg(action, "query").is_empty() {
+                return Ok(Err("读需求：给的编号在最新需求文档里都不存在".into()));
+            }
+        }
+        "search_chat" => applied.status = "pending",
+        "close_stage" => {
+            let stage: String = sqlx::query_scalar("select stage from groups where id = $1 for update").bind(turn.group).fetch_one(&mut *conn).await?;
+            sqlx::query("insert into stage_summaries (group_id, stage, text, author_id) values ($1,$2,$3,$4)")
+                .bind(turn.group)
+                .bind(&stage)
+                .bind(arg(action, "summary"))
+                .bind(turn.me.id)
+                .execute(conn)
+                .await?;
+            applied.closed = Some(stage);
         }
         other => return Ok(Err(format!("动作「{other}」现在没有开放"))),
     }
