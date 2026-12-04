@@ -496,7 +496,7 @@ interface DecisionModalState {
 }
 
 export default function ModuleDetailPage({ id }: { id: string }) {
-  // 「我是谁」在本浏览器记 30 天。
+  // 「我是谁」在本浏览器记 1 年。
   const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();
   const trimmedName = userName.trim();
   // 页面分区：概览与复核（原来的内容）/ UI 图 / 测试用例 / 录屏 / 测试结果

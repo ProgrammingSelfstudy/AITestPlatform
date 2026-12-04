@@ -258,7 +258,7 @@ function KeyIcon() {
 export default function RolesPage() {
   const [form] = Form.useForm<RoleFormValues>();
 
-  // 节点与「我是谁」（只记名字、靠自觉；在本浏览器记 30 天；API Key 仍不落本地存储）。
+  // 节点与「我是谁」（只记名字、靠自觉；在本浏览器记 1 年；API Key 仍不落本地存储）。
   // 数据是公开的，谁都能看；只有节点主人能改、能检测（花他自己的额度）
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();

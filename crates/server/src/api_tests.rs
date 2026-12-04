@@ -2436,7 +2436,7 @@ fn session_headers<'a>(name: &'a str, token: Option<&'a str>) -> Vec<(&'static s
 }
 
 #[tokio::test]
-async fn 页面名字登录_失败提示一致_会话只存摘要且有效三十天() {
+async fn 页面名字登录_失败提示一致_会话只存摘要且有效一年() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
@@ -2458,13 +2458,13 @@ async fn 页面名字登录_失败提示一致_会话只存摘要且有效三十
     assert!(body["name"] == "测试用户" && body.as_object().unwrap().len() == 2);
     let token = body["token"].as_str().unwrap();
     assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()));
-    let (name, stored, active, thirty_days): (String, String, bool, bool) = sqlx::query_as(
-        "select u.name, s.token_hash, s.expires_at > now(), s.expires_at = s.created_at + interval '720 hours'
+    let (name, stored, active, one_year): (String, String, bool, bool) = sqlx::query_as(
+        "select u.name, s.token_hash, s.expires_at > now(), s.expires_at = s.created_at + interval '8760 hours'
          from user_sessions s join users u on u.id = s.user_id",
     ).fetch_one(state.pool()).await.unwrap();
     assert_eq!(name, "测试用户");
     assert!(stored != token && stored == crate::secret_hash(token));
-    assert!(active && thirty_days);
+    assert!(active && one_year);
     assert!(login_token(&app, "测试用户", &password).await != token);
 }
 
@@ -2696,9 +2696,9 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     let all = json_body(&bytes);
-    assert_eq!(all["total"], 7);
+    assert_eq!(all["total"], 8);
     let codes: Vec<_> = all["rows"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap().to_string()).collect();
-    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster"]);
+    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster", "dingtalk"]);
     assert_eq!(all["rows"][0]["item_count"], 5);
     // 用户类型只建类型、不预置任何选项：全由管理员在配置里添加；用户来源预置自然用户、投流用户
     assert_eq!(all["rows"][3]["item_count"], 0);
@@ -2712,10 +2712,10 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?code=%25", &[], "").await;
     assert_eq!(json_body(&bytes)["total"], 0, "% 不是通配符");
 
-    // 分页：每页 2 条，共 7 条，第 2 页有 2 条；每页条数超上限会被收到 100
+    // 分页：每页 2 条，共 8 条，第 2 页有 2 条；每页条数超上限会被收到 100
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page=2&page_size=2", &[], "").await;
     let page = json_body(&bytes);
-    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(7), 2));
+    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(8), 2));
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page_size=100000", &[], "").await;
     assert_eq!(json_body(&bytes)["page_size"], 100);
 
@@ -3602,6 +3602,14 @@ async fn 钉钉机器人_只有管理员能配_只写进本机文件_任何响�
     let (code, _) = call(Method::POST, "/api/dingtalk/robots/default", robot("default"), "other", other_token.clone()).await;
     assert_eq!(code, StatusCode::FORBIDDEN);
     assert!(!file.exists());
+    // 参数配置里的内置入口：不能改、不能删、不能加配置项
+    for (path, body) in [
+        ("/api/configs/dingtalk/delete", json!({})),
+        ("/api/configs/dingtalk/update", json!({ "name": "x", "remark": "", "status": "disabled" })),
+        ("/api/configs/dingtalk/items", json!({ "name": "x", "code": "default", "value": "x" })),
+    ] {
+        assert_eq!(call(Method::POST, path, body, "root", admin_token.clone()).await.0, StatusCode::CONFLICT, "{path}");
+    }
     let (_, body) = call(Method::GET, "/api/dingtalk", Value::Null, "other", other_token.clone()).await;
     assert!(body.contains(r#""can_write":false"#) && body.contains(r#""configured":false"#), "{body}");
 
@@ -3621,6 +3629,9 @@ async fn 钉钉机器人_只有管理员能配_只写进本机文件_任何响�
     assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "不留临时文件");
     let (_, body) = status().await;
     assert!(body.contains(r#""robots":["default","lead"]"#) && body.contains(r#""mirror_all":true"#) && body.contains(r#""can_write":true"#), "{body}");
+
+    let (_, body) = call(Method::GET, "/api/configs?code=dingtalk", Value::Null, "root", admin_token.clone()).await;
+    assert!(body.contains(r#""item_count":2"#), "{body}");
 
     let (code, body) = admin("/api/dingtalk/robots/default/test", json!({})).await;
     assert!(code == StatusCode::OK && body.contains(r#""ok":true"#), "{body}");

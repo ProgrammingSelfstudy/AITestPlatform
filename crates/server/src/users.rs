@@ -144,7 +144,7 @@ pub(crate) async fn start_session(pool: &PgPool, user: Uuid) -> anyhow::Result<S
     let mut random = [0; 32];
     getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("生成会话令牌失败"))?;
     let token = hex::encode(random);
-    sqlx::query("insert into user_sessions (token_hash, user_id, expires_at) values ($1, $2, now() + interval '720 hours')")
+    sqlx::query("insert into user_sessions (token_hash, user_id, expires_at) values ($1, $2, now() + interval '8760 hours')")
         .bind(secret_hash(&token))
         .bind(user)
         .execute(pool)

@@ -14,26 +14,26 @@ test("名字规则：去首尾空白，1 到 40 个字，不能有控制字符",
   expect(cleanName("长".repeat(40))).toBe("长".repeat(40));
 });
 
-test("填了名字记 30 天：能读回，到期时间是 30 天后；到期读取时自动清掉", () => {
+test("填了名字记 1 年：能读回，到期时间是 365 天后；到期读取时自动清掉", () => {
   const now = 1_700_000_000_000;
   expect(rememberUserName("小明", now)).toBe(true);
   expect(readUserName(now + DAY)).toBe("小明");
   expect(userNameExpiry(now + DAY)).toBe(now + USER_NAME_TTL_MS);
-  expect(USER_NAME_TTL_MS).toBe(30 * DAY);
-  expect(readUserName(now + 30 * DAY + 1)).toBe("");
+  expect(USER_NAME_TTL_MS).toBe(365 * DAY);
+  expect(readUserName(now + 365 * DAY + 1)).toBe("");
   expect(window.localStorage.getItem(USER_NAME_KEY)).toBeNull();
 });
 
-test("不合格的名字不记；同一个名字再填不续期；换名字重新记 30 天；清除后没有", () => {
+test("不合格的名字不记；同一个名字再填不续期；换名字重新记 1 年；清除后没有", () => {
   expect(rememberUserName("   ")).toBe(false);
   expect(window.localStorage.getItem(USER_NAME_KEY)).toBeNull();
   const first = 1_700_000_000_000;
   rememberUserName("小明", first);
   rememberUserName("小明", first + 10 * DAY);
-  expect(userNameExpiry(first + 11 * DAY)).toBe(first + 30 * DAY);
+  expect(userNameExpiry(first + 11 * DAY)).toBe(first + 365 * DAY);
   rememberUserName("小红", first + 10 * DAY);
   expect(readUserName(first + 11 * DAY)).toBe("小红");
-  expect(userNameExpiry(first + 11 * DAY)).toBe(first + 40 * DAY);
+  expect(userNameExpiry(first + 11 * DAY)).toBe(first + 375 * DAY);
   forgetUserName();
   expect(readUserName(first + 11 * DAY)).toBe("");
 });

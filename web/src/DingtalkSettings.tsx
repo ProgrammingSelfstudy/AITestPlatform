@@ -1,9 +1,10 @@
 import { Alert, Button, Form, Input, Modal, Popconfirm, Switch, Table, Tag, Tooltip } from "antd";
 import type { TableColumnsType } from "antd";
 import { useEffect, useState } from "react";
+import { useRememberedUserName } from "./identity";
 import { deleteDingtalkRobot, fetchDingtalkSettings, saveDingtalkRobot, setDingtalkMirror, testDingtalkRobot, type DingtalkStatus } from "./api";
 
-const NEED_ADMIN_HINT = "只有管理员能改：先在「我是谁」里用管理员名字登录";
+const NEED_ADMIN_HINT = "只有管理员能改：点右上角登录管理员账号";
 
 /** 能单独配机器人的键；和服务端的岗位编码一致 */
 const ROBOTS: { key: string; label: string; note: string }[] = [
@@ -54,6 +55,12 @@ function RobotForm({ robot, onClose, onSave }: { robot: Row; onClose: () => void
       <p>在钉钉群设置里添加「自定义」机器人，安全设置选「加签」。保存后只写进服务器本机文件，页面不会再显示。</p>
     </Modal>
   );
+}
+
+/** 参数配置里的「钉钉推送」页。 */
+export function DingtalkPage() {
+  const { name } = useRememberedUserName();
+  return <DingtalkSettings userName={name.trim()} />;
 }
 
 /** 钉钉推送设置：每个岗位一个机器人。任何人能看配了哪些，只有管理员能改。 */
@@ -122,19 +129,27 @@ export default function DingtalkSettings({ userName }: { userName: string }) {
   ];
 
   return (
-    <section className="config-dingtalk" aria-label="钉钉推送">
-      <h4 className="ant-typography">钉钉推送</h4>
-      <p className="page-desc">只推送，钉钉里不能回复。默认只发要你处理的事、汇报和「已停住」。地址和密钥只存在服务器本机文件里，页面不回显。</p>
+    <div className="config-page">
+      <div className="page-heading">
+        <div className="page-title-block">
+          <nav className="config-crumb" aria-label="配置层级">
+            <a href="#/configs">参数配置</a>
+            <span className="breadcrumb-sep" aria-hidden="true">/</span>
+            <strong>钉钉推送（dingtalk）</strong>
+          </nav>
+          <p className="page-desc">只推送，钉钉里不能回复。默认只发要你处理的事、汇报和「已停住」。地址和密钥只存在服务器本机文件里，页面不回显。</p>
+        </div>
+      </div>
       {error && <div className="config-error" role="alert">加载钉钉设置失败：{error}</div>}
       {status?.problem && <Alert type="warning" showIcon title={status.problem} />}
       {status?.recent_error && <Alert type="warning" showIcon title={`最近一次推送失败：${status.recent_error}`} />}
       {notice && <Alert type={notice.ok ? "success" : "error"} showIcon closable onClose={() => setNotice(null)} title={notice.text} />}
       <Table<Row> rowKey="key" size="small" columns={columns} dataSource={ROBOTS} pagination={false} />
-      <label>
+      <label className="config-switch">
         <Switch aria-label="同步全部发言" checked={status?.mirror_all ?? false} disabled={!canWrite || busy || !status?.configured} onChange={(v) => void act(() => setDingtalkMirror(v, userName))} />
         <span> 同步全部发言（AI 之间的讨论也进钉钉，里面的需求内容会到钉钉的服务器）</span>
       </label>
       {editing && <RobotForm robot={editing} onClose={() => setEditing(null)} onSave={async (webhook, secret) => { await saveDingtalkRobot(editing.key, webhook, secret, userName); reload(); }} />}
-    </section>
+    </div>
   );
 }

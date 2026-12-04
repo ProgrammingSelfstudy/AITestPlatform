@@ -134,7 +134,11 @@ pub(crate) async fn api_list_types(State(state): State<ApiState>, headers: Heade
         .fetch_all(pool)
         .await
         .map_err(|e| internal("查询配置类型失败", e))?;
-    let rows = rows.iter().map(type_from_row).collect();
+    let mut rows: Vec<ConfigType> = rows.iter().map(type_from_row).collect();
+    // 钉钉机器人不进库，「配置项数」按本机配置文件里配了几个机器人算
+    if let Some(row) = rows.iter_mut().find(|r| r.code == DINGTALK) {
+        row.item_count = crate::dingtalk::robot_count(&state.app.dingtalk_file());
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(Page { total, page, page_size: size, rows, can_write })))
 }
 
@@ -316,6 +320,7 @@ pub(crate) async fn api_create_type(State(state): State<ApiState>, headers: Head
 pub(crate) async fn api_update_type(State(state): State<ApiState>, headers: HeaderMap, Path(code): Path<String>, body: Result<Json<TypeInput>, axum::extract::rejection::JsonRejection>) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
     let input = parse(body)?;
+    builtin_entry(&code)?;
     let name = check_text("名称", &input.name, 50, true)?;
     let remark = check_text("备注", &input.remark, 200, false)?;
     let status = check_status(&input.status)?;
@@ -333,6 +338,7 @@ pub(crate) async fn api_update_type(State(state): State<ApiState>, headers: Head
 
 pub(crate) async fn api_delete_type(State(state): State<ApiState>, headers: HeaderMap, Path(code): Path<String>) -> Result<StatusCode, ApiError> {
     require_admin(&state, &headers).await?;
+    builtin_entry(&code)?;
     let id = type_id(&state, &code).await?;
     let items: i64 = sqlx::query_scalar("select count(*) from config_items where type_id = $1")
         .bind(id)
@@ -740,12 +746,23 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
         ("group_roster", code) => return check_roster(code, value),
+        (DINGTALK, _) => return builtin_entry(DINGTALK),
         _ => return Ok(()),
     };
     match value.trim().parse::<u32>() {
         Ok(n) if (min..=max).contains(&n) => Ok(()),
         _ => Err(bad(format!("{label}要是 {min} 到 {max} 的整数"))),
     }
+}
+
+/// 「钉钉推送」只是进钉钉设置页的入口：不能改、不能删，也没有配置项。
+const DINGTALK: &str = "dingtalk";
+
+fn builtin_entry(code: &str) -> Result<(), ApiError> {
+    if code == DINGTALK {
+        return Err((StatusCode::CONFLICT, "「钉钉推送」是内置入口，点编码进去配置机器人".to_string()));
+    }
+    Ok(())
 }
 
 /// 群编制模板：编码是岗位（同岗位第二个加 `_数字`），值是职责。

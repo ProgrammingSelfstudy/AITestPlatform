@@ -1,6 +1,6 @@
 // 与平台 API 的公开字段对应。
 
-import { cleanName, forgetUserToken, readUserToken, rememberUserToken } from "./identity";
+import { cleanName, forgetUserName, forgetUserToken, readUserName, readUserToken, rememberUserName, rememberUserToken } from "./identity";
 
 export type DeviceStatus = "idle" | "busy" | "offline";
 
@@ -617,6 +617,11 @@ export async function loginUser(name: string, password: string): Promise<string>
   const result = await response.json().catch(() => null) as { name?: unknown; token?: unknown } | null;
   if (result?.name !== cleanName(name) || typeof result.token !== "string" || !result.token) throw new Error("登录响应格式无效");
   rememberUserToken(result.name, result.token);
+  // 同一个名字重新登录：清掉旧记录，让名字和新会话一起重新计时
+  if (readUserName() === result.name) {
+    forgetUserName();
+    rememberUserName(result.name);
+  }
   return result.name;
 }
 

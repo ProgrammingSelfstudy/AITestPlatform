@@ -3,12 +3,11 @@ import type { TableColumnsType } from "antd";
 import { useEffect, useState } from "react";
 import { createConfigType, deleteConfigType, fetchConfigTypes, updateConfigType, type ConfigStatus, type ConfigType, type ConfigTypeInput } from "./api";
 import ConfigImportDialog from "./ConfigImportDialog";
-import DingtalkSettings from "./DingtalkSettings";
 import { useRememberedUserName } from "./identity";
 import { formatDate } from "./runUi";
 import { useUnsavedWarning } from "./unsavedWarning";
 
-export const NEED_ADMIN_HINT = "只有管理员能改：先在「我是谁」里用管理员名字登录";
+export const NEED_ADMIN_HINT = "只有管理员能改：点右上角登录管理员账号";
 
 export function StatusTag({ status }: { status: ConfigStatus }) {
   return status === "normal" ? <Tag color="success">正常</Tag> : <Tag>停用</Tag>;
@@ -139,7 +138,7 @@ export default function ConfigsPage() {
     {
       title: "操作",
       width: 150,
-      render: (_: unknown, row) => (
+      render: (_: unknown, row) => row.code === "dingtalk" ? <a href="#/configs/dingtalk">进入配置</a> : (
         <Tooltip title={canWrite ? undefined : NEED_ADMIN_HINT}>
           <span>
             <Button type="link" size="small" disabled={!canWrite} onClick={() => setDrawer({ open: true, editing: row })}>修改</Button>
@@ -203,8 +202,6 @@ export default function ConfigsPage() {
           onChange: (page, pageSize) => setPaging({ page, pageSize }),
         }}
       />
-
-      <DingtalkSettings userName={userName.trim()} />
 
       <ConfigImportDialog open={importing} userName={userName.trim()} onClose={() => setImporting(false)} onDone={reload} />
       <TypeDrawer

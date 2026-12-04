@@ -93,7 +93,7 @@ export default function IdentityHint({ userName, expiresAt, nameProblem, onForge
 
   return (
     <span className={className} role="status">
-      {expiresAt ? `已记住，到期 ${formatExpiry(expiresAt)}（只保存在这个浏览器）` : "填你的名字，和启动节点时设的 NODE_USER_NAME 一致；会在这个浏览器记 30 天"}{" "}
+      {expiresAt ? `已记住，到期 ${formatExpiry(expiresAt)}（只保存在这个浏览器）` : "填你的名字，和启动节点时设的 NODE_USER_NAME 一致；会在这个浏览器记 1 年"}{" "}
       {(expiresAt || readUserToken(currentName)) && <button type="button" onClick={clear} style={linkStyle}>清除</button>}{" "}
       {currentName && nameProblem === NEED_LOGIN_MESSAGE && (
         <button type="button" onClick={() => setDialog({ kind: "login", name: currentName })} style={linkStyle}>登录</button>

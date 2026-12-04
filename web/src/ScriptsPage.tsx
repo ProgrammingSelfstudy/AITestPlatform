@@ -65,7 +65,7 @@ interface Pending {
   action: Action;
 }
 
-/** 发起回归或取消排队：先选自己的节点（取消不用），再填「我是谁」（名字，记在本浏览器 30 天）。 */
+/** 发起回归或取消排队：先选自己的节点（取消不用），再填「我是谁」（名字，记在本浏览器 1 年）。 */
 interface RegressPending {
   script: ScriptRow;
   cancel: boolean;

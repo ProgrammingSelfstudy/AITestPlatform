@@ -134,6 +134,11 @@ fn save(file: &std::path::Path, config: &Config) -> std::io::Result<()> {
     written
 }
 
+/// 配了几个机器人（没配或读不了算 0）。
+pub(crate) fn robot_count(file: &std::path::Path) -> i64 {
+    load(file).ok().flatten().map_or(0, |c| c.robots.len() as i64)
+}
+
 /// 加签：`HmacSHA256(密钥, "时间戳\n密钥")` 做 Base64，再做地址编码。
 fn sign(secret: &str, timestamp_ms: i64) -> String {
     let mac = crate::evidence_sign::hmac_sha256(secret.as_bytes(), &[format!("{timestamp_ms}\n{secret}").as_bytes()]);

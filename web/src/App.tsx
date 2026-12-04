@@ -1,10 +1,14 @@
 import { Button, ConfigProvider, Empty, theme } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import { useEffect, useState } from "react";
+import AccountMenu from "./AccountMenu";
+import LoginPage, { needsLogin, setViewOnly } from "./LoginPage";
+import { sessionNames } from "./identity";
 import NodesPage from "./NodesPage";
 import ScriptsPage from "./ScriptsPage";
 import RolesPage from "./RolesPage";
 import ModulesPage from "./ModulesPage";
+import { DingtalkPage } from "./DingtalkSettings";
 import ConfigsPage from "./ConfigsPage";
 import ConfigDetailPage from "./ConfigDetailPage";
 import AccountsPage from "./AccountsPage";
@@ -17,7 +21,7 @@ import "./styles.css";
 import "./configs.css";
 
 type Mode = "light" | "dark";
-type Route = { page: "nodes" | "tasks" | "scripts" | "roles" | "modules" | "configs" | "accounts" | "recorder" | "recorded" | "missing" } | { page: "task" | "run" | "module" | "config" | "account_identity"; id: string };
+type Route = { page: "nodes" | "tasks" | "scripts" | "roles" | "modules" | "configs" | "accounts" | "dingtalk" | "recorder" | "recorded" | "missing" } | { page: "task" | "run" | "module" | "config" | "account_identity"; id: string };
 
 function readRoute(): Route {
   const hash = window.location.hash;
@@ -30,6 +34,7 @@ function readRoute(): Route {
   if (hash === "#/recorded") return { page: "recorded" };
   if (hash === "#/configs") return { page: "configs" };
   if (hash === "#/configs/accounts") return { page: "accounts" };
+  if (hash === "#/configs/dingtalk") return { page: "dingtalk" };
   // 某个身份下的账号；「none」= 没选身份的账号
   const identityMatch = /^#\/configs\/accounts\/([A-Za-z0-9_-]+)$/.exec(hash);
   if (identityMatch) return { page: "account_identity", id: identityMatch[1] };
@@ -64,6 +69,7 @@ const BREADCRUMB: Record<Route["page"], string> = {
   configs: "参数配置",
   config: "配置详情",
   accounts: "账号",
+  dingtalk: "钉钉推送",
   recorder: "录制测试",
   recorded: "录制用例",
   account_identity: "用户类型下的账号",
@@ -139,6 +145,16 @@ export default function App() {
 
 function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
   const [route, setRoute] = useState(readRoute);
+  // 右上角换了账号：当前页整个重新挂载，按新身份重读
+  const [identityVersion, setIdentityVersion] = useState(0);
+  // 只在打开页面和账号变化时判断要不要登录页：在页面里改「我是谁」不会把人踢出去
+  const [loginRequired, setLoginRequired] = useState(needsLogin);
+  const identityChanged = () => {
+    // 退出了最后一个账号：回到登录页
+    if (sessionNames().length === 0) setViewOnly(false);
+    setLoginRequired(needsLogin());
+    setIdentityVersion((v) => v + 1);
+  };
   useEffect(() => {
     const change = () => setRoute(readRoute());
     window.addEventListener("hashchange", change);
@@ -148,10 +164,12 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
   const scripts = route.page === "scripts";
   const roles = route.page === "roles";
   const modules = route.page === "modules" || route.page === "module";
-  const configs = route.page === "configs" || route.page === "config";
+  const configs = ["configs", "config", "accounts", "account_identity", "dingtalk"].includes(route.page);
   const recorder = route.page === "recorder";
   const recorded = route.page === "recorded";
   const tasks = !nodes && !scripts && !roles && !modules && !configs && !recorder && !recorded && route.page !== "missing";
+
+  if (loginRequired) return <LoginPage onDone={() => { setLoginRequired(false); setIdentityVersion((v) => v + 1); }} />;
 
   return (
     <div className="app-shell">
@@ -254,6 +272,7 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
             )}
           </div>
           <div className="topbar-actions">
+            <AccountMenu onChange={identityChanged} />
             <button type="button" className="theme-toggle" onClick={onToggle}>
               {mode === "dark" ? (
                 <svg className="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -269,7 +288,7 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
             </button>
           </div>
         </header>
-        <main className="app-main">
+        <main className="app-main" key={identityVersion}>
           {route.page === "nodes" && <NodesPage />}
           {route.page === "tasks" && <TasksPage />}
           {route.page === "scripts" && <ScriptsPage />}
@@ -279,6 +298,7 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
           {route.page === "modules" && <ModulesPage />}
           {route.page === "configs" && <ConfigsPage />}
           {route.page === "accounts" && <AccountsPage />}
+          {route.page === "dingtalk" && <DingtalkPage />}
           {route.page === "account_identity" && <AccountsPage identity={route.id} />}
           {route.page === "config" && <ConfigDetailPage key={route.id} code={route.id} />}
           {route.page === "module" && <ModuleDetailPage key={route.id} id={route.id} />}
