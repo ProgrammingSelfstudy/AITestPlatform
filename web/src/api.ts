@@ -1244,5 +1244,23 @@ export async function answerGroupAction(group: string, action: string, text: str
   await post(`${groupPath(group)}/actions/${encodeURIComponent(action)}/answer`, { text }, "", userHeaders(userName));
 }
 
-/** 钉钉同步开没开（只在服务器本机配置，接口不返回地址和密钥） */
-export const fetchDingtalk = (signal?: AbortSignal) => get<{ configured: boolean; problem: string | null; mirror_all: boolean; recent_error: string | null }>("/api/dingtalk", signal);
+export interface DingtalkStatus {
+  configured: boolean;
+  problem: string | null;
+  mirror_all: boolean;
+  /** 已配机器人的键：default 或岗位 */
+  robots: string[];
+  recent_error: string | null;
+  can_write: boolean;
+}
+/** 钉钉同步开没开。任何接口都不返回地址和密钥 */
+export const fetchDingtalk = (signal?: AbortSignal) => get<DingtalkStatus>("/api/dingtalk", signal);
+export const fetchDingtalkSettings = (userName: string, signal?: AbortSignal) => getWith<DingtalkStatus>("/api/dingtalk", userName, signal);
+const robotPath = (key: string) => `/api/dingtalk/robots/${encodeURIComponent(key)}`;
+export const saveDingtalkRobot = async (key: string, webhook: string, secret: string, userName: string) => { await adminPost(robotPath(key), { webhook, secret }, userName); };
+export const deleteDingtalkRobot = async (key: string, userName: string) => { await adminPost(`${robotPath(key)}/delete`, {}, userName); };
+export const setDingtalkMirror = async (mirrorAll: boolean, userName: string) => { await adminPost("/api/dingtalk/mirror", { mirror_all: mirrorAll }, userName); };
+export async function testDingtalkRobot(key: string, userName: string): Promise<{ ok: boolean; detail: string }> {
+  const response = await adminPost(`${robotPath(key)}/test`, {}, userName);
+  return response.json();
+}

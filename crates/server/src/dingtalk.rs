@@ -1,6 +1,6 @@
 //! 钉钉同步（只推送）：把群里要主席处理的事和汇报发到钉钉群的自定义机器人。平台的群消息仍是唯一记录。
 //!
-//! - 默认关闭：服务器本机没有配置文件就什么都不发。配置只能在服务器本机改，页面改不了。
+//! - 默认关闭：服务器本机没有配置文件就什么都不发。配置在页面上由管理员填，或直接改本机文件；页面只能写，读不回地址和密钥。
 //! - 每个岗位可以配自己的机器人（名字、头像在钉钉里各自设）；没配的走默认机器人，开头标岗位。
 //! - 只发文字：不发截图；走查记录里的逐步控件文字不发；发之前再过一遍脱敏（规则 2）。
 //! - Webhook 地址和密钥等同于密钥：只在本机文件里（仅本人可读），不进库、日志、接口响应和报错。
@@ -11,16 +11,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::header;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::api::ApiState;
+use crate::configs::require_admin;
 use crate::groups::{engine, post_label, roster_post};
 use crate::{AppState, internal};
 
@@ -35,8 +36,11 @@ const BATCH: i64 = 30;
 /// 每个机器人一分钟最多发几条（钉钉的限制是 20，留点余量）
 const PER_MINUTE: usize = 18;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const TEST_TEXT: &str = "测试平台：钉钉连接测试";
+/// 页面改配置是「读出来、改、整个写回」，串行做才不会互相覆盖
+static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Robot {
     webhook: String,
@@ -44,7 +48,7 @@ pub struct Robot {
     secret: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// 为真时把群里的全部发言都同步过去；默认只发要主席处理的和汇报
@@ -78,18 +82,56 @@ pub fn load(file: &std::path::Path) -> Result<Option<Config>, String> {
         return Err("钉钉配置里要有 default 机器人".into());
     }
     for (key, robot) in &config.robots {
-        if key != DEFAULT_ROBOT && key != "chair" && roster_post(key) != Some(key.as_str()) {
-            return Err("钉钉配置里的机器人键只能是 default 或岗位：director、lead、login_tester、biz_tester、reviewer".into());
-        }
-        let local = robot.webhook.starts_with("http://127.0.0.1:");
-        if !(robot.webhook.starts_with(OFFICIAL) || local) || robot.webhook.chars().any(char::is_whitespace) {
-            return Err(format!("机器人「{key}」的 webhook 不对：要以 {OFFICIAL} 开头"));
-        }
-        if robot.secret.trim().is_empty() {
-            return Err(format!("机器人「{key}」缺加签密钥：请在钉钉机器人的安全设置里选「加签」"));
-        }
+        check_key(key)?;
+        check_robot(key, robot)?;
     }
     Ok(Some(config))
+}
+
+fn check_key(key: &str) -> Result<(), String> {
+    if key == DEFAULT_ROBOT || key == "chair" || roster_post(key) == Some(key) {
+        Ok(())
+    } else {
+        Err("钉钉配置里的机器人键只能是 default 或岗位：chair、director、lead、login_tester、biz_tester、reviewer".into())
+    }
+}
+
+/// 读文件和页面写入用同一套检查。报错里不带地址和密钥。
+fn check_robot(key: &str, robot: &Robot) -> Result<(), String> {
+    let local = robot.webhook.starts_with("http://127.0.0.1:");
+    if !(robot.webhook.starts_with(OFFICIAL) || local) || robot.webhook.chars().any(char::is_whitespace) {
+        return Err(format!("机器人「{key}」的 webhook 不对：要以 {OFFICIAL} 开头"));
+    }
+    if robot.secret.trim().is_empty() {
+        return Err(format!("机器人「{key}」缺加签密钥：请在钉钉机器人的安全设置里选「加签」"));
+    }
+    Ok(())
+}
+
+/// 写回配置文件：先写仅本人可读的临时文件再改名，中途失败不会留下半个文件。
+fn save(file: &std::path::Path, config: &Config) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = file.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&temp)?;
+        out.write_all(&serde_json::to_vec_pretty(config)?)?;
+        out.sync_all()?;
+        std::fs::rename(&temp, file)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// 加签：`HmacSHA256(密钥, "时间戳\n密钥")` 做 Base64，再做地址编码。
@@ -210,7 +252,7 @@ pub fn spawn(app: AppState, every: Duration) -> tokio::task::JoinHandle<()> {
         let (mut limiter, mut complained) = (Limiter::default(), String::new());
         loop {
             tokio::time::sleep(every).await;
-            match load(&config_file()) {
+            match load(&app.dingtalk_file()) {
                 Ok(Some(config)) => {
                     complained.clear();
                     if let Err(e) = sweep(&app, &config, &mut limiter).await {
@@ -228,22 +270,121 @@ pub fn spawn(app: AppState, every: Duration) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// `GET /api/dingtalk`：同步开没开、最近一次失败原因。不返回地址和密钥。
-pub(crate) async fn api_status(State(state): State<ApiState>) -> Result<impl IntoResponse, (axum::http::StatusCode, String)> {
+/// `GET /api/dingtalk`：同步开没开、配了哪些岗位、最近一次失败原因。不返回地址和密钥。
+pub(crate) async fn api_status(State(state): State<ApiState>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
     let recent: Option<String> = sqlx::query_scalar("select dingtalk_error from group_messages where dingtalk_error <> '' and created_at > clock_timestamp() - interval '1 day' order by created_at desc limit 1")
         .fetch_optional(state.app.pool())
         .await
         .map_err(|e| internal("查询钉钉同步状态失败", e))?;
-    let body = match load(&config_file()) {
+    let can_write = require_admin(&state, &headers).await.is_ok();
+    let body = match load(&state.app.dingtalk_file()) {
         Ok(Some(c)) => {
             let mut robots: Vec<&String> = c.robots.keys().collect();
             robots.sort();
-            json!({ "configured": true, "problem": null, "mirror_all": c.mirror_all, "robots": robots, "recent_error": recent })
+            json!({ "configured": true, "problem": null, "mirror_all": c.mirror_all, "robots": robots, "recent_error": recent, "can_write": can_write })
         }
-        Ok(None) => json!({ "configured": false, "problem": null, "mirror_all": false, "robots": [], "recent_error": null }),
-        Err(why) => json!({ "configured": false, "problem": why, "mirror_all": false, "robots": [], "recent_error": recent }),
+        Ok(None) => json!({ "configured": false, "problem": null, "mirror_all": false, "robots": [], "recent_error": null, "can_write": can_write }),
+        Err(why) => json!({ "configured": false, "problem": why, "mirror_all": false, "robots": [], "recent_error": recent, "can_write": can_write }),
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)))
+}
+
+// ---------------------------------------------------------------- 页面配置（只给管理员，只写不读）
+
+type ApiError = (StatusCode, String);
+
+fn bad(message: impl Into<String>) -> ApiError {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+fn conflict(message: impl Into<String>) -> ApiError {
+    (StatusCode::CONFLICT, message.into())
+}
+
+fn file_failed(what: &str, e: std::io::Error) -> ApiError {
+    internal(what, sqlx::Error::Io(e))
+}
+
+/// 现有配置；没有文件 = 空配置。文件坏了或权限不对就拒绝改，免得把手写的内容盖掉。
+fn current(file: &std::path::Path) -> Result<Config, ApiError> {
+    load(file).map(Option::unwrap_or_default).map_err(|why| conflict(format!("{why}。请先在服务器上修好或删掉配置文件")))
+}
+
+fn store(file: &std::path::Path, config: &Config) -> Result<StatusCode, ApiError> {
+    save(file, config).map_err(|e| file_failed("写钉钉配置文件失败", e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RobotBody {
+    webhook: String,
+    secret: String,
+}
+
+/// 新增或替换一个岗位的机器人。
+pub(crate) async fn api_set_robot(State(state): State<ApiState>, UrlPath(key): UrlPath<String>, headers: HeaderMap, Json(body): Json<RobotBody>) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    check_key(&key).map_err(bad)?;
+    let robot = Robot { webhook: body.webhook.trim().to_string(), secret: body.secret.trim().to_string() };
+    check_robot(&key, &robot).map_err(bad)?;
+    let _writing = WRITING.lock().await;
+    let file = state.app.dingtalk_file();
+    let mut config = current(&file)?;
+    if key != DEFAULT_ROBOT && !config.robots.contains_key(DEFAULT_ROBOT) {
+        return Err(conflict("请先配默认机器人"));
+    }
+    config.robots.insert(key, robot);
+    store(&file, &config)
+}
+
+/// 删掉一个机器人；删掉最后一个就删配置文件，推送随之关闭。
+pub(crate) async fn api_delete_robot(State(state): State<ApiState>, UrlPath(key): UrlPath<String>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    let _writing = WRITING.lock().await;
+    let file = state.app.dingtalk_file();
+    let mut config = current(&file)?;
+    if config.robots.remove(&key).is_none() {
+        return Err((StatusCode::NOT_FOUND, "这个岗位没有配机器人".into()));
+    }
+    if config.robots.is_empty() {
+        std::fs::remove_file(&file).map_err(|e| file_failed("删除钉钉配置文件失败", e))?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if key == DEFAULT_ROBOT {
+        return Err(conflict("还有别的岗位机器人，默认机器人不能删。要全部关掉就先删其他的"));
+    }
+    store(&file, &config)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MirrorBody {
+    mirror_all: bool,
+}
+
+pub(crate) async fn api_set_mirror(State(state): State<ApiState>, headers: HeaderMap, Json(body): Json<MirrorBody>) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    let _writing = WRITING.lock().await;
+    let file = state.app.dingtalk_file();
+    let mut config = current(&file)?;
+    if config.robots.is_empty() {
+        return Err(conflict("请先配默认机器人"));
+    }
+    config.mirror_all = body.mirror_all;
+    store(&file, &config)
+}
+
+/// 用某个机器人发一条固定的测试消息（会真的出现在钉钉群里）。
+pub(crate) async fn api_test_robot(State(state): State<ApiState>, UrlPath(key): UrlPath<String>, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&state, &headers).await?;
+    let config = current(&state.app.dingtalk_file())?;
+    let Some(robot) = config.robots.get(&key) else { return Err((StatusCode::NOT_FOUND, "这个岗位没有配机器人".into())) };
+    let who = if key == DEFAULT_ROBOT { "默认机器人" } else { post_label(&key) };
+    let client = reqwest::Client::builder().timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| file_failed("建立连接失败", std::io::Error::other(e.without_url())))?;
+    let body = match send(&client, robot, &format!("{TEST_TEXT}（{who}）")).await {
+        Ok(()) => json!({ "ok": true, "detail": "钉钉已收下" }),
+        Err(why) => json!({ "ok": false, "detail": why }),
+    };
+    Ok(Json(body))
 }
 
 #[cfg(test)]

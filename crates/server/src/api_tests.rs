@@ -70,6 +70,7 @@ fn lazy_state() -> AppState {
         admin_asks: Default::default(),
         group_turns: Default::default(),
         openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
+        dingtalk_file: std::sync::RwLock::new(crate::dingtalk::config_file()),
     }))
 }
 
@@ -3550,4 +3551,96 @@ async fn 模块群接口_只有建群人能操作_消息带密钥不保存_查�
     let (status, body) = post(control, json!({"run": true, "budget_turns": 5}), "owner", owner).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("没有绑好模型"), "{body}");
+}
+
+#[tokio::test]
+async fn 钉钉机器人_只有管理员能配_只写进本机文件_任何响应都不带地址和密钥() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempPaths::with_config();
+    let state = test_state(config()).await;
+    let file = temp.root.join("dingtalk/dingtalk.json");
+    state.set_dingtalk_file(file.clone());
+    let app = temp.app(state.clone());
+    let password = Uuid::new_v4().to_string();
+    for name in ["root", "other"] {
+        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+    }
+    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
+    let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
+
+    // 本机假钉钉：路径末段是 bad 时拒收
+    let fake = Router::new().route(
+        "/{robot}",
+        axum::routing::post(|axum::extract::Path(robot): axum::extract::Path<String>| async move {
+            let code = if robot == "bad" { 310000 } else { 0 };
+            axum::Json(json!({ "errcode": code, "errmsg": if code == 0 { "ok" } else { "sign not match" } }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+    let secret = format!("SEC{}", Uuid::new_v4().simple());
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let call = |method: Method, path: &'static str, body: Value, name: &'static str, token: String| {
+        let (app, seen) = (app.clone(), seen.clone());
+        async move {
+            let mut headers = WRITE_HEADERS.to_vec();
+            headers.push(("x-user-name", name));
+            headers.push(("x-user-token", token.as_str()));
+            let sent = if method == Method::GET { String::new() } else { body.to_string() };
+            let (status, _, bytes) = request(&app, method, path, &headers, sent).await;
+            let body = text(&bytes).to_string();
+            seen.lock().unwrap().push_str(&body);
+            (status, body)
+        }
+    };
+    let admin = |path: &'static str, body: Value| call(Method::POST, path, body, "root", admin_token.clone());
+    let status = || call(Method::GET, "/api/dingtalk", Value::Null, "root", admin_token.clone());
+    let robot = |path: &str| json!({ "webhook": format!("{url}/{path}"), "secret": secret });
+
+    let (code, _) = call(Method::POST, "/api/dingtalk/robots/default", robot("default"), "other", other_token.clone()).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(!file.exists());
+    let (_, body) = call(Method::GET, "/api/dingtalk", Value::Null, "other", other_token.clone()).await;
+    assert!(body.contains(r#""can_write":false"#) && body.contains(r#""configured":false"#), "{body}");
+
+    assert_eq!(admin("/api/dingtalk/robots/lead", robot("lead")).await.0, StatusCode::CONFLICT, "要先配默认机器人");
+    assert_eq!(admin("/api/dingtalk/mirror", json!({ "mirror_all": true })).await.0, StatusCode::CONFLICT);
+    assert_eq!(admin("/api/dingtalk/robots/boss", robot("boss")).await.0, StatusCode::BAD_REQUEST);
+    let (code, why) = admin("/api/dingtalk/robots/default", json!({ "webhook": "https://evil.example/hook?access_token=abc", "secret": secret })).await;
+    assert!(code == StatusCode::BAD_REQUEST && !why.contains("abc") && !why.contains(&secret), "{why}");
+    assert_eq!(admin("/api/dingtalk/robots/default", json!({ "webhook": format!("{url}/default"), "secret": " " })).await.0, StatusCode::BAD_REQUEST);
+
+    assert_eq!(admin("/api/dingtalk/robots/default", robot("default")).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin("/api/dingtalk/robots/lead", robot("bad")).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin("/api/dingtalk/mirror", json!({ "mirror_all": true })).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&file).unwrap().contains(&secret));
+    assert!(crate::dingtalk::load(&file).unwrap().is_some());
+    assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "不留临时文件");
+    let (_, body) = status().await;
+    assert!(body.contains(r#""robots":["default","lead"]"#) && body.contains(r#""mirror_all":true"#) && body.contains(r#""can_write":true"#), "{body}");
+
+    let (code, body) = admin("/api/dingtalk/robots/default/test", json!({})).await;
+    assert!(code == StatusCode::OK && body.contains(r#""ok":true"#), "{body}");
+    let (code, body) = admin("/api/dingtalk/robots/lead/test", json!({})).await;
+    assert!(code == StatusCode::OK && body.contains(r#""ok":false"#) && body.contains("sign not match"), "{body}");
+    assert_eq!(admin("/api/dingtalk/robots/reviewer/test", json!({})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(Method::POST, "/api/dingtalk/robots/default/test", json!({}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+
+    assert_eq!(admin("/api/dingtalk/robots/default/delete", json!({})).await.0, StatusCode::CONFLICT);
+    assert!(std::fs::read_to_string(&file).unwrap().contains("/default"), "拒绝时不能改文件");
+    assert_eq!(admin("/api/dingtalk/robots/lead/delete", json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin("/api/dingtalk/robots/default/delete", json!({})).await.0, StatusCode::NO_CONTENT);
+    assert!(!file.exists());
+
+    // 手写坏了的文件不覆盖
+    std::fs::write(&file, "{坏的").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(admin("/api/dingtalk/robots/default", robot("default")).await.0, StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{坏的");
+
+    let all = seen.lock().unwrap().clone();
+    assert!(!all.contains(&secret) && !all.contains(&url), "{all}");
 }

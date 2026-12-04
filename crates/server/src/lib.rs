@@ -100,6 +100,8 @@ struct Inner {
     group_turns: groups::engine::Turns,
     /// OpenAI 接口地址和 Key 文件位置（不含 Key 本身）
     openai: std::sync::RwLock<openai::OpenAiSettings>,
+    /// 钉钉配置文件位置（不含内容）
+    dingtalk_file: std::sync::RwLock<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -165,11 +167,22 @@ impl AppState {
             admin_asks: Default::default(),
             group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
+            dingtalk_file: std::sync::RwLock::new(dingtalk::config_file()),
         })))
     }
 
     pub(crate) fn openai_settings(&self) -> openai::OpenAiSettings {
         self.0.openai.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn dingtalk_file(&self) -> std::path::PathBuf {
+        self.0.dingtalk_file.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 测试里指向临时配置文件，不碰本机真的那份。
+    #[cfg(test)]
+    pub(crate) fn set_dingtalk_file(&self, file: std::path::PathBuf) {
+        *self.0.dingtalk_file.write().unwrap_or_else(|e| e.into_inner()) = file;
     }
 
     /// 测试里指向假的接口和临时 Key 文件。
@@ -928,6 +941,7 @@ mod credential_auth_tests {
             admin_asks: Default::default(),
             group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
+            dingtalk_file: std::sync::RwLock::new(dingtalk::config_file()),
         }));
         let lease = Uuid::new_v4().to_string();
         for (authorization, status) in [

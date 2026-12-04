@@ -3,6 +3,7 @@ import type { TableColumnsType } from "antd";
 import { useEffect, useState } from "react";
 import { createConfigType, deleteConfigType, fetchConfigTypes, updateConfigType, type ConfigStatus, type ConfigType, type ConfigTypeInput } from "./api";
 import ConfigImportDialog from "./ConfigImportDialog";
+import DingtalkSettings from "./DingtalkSettings";
 import { useRememberedUserName } from "./identity";
 import { formatDate } from "./runUi";
 import { useUnsavedWarning } from "./unsavedWarning";
@@ -202,6 +203,8 @@ export default function ConfigsPage() {
           onChange: (page, pageSize) => setPaging({ page, pageSize }),
         }}
       />
+
+      <DingtalkSettings userName={userName.trim()} />
 
       <ConfigImportDialog open={importing} userName={userName.trim()} onClose={() => setImporting(false)} onDone={reload} />
       <TypeDrawer
