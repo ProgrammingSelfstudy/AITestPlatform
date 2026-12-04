@@ -1,7 +1,8 @@
 import { Button, Drawer, Skeleton } from "antd";
 import { useCallback, useRef, useState } from "react";
 import { fetchModules, type ModuleView } from "./api";
-import AdminChat from "./AdminChat";
+import ChatTabs from "./ChatTabs";
+import Decisions from "./Decisions";
 import GenerateDialog from "./GenerateDialog";
 import { formatDate, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
@@ -106,12 +107,13 @@ export default function ModulesPage() {
 
   return (
     <div className="mod-page">
+      <Decisions onOpenDirector={() => setShowAdmin(true)} />
       <header className="mod-list-header">
         <div className="mod-list-title-group">
           <h1 className="mod-list-title">模块</h1>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          <Button onClick={() => setShowAdmin(true)}>和管理员聊（新建模块等）</Button>
+          <Button onClick={() => setShowAdmin(true)}>总监群</Button>
           <Button type="primary" onClick={() => setShowGenerate(true)}>
             新建任务（生成用例）
           </Button>
@@ -249,13 +251,13 @@ export default function ModulesPage() {
       ) : null}
 
       <Drawer
-        title="管理员（项目级：新建模块等）"
+        title="总监群（项目级）"
         open={showAdmin}
         onClose={() => { setShowAdmin(false); reload(); }}
         size="large"
         destroyOnHidden
       >
-        <AdminChat />
+        <ChatTabs />
       </Drawer>
 
       {showGenerate && (

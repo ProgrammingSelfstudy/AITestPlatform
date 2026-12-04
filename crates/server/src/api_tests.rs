@@ -2695,9 +2695,9 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     let all = json_body(&bytes);
-    assert_eq!(all["total"], 6);
+    assert_eq!(all["total"], 7);
     let codes: Vec<_> = all["rows"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap().to_string()).collect();
-    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source"]);
+    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster"]);
     assert_eq!(all["rows"][0]["item_count"], 5);
     // 用户类型只建类型、不预置任何选项：全由管理员在配置里添加；用户来源预置自然用户、投流用户
     assert_eq!(all["rows"][3]["item_count"], 0);
@@ -2711,10 +2711,10 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?code=%25", &[], "").await;
     assert_eq!(json_body(&bytes)["total"], 0, "% 不是通配符");
 
-    // 分页：每页 2 条，共 6 条，第 2 页有 2 条；每页条数超上限会被收到 100
+    // 分页：每页 2 条，共 7 条，第 2 页有 2 条；每页条数超上限会被收到 100
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page=2&page_size=2", &[], "").await;
     let page = json_body(&bytes);
-    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(6), 2));
+    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(7), 2));
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page_size=100000", &[], "").await;
     assert_eq!(json_body(&bytes)["page_size"], 100);
 

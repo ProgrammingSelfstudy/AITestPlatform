@@ -32,6 +32,15 @@ pub fn post_label(post: &str) -> &'static str {
     }
 }
 
+/// 编制模板配置项的编码 → 岗位。`biz_tester`、`biz_tester_2` 都是业务测试员。
+pub fn roster_post(code: &str) -> Option<&'static str> {
+    let base = match code.rsplit_once('_') {
+        Some((base, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => base,
+        _ => code,
+    };
+    ["director", "lead", "login_tester", "biz_tester", "reviewer"].into_iter().find(|p| *p == base)
+}
+
 /// 查东西的动作：结果带进这个成员的下一轮输入包。
 pub const LOOKUPS: [&str; 3] = ["read_req", "search_chat", "read_case"];
 

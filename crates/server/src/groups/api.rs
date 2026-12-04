@@ -11,7 +11,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use super::engine::{self, advance};
-use super::{STAGES, post_label, reporting, stage_label};
+use super::{STAGES, post_label, reporting, roster_post, stage_label};
 use super::scheduler::Decision;
 use crate::api::{ApiState, require_browser_user};
 use crate::internal;
@@ -23,13 +23,30 @@ const MAX_WALKTHROUGHS: i32 = 50;
 const MAX_CASEGEN: i32 = 50;
 const MAX_BUDGET_USD: f64 = 10_000.0;
 
-/// 模块群的默认编制：(岗位, 职责)。名字用岗位名。
-const ROSTER: [(&str, &str); 4] = [
-    ("lead", "管进度，组织大家摸清本模块的前置条件、登录和开房流程，把结论写进档案，裁决组内争议"),
-    ("login_tester", "负责登录和账号相关的前置条件"),
-    ("biz_tester", "负责本模块的业务流程和需求"),
-    ("reviewer", "专门挑刺：对没有依据的结论提出带证据的反驳"),
-];
+/// 编制模板里没有（停用、删光）时用的默认值：模块群至少要有组长，总监群要有总监。
+const DEFAULT_LEAD: (&str, &str) = ("lead", "管进度，组织大家摸清本模块的前置条件、登录和开房流程，把结论写进档案，裁决组内争议");
+const DEFAULT_DIRECTOR: (&str, &str) = ("director", "汇总各模块群的进展和风险，裁决组长交上来的争议，向主席汇报；裁不了的交给主席");
+
+/// 组群时要有哪些 AI 成员：(岗位, 名字, 职责)。组长排在最前（其他人的上级）。
+pub(crate) async fn roster(conn: &mut sqlx::PgConnection, module: bool) -> Result<Vec<(&'static str, String, String)>, sqlx::Error> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "select i.code, i.name, i.value from config_items i join config_types t on t.id = i.type_id
+         where t.code = 'group_roster' and t.status = 'normal' and i.status = 'normal' order by i.sort, i.id",
+    )
+    .fetch_all(conn)
+    .await?;
+    let mut list: Vec<(&'static str, String, String)> = rows
+        .into_iter()
+        .filter_map(|(code, name, duty)| roster_post(&code).map(|post| (post, name.chars().take(60).collect(), duty.chars().take(2000).collect())))
+        .filter(|(post, _, _)| (*post == "director") != module)
+        .collect();
+    let (post, duty) = if module { DEFAULT_LEAD } else { DEFAULT_DIRECTOR };
+    if !list.iter().any(|(p, _, _)| *p == post) {
+        list.push((post, post_label(post).to_string(), duty.to_string()));
+    }
+    list.sort_by_key(|(p, _, _)| *p != "lead");
+    Ok(list)
+}
 
 fn bad(message: impl Into<String>) -> ApiError {
     (StatusCode::BAD_REQUEST, message.into())
@@ -55,8 +72,8 @@ async fn require_creator(state: &ApiState, headers: &HeaderMap, group: Uuid) -> 
 
 pub(crate) async fn api_list(State(state): State<ApiState>) -> Result<impl IntoResponse, ApiError> {
     let rows = sqlx::query(
-        "select g.id, g.module_id, m.name as module, u.name as creator, g.stage, g.status, g.pause_reason
-         from groups g left join modules m on m.id = g.module_id join users u on u.id = g.creator_user_id order by g.created_at, g.id",
+        "select g.id, g.module_id, m.name as module, p.name as project, u.name as creator, g.stage, g.status, g.pause_reason
+         from groups g left join modules m on m.id = g.module_id join projects p on p.id = g.project_id join users u on u.id = g.creator_user_id order by g.created_at, g.id",
     )
     .fetch_all(state.app.pool())
     .await
@@ -65,7 +82,7 @@ pub(crate) async fn api_list(State(state): State<ApiState>) -> Result<impl IntoR
         .iter()
         .map(|r| {
             json!({
-                "id": r.get::<Uuid, _>("id"), "module_id": r.get::<Option<Uuid>, _>("module_id"), "module": r.get::<Option<String>, _>("module"),
+                "id": r.get::<Uuid, _>("id"), "module_id": r.get::<Option<Uuid>, _>("module_id"), "module": r.get::<Option<String>, _>("module"), "project": r.get::<String, _>("project"),
                 "creator": r.get::<String, _>("creator"), "stage": r.get::<String, _>("stage"), "status": r.get::<String, _>("status"),
                 "pause_reason": r.get::<String, _>("pause_reason"),
             })
@@ -73,9 +90,6 @@ pub(crate) async fn api_list(State(state): State<ApiState>) -> Result<impl IntoR
         .collect();
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(list)))
 }
-
-/// 总监群的默认编制
-const DIRECTOR_ROSTER: [(&str, &str); 1] = [("director", "汇总各模块群的进展和风险，裁决组长交上来的争议，向主席汇报；裁不了的交给主席")];
 
 #[derive(Deserialize)]
 pub(crate) struct CreateBody {
@@ -125,15 +139,18 @@ pub(crate) async fn api_create(State(state): State<ApiState>, headers: HeaderMap
     .execute(&mut *tx)
     .await
     .map_err(db)?;
-    let roster: &[(&str, &str)] = if module.is_some() { &ROSTER } else { &DIRECTOR_ROSTER };
     let mut lead: Option<Uuid> = None;
-    for &(post, duty) in roster {
-        let found: Option<Uuid> = sqlx::query_scalar("select id from group_members where group_id = $1 and post = $2 and kind = 'ai' limit 1").bind(group).bind(post).fetch_optional(&mut *tx).await.map_err(db)?;
+    // 同一岗位在模板里排第几个，就对应群里这个岗位的第几个成员：已经有的不动，缺的补上
+    let mut seen: std::collections::HashMap<&str, i64> = Default::default();
+    for (post, name, duty) in roster(&mut tx, module.is_some()).await.map_err(db)? {
+        let n = seen.entry(post).or_insert(0);
+        let found: Option<Uuid> = sqlx::query_scalar("select id from group_members where group_id = $1 and post = $2 and kind = 'ai' order by created_at, id offset $3 limit 1").bind(group).bind(post).bind(*n).fetch_optional(&mut *tx).await.map_err(db)?;
+        *n += 1;
         let id = match found {
             Some(id) => id,
             None => sqlx::query_scalar("insert into group_members (group_id, kind, name, post, duty, superior_id) values ($1,'ai',$2,$3,$4,$5) returning id")
                 .bind(group)
-                .bind(post_label(post))
+                .bind(name)
                 .bind(post)
                 .bind(duty)
                 .bind(lead)
@@ -207,7 +224,7 @@ pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>
         .await
         .map_err(db)?
         .iter()
-        .map(|m| json!({ "id": m.id, "kind": m.kind, "name": m.name, "post": m.post, "duty": m.duty, "node_role_id": m.node_role_id, "server_role_id": m.server_role_id }))
+        .map(|m| json!({ "id": m.id, "kind": m.kind, "name": m.name, "post": m.post, "post_label": post_label(&m.post), "duty": m.duty, "node_role_id": m.node_role_id, "server_role_id": m.server_role_id }))
         .collect();
     let messages: Vec<Value> = sqlx::query("select * from (select id, author_kind, author_id, text, mentions, reply_to, evidence, is_error, created_at from group_messages where group_id = $1 order by created_at desc limit 200) m order by created_at")
         .bind(id)
@@ -243,6 +260,14 @@ pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>
         .await
         .map_err(db)?
         .map(|r| json!({ "version": r.get::<i32, _>("version"), "content": r.get::<Value, _>("content"), "disputed": r.get::<Value, _>("disputed") }));
+    let history: Vec<Value> = sqlx::query("select version, note, author_id, created_at from dossier_versions where group_id = $1 order by version desc limit 20")
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| json!({ "version": r.get::<i32, _>("version"), "note": r.get::<String, _>("note"), "author_id": r.get::<Option<Uuid>, _>("author_id"), "created_at": r.get::<DateTime<Utc>, _>("created_at") }))
+        .collect();
     let summaries: Vec<Value> = sqlx::query("select stage, text, created_at from stage_summaries where group_id = $1 order by created_at")
         .bind(id)
         .fetch_all(pool)
@@ -273,6 +298,7 @@ pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>
         })
         .collect();
     let body = json!({
+        "dossier_history": history,
         "tasks": tasks,
         "budget_casegen": g.get::<i32, _>("budget_casegen"), "used_casegen": g.get::<i32, _>("used_casegen"),
         "walkthroughs": walkthroughs,

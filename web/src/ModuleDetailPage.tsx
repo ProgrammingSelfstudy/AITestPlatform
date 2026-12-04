@@ -12,7 +12,7 @@ import {
   type ModuleView,
   type ReviewStatus,
 } from "./api";
-import AdminChat from "./AdminChat";
+import ChatTabs from "./ChatTabs";
 import ModuleCases from "./ModuleCases";
 import ModuleRecordings from "./ModuleRecordings";
 import ModuleResults from "./ModuleResults";
@@ -1141,13 +1141,13 @@ export default function ModuleDetailPage({ id }: { id: string }) {
           { key: "cases", label: `测试用例（${cases.length}）` },
           { key: "recordings", label: "录屏" },
           { key: "results", label: "测试结果" },
-          { key: "admin", label: "管理员" },
+          { key: "admin", label: "模块群" },
         ]}
       />
       {tab === "shots" && <>{tokenBar}<ModuleShots moduleId={id} userName={userName} /></>}
       {tab === "cases" && <>{tokenBar}<ModuleCases moduleId={id} cases={cases} userName={userName} onChanged={reloadAll} /></>}
       {tab === "recordings" && <ModuleRecordings moduleId={id} />}
-      {tab === "admin" && <AdminChat key={id} moduleId={id} />}
+      {tab === "admin" && <ChatTabs key={id} moduleId={id} />}
       {tab === "results" && (
         <ModuleResults
           cases={cases}

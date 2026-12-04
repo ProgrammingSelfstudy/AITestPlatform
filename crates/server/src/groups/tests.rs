@@ -190,3 +190,25 @@ async fn 调度_没绑模型的成员不会被点到_阶段负责岗位没人就
     sqlx::query("update groups set stage = 'execute' where id = $1").bind(w.group).execute(pool).await.unwrap();
     assert!(matches!(scheduler::next(pool, w.group).await.unwrap(), Decision::Wait(r) if r.contains("没有绑好模型")));
 }
+
+#[test]
+fn 编制模板编码认岗位和第二个同岗位() {
+    assert_eq!(super::roster_post("biz_tester"), Some("biz_tester"));
+    assert_eq!(super::roster_post("biz_tester_2"), Some("biz_tester"));
+    assert_eq!(super::roster_post("login_tester"), Some("login_tester"));
+    assert_eq!((super::roster_post("chair"), super::roster_post("lead_x"), super::roster_post("lead_")), (None, None, None));
+}
+
+#[tokio::test]
+async fn 组群成员按编制模板_停用的不建_模块群一定有组长且排最前() {
+    let w = world().await;
+    let pool = w.state.pool();
+    sqlx::query("insert into config_items (type_id, name, code, value, sort) select id, '业务测试员乙', 'biz_tester_2', '负责异常流程', 0 from config_types where code = 'group_roster'").execute(pool).await.unwrap();
+    sqlx::query("update config_items set status = 'disabled' where code in ('lead', 'reviewer')").execute(pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let module: Vec<(&str, String)> = super::api::roster(&mut conn, true).await.unwrap().into_iter().map(|(p, n, _)| (p, n)).collect();
+    assert_eq!(module[0], ("lead", "组长".to_string()));
+    assert_eq!(module.iter().map(|(p, _)| *p).collect::<Vec<_>>(), ["lead", "biz_tester", "login_tester", "biz_tester"]);
+    let director = super::api::roster(&mut conn, false).await.unwrap();
+    assert_eq!(director.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(), ["director"]);
+}

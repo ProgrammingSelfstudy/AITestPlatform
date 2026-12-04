@@ -739,12 +739,24 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("stuck_detect", "keep") => ("卡住检测保留记录数", *P::STUCK_N_RANGE.start(), P::KEEP_MAX),
         ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
+        ("group_roster", code) => return check_roster(code, value),
         _ => return Ok(()),
     };
     match value.trim().parse::<u32>() {
         Ok(n) if (min..=max).contains(&n) => Ok(()),
         _ => Err(bad(format!("{label}要是 {min} 到 {max} 的整数"))),
     }
+}
+
+/// 群编制模板：编码是岗位（同岗位第二个加 `_数字`），值是职责。
+fn check_roster(code: &str, duty: &str) -> Result<(), ApiError> {
+    if crate::groups::roster_post(code).is_none() {
+        return Err(bad("群编制模板的编码要是岗位：director、lead、login_tester、biz_tester、reviewer（同岗位第二个写成 biz_tester_2）"));
+    }
+    if duty.trim().is_empty() || duty.chars().count() > 2000 {
+        return Err(bad("群编制模板的值是这个成员的职责，不能为空，也不超过 2000 个字"));
+    }
+    Ok(())
 }
 
 /// 流程模板的值：JSON 对象，岗位（executor / judge / case_writer / planner / ui_review）对应角色名称，

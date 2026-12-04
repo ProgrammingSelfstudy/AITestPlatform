@@ -1122,3 +1122,124 @@ export async function restoreRecordedVersion(id: string, version: number, token:
 export async function cancelTrial(id: string, token: string, userName: string): Promise<void> {
   await post(`/api/trial-runs/${encodeURIComponent(id)}/cancel`, {}, token, userHeaders(userName));
 }
+
+// ---------------------------------------------------------------- 模块群 / 总监群
+
+export interface GroupBrief {
+  id: string;
+  module_id: string | null;
+  module: string | null;
+  project: string;
+  creator: string;
+  status: "active" | "paused" | "stopped";
+}
+
+export interface GroupMember {
+  id: string;
+  kind: "human" | "ai";
+  name: string;
+  post: string;
+  post_label: string;
+  duty: string;
+  node_role_id: string | null;
+  server_role_id: string | null;
+}
+
+/** 走查记录带 run_id + shots，用例结果带 request_id + cases，反驳带的是字符串出处 */
+export type GroupEvidence = string | { run_id?: string; shots?: { step: number; file: string }[]; request_id?: string; cases?: string[] };
+
+export interface GroupMessage {
+  id: string;
+  author_kind: "human" | "ai" | "system";
+  author_id: string | null;
+  text: string;
+  mentions: string[];
+  evidence: GroupEvidence[];
+  is_error: boolean;
+  created_at: string;
+}
+
+export interface GroupAction {
+  id: string;
+  message_id: string;
+  member_id: string | null;
+  kind: string;
+  args: Record<string, unknown>;
+  why: string;
+  status: "pending" | "confirmed" | "dismissed" | "failed" | "rejected";
+  result: string;
+}
+
+export interface GroupView {
+  id: string;
+  module_id: string | null;
+  creator: string;
+  stage: string;
+  status: "active" | "paused" | "stopped";
+  pause_reason: string;
+  budget_turns: number;
+  used_turns: number;
+  budget_walkthroughs: number;
+  used_walkthroughs: number;
+  budget_casegen: number;
+  used_casegen: number;
+  budget_api_usd: number;
+  api_spent_usd: number;
+  speaking: string | null;
+  members: GroupMember[];
+  messages: GroupMessage[];
+  actions: GroupAction[];
+  dossier: { version: number; content: Record<string, unknown>; disputed: Record<string, string> } | null;
+  dossier_history: { version: number; note: string; author_id: string | null; created_at: string }[];
+  summaries: { stage: string; text: string; created_at: string }[];
+  tasks: { no: number; assignee: string | null; kind: "cases" | "other"; title: string; status: "open" | "running" | "done" | "failed"; result: string }[];
+  walkthroughs: { run_id: string; goal: string; status: string }[];
+}
+
+export interface Decision {
+  kind: "question" | "escalation" | "paused" | "cases";
+  group_id: string;
+  module: string | null;
+  action_id: string | null;
+  text: string;
+  blocking: boolean;
+}
+
+export interface ServerRoleBrief {
+  id: string;
+  name: string;
+  slot: string;
+  model: string;
+  check_status: string;
+}
+
+export interface GroupControl {
+  run: boolean;
+  budget_turns?: number;
+  budget_walkthroughs?: number;
+  budget_casegen?: number;
+  budget_api_usd?: number;
+  stage?: string;
+}
+
+const groupPath = (id: string) => `/api/groups/${encodeURIComponent(id)}`;
+export const fetchGroups = (signal?: AbortSignal) => get<GroupBrief[]>("/api/groups", signal);
+export const fetchGroup = (id: string, signal?: AbortSignal) => get<GroupView>(groupPath(id), signal);
+export const fetchServerRoles = (signal?: AbortSignal) => get<{ roles: ServerRoleBrief[] }>("/api/openai", signal).then((o) => o.roles);
+export const fetchDecisions = (userName: string, signal?: AbortSignal) => getWith<{ count: number; items: Decision[] }>("/api/decisions", userName, signal);
+
+export async function createGroup(target: { module_id: string } | { project: string }, userName: string): Promise<void> {
+  await post("/api/groups", target, "", userHeaders(userName));
+}
+export async function bindGroupMember(group: string, member: string, binding: { node_role_id?: string; server_role_id?: string }, userName: string): Promise<void> {
+  await post(`${groupPath(group)}/members/${encodeURIComponent(member)}/bind`, binding, "", userHeaders(userName));
+}
+export async function controlGroup(group: string, control: GroupControl, userName: string): Promise<void> {
+  await post(`${groupPath(group)}/control`, control, "", userHeaders(userName));
+}
+export async function postGroupMessage(group: string, text: string, mentions: string[], userName: string): Promise<void> {
+  await post(`${groupPath(group)}/messages`, { text, mentions }, "", userHeaders(userName));
+}
+export async function answerGroupAction(group: string, action: string, text: string, userName: string): Promise<void> {
+  await post(`${groupPath(group)}/actions/${encodeURIComponent(action)}/answer`, { text }, "", userHeaders(userName));
+}
