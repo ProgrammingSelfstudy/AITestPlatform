@@ -52,6 +52,10 @@ pub async fn next(pool: &PgPool, group: Uuid) -> Result<Decision, sqlx::Error> {
         return Ok(Decision::Wait("手机走查进行中，结束后继续".into()));
     }
 
+    if super::tasks::generating(&mut *pool.acquire().await?, group).await? {
+        return Ok(Decision::Wait("用例生成进行中，结束后继续".into()));
+    }
+
     // ⓪ 申请了查东西的，让他接着把话说完
     let reader: Option<Uuid> = sqlx::query_scalar(
         "select a.member_id from group_actions a join group_members mem on mem.id = a.member_id

@@ -401,6 +401,9 @@ impl AppState {
                 if let Err(e) = groups::walkthrough::report_finished(&app).await {
                     tracing::error!("走查记录发回群里失败：{e}");
                 }
+                if let Err(e) = groups::tasks::progress(&app).await {
+                    tracing::error!("推进群里的任务失败：{e}");
+                }
                 if let Err(e) = groups::engine::expire_stale(&app, groups::engine::TURN_TIMEOUT).await {
                     tracing::error!("清理超时的群发言失败：{e}");
                 }

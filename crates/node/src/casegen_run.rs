@@ -55,6 +55,9 @@ struct Claimed {
     writer_role: Option<String>,
     #[serde(default)]
     reviewer_role: Option<String>,
+    /// 群里分工出用例时的范围和模块档案事实
+    #[serde(default)]
+    focus: String,
     /// 继续生成时带着已有的大纲（每条有 no/title/scope/shots/status）；第一次领到是 null
     #[serde(default)]
     outline: Option<serde_json::Value>,
@@ -147,7 +150,8 @@ async fn run_review(cfg: &CasegenConfig, claimed: &Claimed, briefs: &[casegen::C
         .iter()
         .find(|r| r.slot == RoleSlot::Judge && claimed.reviewer_role.as_deref().is_none_or(|id| r.id == id))
         .ok_or_else(|| "这个节点没有配置「判定员」角色（或请求指定的评审员角色不存在），没有评审员复核".to_string())?;
-    let outcome = review(role.source, Some(role.default.model.clone()), role.default.effort.clone(), &claimed.doc, briefs).await;
+    let basis = format!("{}{}", claimed.doc, casegen::focus_block(&claimed.focus));
+    let outcome = review(role.source, Some(role.default.model.clone()), role.default.effort.clone(), &basis, briefs).await;
     if outcome.quota_exhausted {
         tracing::warn!("评审员角色额度用完，已停止，不换计费方式");
     }
@@ -177,7 +181,7 @@ async fn run_request(cfg: &CasegenConfig, client: &reqwest::Client, claimed: &Cl
     if images.is_empty() {
         return fail("请求里没有截图".into(), vec![]);
     }
-    let input = Input { module: &claimed.module, doc: &claimed.doc, ui_links: &claimed.ui_links, images: &images };
+    let input = Input { module: &claimed.module, doc: &claimed.doc, ui_links: &claimed.ui_links, images: &images, focus: &claimed.focus };
     let started = std::time::Instant::now();
     let id = claimed.id.to_string();
     let call = |system: &'static str, prompt: String, imgs: Vec<Image>| {

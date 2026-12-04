@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::context::{self, Member};
 use super::scheduler::{self, Decision};
-use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label, walkthrough};
+use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label, tasks, walkthrough};
 use crate::reviews::Redactor;
 use crate::{AppState, openai};
 
@@ -295,6 +295,7 @@ async fn close(app: AppState, group: Uuid, pending: Pending, done: GroupTurnDone
         return Err(e);
     }
     if done.ok {
+        tasks::progress(&app).await?;
         advance(app, group).await?;
     }
     Ok(())
@@ -379,6 +380,18 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
                 blocking |= applied.blocking;
                 stop = stop.or(applied.stop);
                 let id = store_action(&mut tx, &turn, &action, applied.status, "").await?;
+                if let Some(t) = applied.task {
+                    sqlx::query("insert into group_tasks (group_id, no, assignee, assigned_by, action_id, kind, title, req_codes) values ($1, (select coalesce(max(no), 0) + 1 from group_tasks where group_id = $1), $2,$3,$4,$5,$6,$7)")
+                        .bind(group)
+                        .bind(t.assignee)
+                        .bind(me.id)
+                        .bind(id)
+                        .bind(t.kind)
+                        .bind(t.title)
+                        .bind(t.codes)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 if let Some(w) = applied.walk {
                     sqlx::query("insert into walkthroughs (run_id, group_id, requested_by, action_id, goal, self_login) values ($1,$2,$3,$4,$5,$6)")
                         .bind(w.run_id)
@@ -455,12 +468,37 @@ struct Applied {
     stop: Option<String>,
     /// 新排队的走查
     walk: Option<walkthrough::Created>,
+    /// 新派的任务
+    task: Option<NewTask>,
 }
 
 impl Applied {
     fn done() -> Self {
-        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, stop: None, walk: None }
+        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, stop: None, walk: None, task: None }
     }
+}
+
+struct NewTask {
+    assignee: Uuid,
+    kind: &'static str,
+    title: String,
+    codes: Vec<String>,
+}
+
+fn list_arg(action: &GroupAction, key: &str) -> Vec<String> {
+    action.args.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default()
+}
+
+/// 本群生成出来的某条用例：(用例 id, 复核状态)。
+async fn group_case(conn: &mut PgConnection, group: Uuid, code: &str) -> Result<Option<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select c.id, c.review_status from group_tasks t join casegen_requests r on r.id = t.request_id join test_cases c on {} where t.group_id = $1 and c.code = $2 limit 1",
+        tasks::CASES_OF_REQUEST
+    )))
+    .bind(group)
+    .bind(code)
+    .fetch_optional(conn)
+    .await
 }
 
 async fn store_action(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction, status: &str, result: &str) -> Result<Uuid, sqlx::Error> {
@@ -520,7 +558,22 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
         }
         "rebut" => {
             let target = arg(action, "target");
-            if let Some(field) = target.strip_prefix("dossier:") {
+            if let Some(code) = target.strip_prefix("case:") {
+                let Some((case, status)) = group_case(conn, turn.group, code).await? else { return Ok(Err(format!("反驳：本群没有生成过用例「{}」", clip(code, 40)))) };
+                if status == "approved" {
+                    // 已经批准的不改状态，交给主席决定
+                    applied.mention = turn.members.iter().filter(|m| m.post == "chair").map(|m| m.id).collect();
+                    applied.stop = Some(format!("{}对已批准的用例 {code} 提出异议，请主席决定", turn.me.label()));
+                } else {
+                    let note = format!("群评审异议（{}）：{}", turn.me.label(), arg(action, "reason"));
+                    sqlx::query("update test_cases set review_status = 'needs_human', review_note = left(concat_ws('；', nullif(review_note, ''), $2::text), 600), reviewed_at = now() where id = $1")
+                        .bind(case)
+                        .bind(note)
+                        .execute(conn)
+                        .await?;
+                    applied.mention = turn.members.iter().filter(|m| m.post == "lead" && m.id != turn.me.id).map(|m| m.id).collect();
+                }
+            } else if let Some(field) = target.strip_prefix("dossier:") {
                 let (version, content, mut disputed) = dossier(conn, turn.group).await?;
                 if !content.contains_key(field) {
                     return Ok(Err(format!("反驳：档案里没有字段「{field}」")));
@@ -536,6 +589,18 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
         "rule" => {
             let Some((target, author)) = target_message(conn, turn.group, arg(action, "target")).await? else { return Ok(Err("裁决：找不到要裁决的那条消息".into())) };
             applied.mention = others(author);
+            // 裁决的是对用例提异议的那条消息：裁决记到用例上，状态仍等人确认
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "update test_cases set review_note = left(concat_ws('；', nullif(review_note, ''), $3::text), 600) where review_status <> 'approved' and id in (
+                     select c.id from group_actions a join group_tasks t on t.group_id = a.group_id join casegen_requests r on r.id = t.request_id join test_cases c on {}
+                     where a.group_id = $1 and a.message_id = $2 and a.kind = 'rebut' and a.status <> 'rejected' and a.args->>'target' = 'case:' || c.code)",
+                tasks::CASES_OF_REQUEST
+            )))
+            .bind(turn.group)
+            .bind(target)
+            .bind(format!("{}裁决：{}", turn.me.label(), arg(action, "decision")))
+            .execute(&mut *conn)
+            .await?;
             // 裁决的是对档案提异议的那条消息：争议结束
             let (version, content, mut disputed) = dossier(conn, turn.group).await?;
             let before = disputed.len();
@@ -560,6 +625,64 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
             }
         }
         "search_chat" => applied.status = "pending",
+        "read_case" => {
+            applied.status = "pending";
+            let mut known = false;
+            for code in list_arg(action, "codes") {
+                known |= group_case(&mut *conn, turn.group, &code).await?.is_some();
+            }
+            if !known {
+                return Ok(Err("读用例：给的编号在本群生成的用例里都没有".into()));
+            }
+        }
+        "assign" => {
+            let kind = if arg(action, "kind") == "other" { "other" } else { "cases" };
+            let found = find_members(turn.members, arg(action, "to"));
+            let target = turn.members.iter().find(|m| found.contains(&m.id) && m.bound() && m.id != turn.me.id);
+            let Some(target) = target else { return Ok(Err("分工：找不到这个能接活的同事".into())) };
+            if kind == "cases" && !matches!(target.post.as_str(), "login_tester" | "biz_tester") {
+                return Ok(Err("分工：出用例只能派给测试员".into()));
+            }
+            let g = sqlx::query("select module_id, (select count(*) from group_tasks where group_id = $1 and status in ('open','running')) as open from groups where id = $1 for update").bind(turn.group).fetch_one(&mut *conn).await?;
+            if kind == "cases" && g.get::<Option<Uuid>, _>("module_id").is_none() {
+                return Ok(Err("分工：总监群没有模块，不能出用例".into()));
+            }
+            if g.get::<i64, _>("open") >= tasks::MAX_OPEN {
+                return Ok(Err("分工：没做完的任务太多了，先收尾".into()));
+            }
+            let title = arg(action, "task").to_string();
+            let same: bool = sqlx::query_scalar("select exists(select 1 from group_tasks where group_id = $1 and assignee = $2 and title = $3 and status in ('open','running'))").bind(turn.group).bind(target.id).bind(&title).fetch_one(&mut *conn).await?;
+            if same {
+                return Ok(Err("分工：这件事已经派过了，还没做完".into()));
+            }
+            let codes = list_arg(action, "codes");
+            let known: i64 = sqlx::query_scalar("select count(*) from requirement_items where doc_id = $1 and code = any($2)").bind(turn.doc).bind(&codes).fetch_one(conn).await?;
+            if known as usize != codes.len() {
+                return Ok(Err("分工：给的需求编号有不存在的（或写重了）".into()));
+            }
+            applied.status = "pending";
+            // 出用例由平台排生成，不用叫人；其他事项叫接活的人
+            if kind == "other" {
+                applied.mention = vec![target.id];
+            }
+            applied.task = Some(NewTask { assignee: target.id, kind, title, codes });
+        }
+        "finish_task" => {
+            let no = action.args.get("task").and_then(Value::as_i64).unwrap_or_default();
+            let row = sqlx::query("select id, assignee, assigned_by, action_id from group_tasks where group_id = $1 and no = $2 and kind = 'other' and status = 'open' for update")
+                .bind(turn.group)
+                .bind(i32::try_from(no).unwrap_or_default())
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(row) = row else { return Ok(Err("交差：没有这个待办事项（出用例的任务由平台收尾）".into())) };
+            if row.get::<Option<Uuid>, _>("assignee") != Some(turn.me.id) && !matches!(turn.me.post.as_str(), "lead" | "director") {
+                return Ok(Err("交差：这不是派给你的事".into()));
+            }
+            let result = arg(action, "result");
+            sqlx::query("update group_tasks set status = 'done', result = $2, finished_at = clock_timestamp() where id = $1").bind(row.get::<Uuid, _>("id")).bind(result).execute(&mut *conn).await?;
+            sqlx::query("update group_actions set status = 'confirmed', result = $2, decided_at = clock_timestamp() where id = $1").bind(row.get::<Option<Uuid>, _>("action_id")).bind(result).execute(conn).await?;
+            applied.mention = others(row.get("assigned_by"));
+        }
         "close_stage" => {
             let stage: String = sqlx::query_scalar("select stage from groups where id = $1 for update").bind(turn.group).fetch_one(&mut *conn).await?;
             sqlx::query("insert into stage_summaries (group_id, stage, text, author_id) values ($1,$2,$3,$4)")

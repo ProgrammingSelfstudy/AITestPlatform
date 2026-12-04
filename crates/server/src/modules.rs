@@ -513,6 +513,8 @@ pub struct Claimed {
     pub screenshots: Vec<ClaimedShot>,
     pub writer_role: Option<String>,
     pub reviewer_role: Option<String>,
+    /// 群里分工出用例时的范围和档案事实；页面发起的请求为空
+    pub focus: String,
     /// 已有的大纲（继续生成时带着，节点只生成 pending 的几条）；还没出大纲是 null
     pub outline: Option<serde_json::Value>,
 }
@@ -530,7 +532,7 @@ pub async fn claim(pool: &PgPool, node_id: Uuid) -> Res<Option<Claimed>> {
     .execute(&mut *tx)
     .await?;
     let Some(row) = sqlx::query(
-        "select r.id, r.ui_links, r.writer_role, r.reviewer_role, r.outline, m.name as module, p.name as project, d.content
+        "select r.id, r.ui_links, r.writer_role, r.reviewer_role, r.outline, r.focus, m.name as module, p.name as project, d.content
          from casegen_requests r
          join modules m on m.id = r.module_id join projects p on p.id = r.project_id join project_docs d on d.id = r.doc_id
          where r.node_id = $1 and r.status = 'queued' order by r.requested_at limit 1 for update of r skip locked",
@@ -566,6 +568,7 @@ pub async fn claim(pool: &PgPool, node_id: Uuid) -> Res<Option<Claimed>> {
         writer_role: row.get("writer_role"),
         reviewer_role: row.get("reviewer_role"),
         outline: row.get("outline"),
+        focus: row.get("focus"),
     }))
 }
 
@@ -756,6 +759,13 @@ pub async fn finish(pool: &PgPool, node_id: Uuid, id: Uuid, input: &FinishInput)
     Ok(Finished { status, detail, codes, cases: briefs })
 }
 
+/// 生成请求可能是群里派的：结果发回群里。失败只记日志，节点的回报已经存下了，后台定时还会再试。
+async fn progress_groups(state: &ApiState) {
+    if let Err(e) = crate::groups::tasks::progress(&state.app).await {
+        tracing::error!("推进群里的任务失败：{e}");
+    }
+}
+
 pub(crate) async fn api_claim(State(state): State<ApiState>, headers: HeaderMap) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     let node_id = crate::node_identity(&state.app, &headers).await.map_err(|status| (status, String::new()))?;
@@ -775,6 +785,7 @@ pub(crate) async fn api_finish(
     let id: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个生成请求".to_string()))?;
     let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式不对，或内容太大".to_string()))?;
     let done = finish(state.app.pool(), node_id, id, &input).await.map_err(|e| api_error(e, "回报生成结果失败"))?;
+    progress_groups(&state).await;
     Ok(Json(serde_json::json!({ "status": done.status, "detail": done.detail, "codes": done.codes, "cases": done.cases })))
 }
 
@@ -1080,6 +1091,7 @@ pub(crate) async fn api_review(
     let id: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个生成请求".to_string()))?;
     let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式不对，或内容太大".to_string()))?;
     let done = review(state.app.pool(), node_id, id, &input).await.map_err(|e| api_error(e, "回报复核意见失败"))?;
+    progress_groups(&state).await;
     Ok(Json(serde_json::json!({ "reviewed_ok": done.reviewed_ok, "needs_human": done.needs_human })))
 }
 

@@ -20,6 +20,7 @@ type ApiError = (StatusCode, String);
 const MAX_MESSAGE_CHARS: usize = 4000;
 const MAX_BUDGET_TURNS: i32 = 500;
 const MAX_WALKTHROUGHS: i32 = 50;
+const MAX_CASEGEN: i32 = 50;
 const MAX_BUDGET_USD: f64 = 10_000.0;
 
 /// 模块群的默认编制：(岗位, 职责)。名字用岗位名。
@@ -137,7 +138,7 @@ pub(crate) async fn api_create(State(state): State<ApiState>, headers: HeaderMap
 pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>) -> Result<impl IntoResponse, ApiError> {
     let pool = state.app.pool();
     let g = sqlx::query(
-        "select g.module_id, u.name as creator, g.stage, g.status, g.pause_reason, g.budget_turns, g.used_turns, g.budget_api_micro, g.budget_walkthroughs, g.used_walkthroughs,
+        "select g.module_id, u.name as creator, g.stage, g.status, g.pause_reason, g.budget_turns, g.used_turns, g.budget_api_micro, g.budget_walkthroughs, g.used_walkthroughs, g.budget_casegen, g.used_casegen,
                 (select coalesce(sum(coalesce(cost_micro, reserved_micro)), 0)::bigint from api_usage where group_id = g.id) as api_micro
          from groups g join users u on u.id = g.creator_user_id where g.id = $1",
     )
@@ -202,7 +203,22 @@ pub(crate) async fn api_view(State(state): State<ApiState>, Path(id): Path<Uuid>
         .iter()
         .map(|r| json!({ "run_id": r.get::<Uuid, _>("run_id"), "goal": r.get::<String, _>("goal"), "status": r.get::<String, _>("status") }))
         .collect();
+    let tasks: Vec<Value> = sqlx::query("select no, assignee, kind, title, req_codes, status, result, request_id from group_tasks where group_id = $1 order by no")
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| {
+            json!({
+                "no": r.get::<i32, _>("no"), "assignee": r.get::<Option<Uuid>, _>("assignee"), "kind": r.get::<String, _>("kind"), "title": r.get::<String, _>("title"),
+                "req_codes": r.get::<Vec<String>, _>("req_codes"), "status": r.get::<String, _>("status"), "result": r.get::<String, _>("result"), "request_id": r.get::<Option<Uuid>, _>("request_id"),
+            })
+        })
+        .collect();
     let body = json!({
+        "tasks": tasks,
+        "budget_casegen": g.get::<i32, _>("budget_casegen"), "used_casegen": g.get::<i32, _>("used_casegen"),
         "walkthroughs": walkthroughs,
         "budget_walkthroughs": g.get::<i32, _>("budget_walkthroughs"), "used_walkthroughs": g.get::<i32, _>("used_walkthroughs"),
         "summaries": summaries,
@@ -270,6 +286,9 @@ pub(crate) struct ControlBody {
     /// 手机走查次数预算
     #[serde(default)]
     budget_walkthroughs: Option<i32>,
+    /// 出用例次数预算
+    #[serde(default)]
+    budget_casegen: Option<i32>,
 }
 
 pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uuid>, headers: HeaderMap, Json(body): Json<ControlBody>) -> Result<Json<Value>, ApiError> {
@@ -283,6 +302,9 @@ pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uu
     if body.budget_walkthroughs.is_some_and(|b| !(0..=MAX_WALKTHROUGHS).contains(&b)) {
         return Err(bad(format!("走查次数预算要在 0 到 {MAX_WALKTHROUGHS} 之间")));
     }
+    if body.budget_casegen.is_some_and(|b| !(0..=MAX_CASEGEN).contains(&b)) {
+        return Err(bad(format!("出用例次数预算要在 0 到 {MAX_CASEGEN} 之间")));
+    }
     if let Some(stage) = &body.stage {
         if !STAGES.contains(&stage.as_str()) {
             return Err(bad("没有这个阶段"));
@@ -294,16 +316,18 @@ pub(crate) async fn api_control(State(state): State<ApiState>, Path(id): Path<Uu
         }
         tx.commit().await.map_err(db)?;
     }
-    sqlx::query("update groups set status = $2, pause_reason = $3, budget_turns = coalesce($4, budget_turns), budget_api_micro = coalesce($5, budget_api_micro), budget_walkthroughs = coalesce($6, budget_walkthroughs) where id = $1")
+    sqlx::query("update groups set status = $2, pause_reason = $3, budget_turns = coalesce($4, budget_turns), budget_api_micro = coalesce($5, budget_api_micro), budget_walkthroughs = coalesce($6, budget_walkthroughs), budget_casegen = coalesce($7, budget_casegen) where id = $1")
         .bind(id)
         .bind(if body.run { "active" } else { "paused" })
         .bind(if body.run { "" } else { "主席暂停了" })
         .bind(body.budget_turns)
         .bind(body.budget_api_usd.map(|b| (b * 1e6).round() as i64))
         .bind(body.budget_walkthroughs)
+        .bind(body.budget_casegen)
         .execute(state.app.pool())
         .await
         .map_err(db)?;
+    crate::groups::tasks::progress(&state.app).await.map_err(db)?;
     let decision = advance(state.app.clone(), id).await.map_err(db)?;
     Ok(Json(next_view(decision)))
 }

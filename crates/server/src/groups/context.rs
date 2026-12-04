@@ -7,7 +7,7 @@ use protocol::GroupLine;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label};
+use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label, tasks};
 
 /// 最近消息条数上限
 pub const RECENT_N: i64 = 20;
@@ -27,6 +27,10 @@ pub const REQ_INDEX_CHARS: usize = 4000;
 /// 上一轮要查的内容的总字数上限
 pub const LOOKUP_CHARS: usize = 8000;
 const SEARCH_HITS: i64 = 10;
+/// 任务单带几条
+const TASKS: i64 = 10;
+/// 本群生成的用例清单的总字数上限
+const CASE_LIST_CHARS: usize = 3000;
 /// 带几个还没回答的问题
 const OPEN_QUESTIONS: i64 = 10;
 
@@ -142,6 +146,32 @@ async fn lookups(pool: &PgPool, group: Uuid, member: Uuid, doc: Option<Uuid>, na
                 let hits = sqlx::query("select code, title from requirement_items where doc_id = $1 and strpos(lower(title || ' ' || body), lower($2)) > 0 order by seq limit 30").bind(doc).bind(query).fetch_all(pool).await?;
                 let list: Vec<String> = hits.iter().map(|h| format!("{} {}", h.get::<String, _>("code"), h.get::<String, _>("title"))).collect();
                 found.push((format!("需求里含「{query}」的条目"), if list.is_empty() { "（没有）".into() } else { list.join("\n") }));
+            }
+        } else if r.get::<String, _>("kind") == "read_case" {
+            let codes: Vec<String> = args.get("codes").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "select distinct c.code, c.title, c.preconditions, c.steps, c.expected, c.review_status, c.review_note
+                 from group_tasks t join casegen_requests r on r.id = t.request_id join test_cases c on {} where t.group_id = $1 and c.code = any($2) order by c.code",
+                tasks::CASES_OF_REQUEST
+            )))
+            .bind(group)
+            .bind(&codes)
+            .fetch_all(pool)
+            .await?;
+            for c in rows {
+                let texts = |key: &str| -> Vec<String> {
+                    c.get::<serde_json::Value, _>(key).as_array().map(|a| a.iter().filter_map(|x| x.as_str().or_else(|| x.get("text").and_then(|t| t.as_str())).map(String::from)).collect()).unwrap_or_default()
+                };
+                let numbered = |list: Vec<String>| list.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
+                let body = format!(
+                    "状态：{} {}\n前置条件：{}\n步骤：\n{}\n预期：\n{}",
+                    c.get::<String, _>("review_status"),
+                    c.get::<String, _>("review_note"),
+                    texts("preconditions").join("；"),
+                    numbered(texts("steps")),
+                    numbered(texts("expected"))
+                );
+                found.push((format!("用例 {} {}", c.get::<String, _>("code"), c.get::<String, _>("title")), body));
             }
         } else {
             let id = str_of("message_id").and_then(|s| s.parse::<Uuid>().ok());
@@ -268,6 +298,56 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
             w.1,
             if identities.is_empty() { "（没有）".to_string() } else { identities.join("、") }
         ));
+    }
+
+    // 任务单：自己没做完的；组长和总监看全群
+    let leads = allowed_actions(&member.post).contains(&"assign");
+    let list = sqlx::query("select no, kind, title, status, result, assignee from group_tasks where group_id = $1 and ($2 or (assignee = $3 and status in ('open','running'))) order by no desc limit $4")
+        .bind(group)
+        .bind(leads)
+        .bind(member.id)
+        .bind(TASKS)
+        .fetch_all(pool)
+        .await?;
+    if !list.is_empty() {
+        text.push_str(if leads { "【全群任务单】\n" } else { "【我的任务单】\n" });
+        for t in list.iter().rev() {
+            let state = match t.get::<String, _>("status").as_str() {
+                "open" => "待办",
+                "running" => "生成中",
+                "done" => "完成",
+                _ => "没做成",
+            };
+            let kind = if t.get::<String, _>("kind") == "cases" { "出用例" } else { "事项" };
+            let who = t.get::<Option<Uuid>, _>("assignee").and_then(name_of).unwrap_or_default();
+            text.push_str(&format!("#{} {kind}，{who}：{}（{state} {}）\n", t.get::<i32, _>("no"), clip(&t.get::<String, _>("title"), 300), clip(&t.get::<String, _>("result"), 100)));
+        }
+        text.push('\n');
+    }
+    if leads {
+        let c: (i32, i32) = sqlx::query_as("select used_casegen, budget_casegen from groups where id = $1").bind(group).fetch_one(pool).await?;
+        text.push_str(&format!("【出用例次数】已用 {}/{}\n\n", c.0, c.1));
+    }
+    let cases: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select distinct c.code, c.title, c.review_status from group_tasks t join casegen_requests r on r.id = t.request_id join test_cases c on {} where t.group_id = $1 order by c.code",
+        tasks::CASES_OF_REQUEST
+    )))
+    .bind(group)
+    .fetch_all(pool)
+    .await?;
+    if !cases.is_empty() {
+        text.push_str("【本群生成的用例（编号 标题 状态；全文用 read_case）】\n");
+        let mut used = 0;
+        for (i, (code, title, status)) in cases.iter().enumerate() {
+            let line = format!("{code} {} {status}\n", clip(title, 60));
+            used += line.chars().count();
+            if used > CASE_LIST_CHARS {
+                text.push_str(&format!("…还有 {} 条没列出\n", cases.len() - i));
+                break;
+            }
+            text.push_str(&line);
+        }
+        text.push('\n');
     }
 
     // 还没回答的问题：免得换个说法再问一遍

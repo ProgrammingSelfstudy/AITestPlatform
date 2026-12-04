@@ -468,3 +468,138 @@ async fn 走查没给预算或没有可用执行员时不建任务_评审员不�
     let runs: i64 = sqlx::query_scalar("select count(*) from runs").fetch_one(pool).await.unwrap();
     assert_eq!(runs, 0);
 }
+
+/// 建群人的节点上有检测通过的「测试用例」角色。
+async fn writer_node(w: &World) -> (Uuid, UnboundedReceiver<ServerMsg>) {
+    let (n, rx) = node(w).await;
+    let mut r = report(&["role-老张", "role-小王", "role-小李", "writer"], CheckStatus::Ok);
+    let writer = r.roles.last_mut().unwrap();
+    (writer.config.slot, writer.config.source) = (RoleSlot::CaseWriter, ModelSource::CodexExec);
+    w.state.set_roles_report_for_test(n, r);
+    (n, rx)
+}
+
+async fn screenshot(w: &World) {
+    sqlx::query("insert into module_screenshots (module_id, name, content_type, bytes, sha256) select module_id, '首页', 'image/png', '\\x89504e47'::bytea, 'abc' from groups where id = $1").bind(w.group).execute(w.state.pool()).await.unwrap();
+}
+
+async fn tasks_of(pool: &PgPool, group: Uuid) -> Vec<(i32, String, String)> {
+    sqlx::query_as("select no, kind, status from group_tasks where group_id = $1 order by no").bind(group).fetch_all(pool).await.unwrap()
+}
+
+/// 主席点名某人，拿到发给他的这一轮。
+async fn ask(w: &World, rx: &mut UnboundedReceiver<ServerMsg>, who: Uuid, text: &str) -> GroupTurn {
+    while rx.try_recv().is_ok() {}
+    sqlx::query("update groups set status = 'active' where id = $1").bind(w.group).execute(w.state.pool()).await.unwrap();
+    say(w.state.pool(), w.group, w.chair, "human", text, &[who]).await;
+    advance(w.state.clone(), w.group).await.unwrap();
+    let t = turn(rx);
+    assert_eq!(t.member_id, who);
+    t
+}
+
+/// 收掉还在进行的发言，让群空下来。
+async fn quiet(w: &World, n: Uuid, rx: &mut UnboundedReceiver<ServerMsg>) {
+    while let Ok(ServerMsg::GroupTurn(t)) = rx.try_recv() {
+        engine::on_node_done(&w.state, n, reply(&t, "知道了", &[], vec![])).await.unwrap();
+    }
+}
+
+const CASE_YAML: &str = "id: G1\ntitle: 邮箱登录成功\nlevel: 简单流程\nplatform: [android]\nsteps:\n  - 输入 {{account.username}} 登录\nexpected:\n  - 进入首页\n";
+
+#[tokio::test]
+async fn 分工出用例_缺预算和截图时叫主席_生成复核完发回群里_反驳让用例待人工确认() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = writer_node(&w).await;
+    doc(pool, "# 登录\n支持邮箱登录").await;
+    sqlx::query("update groups set budget_turns = 40 where id = $1").bind(w.group).execute(pool).await.unwrap();
+    sqlx::query("insert into dossier_versions (group_id, version, content, disputed) values ($1,1,'{\"登录流程\":\"首页点邮箱登录\",\"开房流程\":\"存疑内容\"}','{\"开房流程\":\"m\"}')").bind(w.group).execute(pool).await.unwrap();
+
+    // 评审员不能派活；出用例不能派给评审员
+    let t = ask(&w, &mut rx, w.lead, "分工").await;
+    engine::on_node_done(&w.state, n, reply(&t, "分一下", &[], vec![
+        ("assign", json!({"to": "小李", "task": "登录", "kind": "cases"})),
+        ("assign", json!({"to": "小王", "task": "邮箱登录的正常和异常", "kind": "cases", "codes": ["REQ-01"]})),
+    ])).await.unwrap();
+    assert_eq!(tasks_of(pool, w.group).await, vec![(1, "cases".into(), "open".into())]);
+    let (status, reason, _) = group_row(pool, w.group).await;
+    assert!(status == "paused" && reason.contains("出用例次数预算"), "{reason}");
+    let to_chair: bool = sqlx::query_scalar("select exists(select 1 from group_messages where author_kind = 'system' and text like '已停住%' and $1 = any(mentions))").bind(w.chair).fetch_one(pool).await.unwrap();
+    assert!(to_chair);
+
+    // 给了预算，但没有 UI 图：还是叫主席
+    sqlx::query("update groups set status = 'active', budget_casegen = 2 where id = $1").bind(w.group).execute(pool).await.unwrap();
+    super::tasks::progress(&w.state).await.unwrap();
+    assert!(group_row(pool, w.group).await.1.contains("缺 UI 图"));
+
+    screenshot(&w).await;
+    sqlx::query("update groups set status = 'active' where id = $1").bind(w.group).execute(pool).await.unwrap();
+    super::tasks::progress(&w.state).await.unwrap();
+    super::tasks::progress(&w.state).await.unwrap();
+    assert_eq!(tasks_of(pool, w.group).await[0].2, "running");
+    quiet(&w, n, &mut rx).await;
+    assert!(matches!(advance(w.state.clone(), w.group).await.unwrap(), Decision::Wait(r) if r.contains("用例生成进行中")));
+
+    let claimed = crate::modules::claim(pool, n).await.unwrap().expect("应该排了一个生成请求");
+    assert_eq!((claimed.screenshots.len(), claimed.writer_role.as_deref()), (1, Some("writer")));
+    assert!(claimed.focus.contains("邮箱登录的正常和异常") && claimed.focus.contains("首页点邮箱登录") && claimed.focus.contains("REQ-01 登录"), "{}", claimed.focus);
+    assert!(!claimed.focus.contains("存疑内容"), "有争议的档案字段不能当依据");
+    crate::modules::save_outline(pool, n, claimed.id, &crate::modules::OutlineInput { items: vec![crate::modules::OutlineItemInput { title: "邮箱登录成功".into(), scope: String::new(), shots: vec![1] }] }).await.unwrap();
+    crate::modules::save_case(pool, n, claimed.id, 1, CASE_YAML).await.unwrap();
+    crate::modules::finish(pool, n, claimed.id, &crate::modules::FinishInput { ok: true, detail: "逐条生成完成".into(), cases_text: None }).await.unwrap();
+    super::tasks::progress(&w.state).await.unwrap();
+    assert_eq!(tasks_of(pool, w.group).await[0].2, "running", "评审复核还没回报，先不发结果");
+    let code: String = sqlx::query_scalar("select code from test_cases").fetch_one(pool).await.unwrap();
+    crate::modules::review(pool, n, claimed.id, &crate::modules::ReviewInput { ok: true, detail: "复核完成".into(), reviews: vec![crate::modules::ReviewItem { code: code.clone(), verdict: "ok".into(), reason: String::new() }] }).await.unwrap();
+    super::tasks::progress(&w.state).await.unwrap();
+    assert_eq!(tasks_of(pool, w.group).await[0].2, "done");
+    let t = turn(&mut rx);
+    assert_eq!(t.member_id, w.reviewer, "结果出来先叫评审员");
+    assert!(t.packet.contains(&format!("{code} 邮箱登录成功 reviewed_ok")), "{}", t.packet);
+
+    // 读全文，再带证据反驳
+    engine::on_node_done(&w.state, n, reply(&t, "我看看", &[], vec![("read_case", json!({"codes": [code]}))])).await.unwrap();
+    let t = turn(&mut rx);
+    assert!(t.packet.contains("输入 {{account.username}} 登录") && t.packet.contains("进入首页"), "{}", t.packet);
+    engine::on_node_done(&w.state, n, reply(&t, "预期太笼统", &[], vec![("rebut", json!({"target": format!("case:{code}"), "reason": "首页怎么算进入了没说", "evidence": ["REQ-01"]}))])).await.unwrap();
+    let (status, note): (String, String) = sqlx::query_as("select review_status, review_note from test_cases").fetch_one(pool).await.unwrap();
+    assert!(status == "needs_human" && note.contains("群评审异议（小李（评审员））"), "{status} {note}");
+
+    // 组长裁决：记到用例上，状态仍等人
+    let rebuttal: Uuid = sqlx::query_scalar("select message_id from group_actions where kind = 'rebut' and status = 'confirmed'").fetch_one(pool).await.unwrap();
+    let t = turn(&mut rx);
+    assert_eq!(t.member_id, w.lead);
+    engine::on_node_done(&w.state, n, reply(&t, "异议成立", &[], vec![("rule", json!({"target": rebuttal.to_string(), "decision": "预期要写清楚"}))])).await.unwrap();
+    let (status, note): (String, String) = sqlx::query_as("select review_status, review_note from test_cases").fetch_one(pool).await.unwrap();
+    assert!(status == "needs_human" && note.contains("裁决：预期要写清楚"), "{note}");
+}
+
+#[tokio::test]
+async fn 生成没做完整就停住告诉主席_一般事项由接活的人交差() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = writer_node(&w).await;
+    doc(pool, "# 登录\n支持邮箱登录").await;
+    screenshot(&w).await;
+    sqlx::query("update groups set budget_turns = 40, budget_casegen = 1 where id = $1").bind(w.group).execute(pool).await.unwrap();
+    let t = ask(&w, &mut rx, w.lead, "分工").await;
+    engine::on_node_done(&w.state, n, reply(&t, "派了", &[], vec![
+        ("assign", json!({"to": "小王", "task": "登录用例", "kind": "cases"})),
+        ("assign", json!({"to": "小王", "task": "确认账号类型", "kind": "other"})),
+    ])).await.unwrap();
+    let claimed = crate::modules::claim(pool, n).await.unwrap().unwrap();
+    crate::modules::finish(pool, n, claimed.id, &crate::modules::FinishInput { ok: false, detail: "测试用例角色额度用完".into(), cases_text: None }).await.unwrap();
+    super::tasks::progress(&w.state).await.unwrap();
+    assert_eq!(tasks_of(pool, w.group).await[0].2, "failed");
+    let (status, reason, _) = group_row(pool, w.group).await;
+    assert!(status == "paused" && reason.contains("额度用完"), "{reason}");
+    let requests: i64 = sqlx::query_scalar("select count(*) from casegen_requests").fetch_one(pool).await.unwrap();
+    assert_eq!(requests, 1, "不自动重试");
+
+    engine::node_gone(&w.state, n).await.unwrap();
+    let t = ask(&w, &mut rx, w.login, "交差").await;
+    assert!(t.packet.contains("【我的任务单】") && t.packet.contains("#2 事项"), "{}", t.packet);
+    engine::on_node_done(&w.state, n, reply(&t, "是邮箱账号", &[], vec![("finish_task", json!({"task": 2, "result": "邮箱账号"}))])).await.unwrap();
+    assert_eq!(tasks_of(pool, w.group).await[1].2, "done");
+}

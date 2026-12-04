@@ -10,7 +10,7 @@ use protocol::{GroupAction, GroupTurn, ModelSource};
 use crate::casegen::{Outcome, run_text};
 
 /// 现在开放的动作。
-pub const KINDS: [&str; 8] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage", "request_walkthrough"];
+pub const KINDS: [&str; 11] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage", "request_walkthrough", "assign", "finish_task", "read_case"];
 pub const MAX_ACTIONS: usize = 4;
 pub const MAX_MENTIONS: usize = 5;
 const MAX_FIELD_CHARS: usize = 80;
@@ -29,13 +29,16 @@ pub const GROUP_SYSTEM: &str = r#"你是测试平台模块群里的一名成员�
 - 要点名某人时在发言最后加：<mentions>["名字"]</mentions>（名字必须是输入包「成员」里的名字，最多 5 个）。
 - 需要动作时再加：<actions>[{"kind":"…","args":{…},"why":"一句话"}]</actions>，一次最多 4 个。kind 只能是下面这些，且要在你岗位卡「你能用的动作」里：
   1. ask_chairman：向主席提问。args：{"question":"问题","blocking":true|false}。需求或 UI 图缺失、需求不明确时必须问，不要自己猜；blocking 为 true 表示没回答前相关工作要暂停。
-  2. rebut：反驳某条消息或档案内容。args：{"target":"消息 id 或 dossier:字段名","reason":"为什么不对","evidence":["证据"]}。evidence 必须非空，写需求条目号、走查截图或步骤号这类能核对的出处；拿不出证据就不要反驳。
+  2. rebut：反驳某条消息或档案内容。args：{"target":"消息 id、dossier:字段名 或 case:用例编号","reason":"为什么不对","evidence":["证据"]}。evidence 必须非空，写需求条目号、走查截图或步骤号这类能核对的出处；拿不出证据就不要反驳。
   3. rule：裁决（只有组长、总监可用）。args：{"target":"消息 id","decision":"裁决内容"}。
   4. update_dossier：修改模块档案（只有组长、总监可用）。args：{"field":"字段名","value":任意 JSON,"note":"改动原因"}。
   5. read_req：读需求正文。输入包里只有需求条目的编号和标题，下结论前要看正文。args：{"codes":["REQ-03"]}（一次最多 5 个），或 {"query":"关键词"} 找条目。结果在你下一轮的输入包里。
   6. search_chat：找旧群消息。args：{"query":"关键词"} 或 {"message_id":"消息 id"}。结果在你下一轮的输入包里。
   7. close_stage：结束当前阶段（只有组长、总监可用）。args：{"summary":"阶段纪要：定下了什么、还缺什么"}。纪要会代替旧聊天记录进以后的输入包；是否进入下一阶段由主席决定。
   8. request_walkthrough：申请用真手机走查一段流程（组长、总监、测试员可用）。args：{"goal":"从哪里走到哪里、要记录什么","account":"setup|self|none","identity":"用户类型编码，可不填","open_room":true|false}。account：setup = 平台先把账号登录好（默认）；self = 要摸清登录流程时由走查员自己登录；none = 不用账号。open_room 只在 setup 时有效。走查次数有限，目标要具体；结束后流程记录会发到群里，档案里的登录流程、开房流程、入口路径要以它为依据。支付、删除账号、注销类操作会被拒绝，不要写进目标。
+  9. assign：派活（只有组长、总监可用）。args：{"to":"同事名字","kind":"cases|other","task":"范围或要做的事","codes":["REQ-02"]}。kind=cases 是出用例：只能派给测试员，平台用节点上的测试用例角色按这个范围生成，再由评审角色复核；范围要具体、彼此不重叠。出用例次数有限。需求或 UI 图缺失时不要派，先问主席。
+  10. finish_task：交差（kind=other 的任务，接活的人或组长用）。args：{"task":任务编号,"result":"结果"}。
+  11. read_case：读本群生成的用例全文。args：{"codes":["GEN-xxxxxx-01"]}（一次最多 5 个）。结果在你下一轮的输入包里。评审员对用例的异议用 rebut，target 写 case:编号，被反驳的用例转「待人工确认」；用例批准只能由主席做。
 查东西会多占一轮发言预算，只查需要的。
 - 没有要做的动作就不要写动作块。"#;
 
@@ -55,6 +58,11 @@ pub fn build_prompt(turn: &GroupTurn) -> String {
 
 fn short_str(v: &serde_json::Value, key: &str, max: usize) -> Option<String> {
     v.get(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= max).map(String::from)
+}
+
+/// 字符串数组：条数和单条长度都有上限。
+fn str_list(v: &serde_json::Value, items: usize, chars: usize) -> bool {
+    v.as_array().is_some_and(|a| a.len() <= items && a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= chars)))
 }
 
 /// 单个动作的形状检查：kind 在白名单、字段齐全类型对。**只管形状**；目标消息是否存在、发言人有没有权限由服务端核对。
@@ -81,6 +89,14 @@ pub fn shape_ok(action: &GroupAction) -> bool {
             let codes_ok = codes.is_some_and(|c| !c.is_empty() && c.len() <= 5 && c.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 20)));
             (codes.is_none() || codes_ok) && (codes_ok || short_str(a, "query", MAX_QUERY_CHARS).is_some())
         }
+        "assign" => {
+            short_str(a, "to", MAX_FIELD_CHARS).is_some()
+                && short_str(a, "task", MAX_TEXT_ARG).is_some()
+                && a.get("kind").is_none_or(|v| matches!(v.as_str(), Some("cases" | "other")))
+                && a.get("codes").is_none_or(|c| str_list(c, 20, 20))
+        }
+        "finish_task" => a.get("task").and_then(|v| v.as_i64()).is_some_and(|n| n >= 1) && short_str(a, "result", MAX_TEXT_ARG).is_some(),
+        "read_case" => a.get("codes").is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()) && str_list(c, 5, 40)),
         "search_chat" => short_str(a, "query", MAX_QUERY_CHARS).is_some() || short_str(a, "message_id", MAX_FIELD_CHARS).is_some(),
         "close_stage" => short_str(a, "summary", MAX_VALUE_CHARS).is_some(),
         "request_walkthrough" => {
@@ -231,6 +247,10 @@ mod tests {
         assert!(shape_ok(&act("search_chat", json!({"query": "登录"}))) && !shape_ok(&act("search_chat", json!({}))));
         assert!(shape_ok(&act("request_walkthrough", json!({"goal": "走到开房页", "account": "self"}))));
         assert!(!shape_ok(&act("request_walkthrough", json!({"goal": "x", "account": "root"}))) && !shape_ok(&act("request_walkthrough", json!({}))));
+        assert!(shape_ok(&act("assign", json!({"to": "小王", "task": "登录用例", "kind": "cases", "codes": ["REQ-01"]}))));
+        assert!(!shape_ok(&act("assign", json!({"to": "小王"}))) && !shape_ok(&act("assign", json!({"to": "小王", "task": "x", "kind": "run"}))));
+        assert!(shape_ok(&act("finish_task", json!({"task": 1, "result": "好了"}))) && !shape_ok(&act("finish_task", json!({"task": "1", "result": "好了"}))));
+        assert!(shape_ok(&act("read_case", json!({"codes": ["GEN-abc123-01"]}))) && !shape_ok(&act("read_case", json!({"codes": []}))));
         assert!(shape_ok(&act("close_stage", json!({"summary": "定了"}))) && !shape_ok(&act("close_stage", json!({}))));
     }
 

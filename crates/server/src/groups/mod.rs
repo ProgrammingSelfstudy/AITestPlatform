@@ -9,6 +9,7 @@ pub mod context;
 pub mod engine;
 pub mod requirements;
 pub mod scheduler;
+pub mod tasks;
 pub mod walkthrough;
 
 #[cfg(test)]
@@ -31,14 +32,14 @@ pub fn post_label(post: &str) -> &'static str {
 }
 
 /// 查东西的动作：结果带进这个成员的下一轮输入包。
-pub const LOOKUPS: [&str; 2] = ["read_req", "search_chat"];
+pub const LOOKUPS: [&str; 3] = ["read_req", "search_chat", "read_case"];
 
-/// 这个岗位能用哪些动作：裁决、改档案、结束阶段只有组长、总监能用。
+/// 这个岗位能用哪些动作：分工、裁决、改档案、结束阶段只有组长、总监能用；评审员不派活也不走查。
 pub fn allowed_actions(post: &str) -> &'static [&'static str] {
     match post {
-        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "rule", "update_dossier", "close_stage", "request_walkthrough"],
-        "login_tester" | "biz_tester" => &["ask_chairman", "rebut", "read_req", "search_chat", "request_walkthrough"],
-        _ => &["ask_chairman", "rebut", "read_req", "search_chat"],
+        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "rule", "update_dossier", "close_stage", "request_walkthrough", "assign", "finish_task"],
+        "login_tester" | "biz_tester" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "request_walkthrough", "finish_task"],
+        _ => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case"],
     }
 }
 
