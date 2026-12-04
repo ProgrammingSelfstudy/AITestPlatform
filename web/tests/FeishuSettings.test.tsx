@@ -16,6 +16,7 @@ test("不是管理员：能看到哪些岗位配了，不能改", async () => {
   expect(screen.getByRole("button", { name: "更换默认机器人" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "填写组长" })).toBeDisabled();
   expect(screen.getByRole("switch", { name: "同步全部发言" })).toBeDisabled();
+  for (const gone of ["登录测试员", "业务测试员", "评审员", "主席"]) expect(screen.queryByText(gone)).not.toBeInTheDocument();
 });
 
 test("管理员填机器人：发给对应岗位，保存后再打开是空的", async () => {
@@ -31,10 +32,10 @@ test("管理员填机器人：发给对应岗位，保存后再打开是空的",
   await user.click(within(dialog).getByRole("button", { name: /保\s?存/ }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => String(url) === "/api/feishu/robots/lead" && init?.method === "POST")).toBe(true));
   await waitFor(() => expect(screen.queryByDisplayValue("SECt")).not.toBeInTheDocument());
-  await user.click(screen.getByRole("button", { name: "填写评审员" }));
+  await user.click(screen.getByRole("button", { name: "填写测试总监" }));
   // 测试环境里 antd 的 id 都是 test-id，弹窗按标题文字认
   const second = await screen.findByRole("dialog");
-  expect(second).toHaveTextContent("评审员：飞书机器人");
+  expect(second).toHaveTextContent("测试总监：飞书机器人");
   expect(within(second).getByLabelText("签名密钥")).toHaveValue("");
 });
 

@@ -23,8 +23,8 @@ pub const MAX_BODY: usize = 140 * 1024 * 1024;
 const MAX_ITEMS: usize = 1000;
 /// 一项工作（生成用例、一次回答）默认最多花这么多
 pub const WORK_CAP_MICRO: i64 = 20_000_000;
-/// 一次角色检测最多花这么多
-pub const CHECK_CAP_MICRO: i64 = 1_000_000;
+/// 角色检测的上限。预留按单次输出上限（最大 32000 token）的最坏情况算，要放得下贵的模型；实际只花很少
+pub const CHECK_CAP_MICRO: i64 = 5_000_000;
 const MAX_TOOLS: usize = 40;
 const MAX_IMAGES: usize = 100;
 const MAX_INSTRUCTIONS: usize = 100_000;

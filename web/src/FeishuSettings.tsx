@@ -6,15 +6,11 @@ import { deleteFeishuRobot, fetchFeishuSettings, saveFeishuRobot, setFeishuMirro
 
 const NEED_ADMIN_HINT = "只有管理员能改：点右上角登录管理员账号";
 
-/** 能单独配机器人的键；和服务端的岗位编码一致 */
+/** 页面上能单独配机器人的键；和服务端的岗位编码一致。其他岗位的消息走默认机器人 */
 const ROBOTS: { key: string; label: string; note: string }[] = [
-  { key: "default", label: "默认机器人", note: "必填。系统消息和没单独配的岗位都走它" },
+  { key: "default", label: "默认机器人", note: "必填。系统消息和其他岗位的消息都走它" },
   { key: "director", label: "测试总监", note: "总监汇报、上交给你的事" },
   { key: "lead", label: "组长", note: "模块汇报、阻塞问题" },
-  { key: "login_tester", label: "登录测试员", note: "" },
-  { key: "biz_tester", label: "业务测试员", note: "同岗位的多个成员共用" },
-  { key: "reviewer", label: "评审员", note: "同岗位的多个成员共用" },
-  { key: "chair", label: "主席", note: "只在同步全部发言时有消息" },
 ];
 
 type Row = (typeof ROBOTS)[number];
