@@ -1,54 +1,70 @@
 import { Button, Space, Table, Tag } from "antd";
 import type { TableColumnsType } from "antd";
 import { formatDate } from "./runUi";
-import type { ModuleCase } from "./api";
-import { RESULT_TEXT, RUN_ENV_META, resultText } from "./ModuleCases";
+import type { LatestRun, ModuleCase } from "./api";
+import { RESULT_TEXT, resultText, targetRuns } from "./ModuleCases";
+import { TargetTags, TARGET_META, TARGETS, type Target } from "./targets";
 
 const RESULT_COLOR: Record<string, string> = { passed: "green", failed: "red", uncertain: "orange", blocked: "default" };
 const TERMINAL = new Set(["finished", "blocked", "cancelled"]);
-const skipped = (c: ModuleCase) => c.latest_run?.blocked_reason === "skipped";
+const skipped = (run: LatestRun | null) => run?.blocked_reason === "skipped";
 
-/** 筛出模块里可一键重跑的已批准用例：最近一次已结束、未通过且不是条件不足跳过的 */
+/** 一条用例的一个端 */
+interface Row { item: ModuleCase; target: Target; run: LatestRun | null }
+const rowsOf = (cases: ModuleCase[]): Row[] => cases.flatMap((item) => targetRuns(item).map((r) => ({ item, ...r })));
+
+const retryable = (r: Row) => r.item.review_status === "approved" && r.run !== null && TERMINAL.has(r.run.status) && r.run.final_result !== "passed" && !skipped(r.run);
+
+/** 筛出模块里可一键重跑的已批准用例：某个端最近一次已结束、未通过且不是条件不足跳过的 */
 export function retryableModuleCaseCodes(cases: ModuleCase[]): string[] {
-  return cases
-    .filter((c) => {
-      const run = c.latest_run;
-      return c.review_status === "approved" && run !== null && TERMINAL.has(run.status) && run.final_result !== "passed" && run.blocked_reason !== "skipped";
-    })
-    .map((c) => c.code);
+  return [...new Set(rowsOf(cases).filter(retryable).map((r) => r.item.code))];
 }
 
-/** 测试结果：每条用例一行，显示最近一次运行的结果；没跑过的写「未执行」，不会算成通过。 */
-export default function ModuleResults({ cases, onRerun }: { cases: ModuleCase[]; onRerun?: (codes: string[]) => void }) {
-  const count = (pick: (c: ModuleCase) => boolean) => cases.filter(pick).length;
+/** 重跑时要选哪些端：没通过的那些 */
+export function retryableModuleTargets(cases: ModuleCase[]): Target[] {
+  const wanted = new Set(rowsOf(cases).filter(retryable).map((r) => r.target));
+  return TARGETS.filter((t) => wanted.has(t));
+}
+
+/** 测试结果：每条用例的每个端一行，显示最近一次运行的结果；没跑过的写「未执行」，不会算成通过。 */
+export default function ModuleResults({ cases, onRerun }: { cases: ModuleCase[]; onRerun?: (codes: string[], targets: Target[]) => void }) {
+  const rows = rowsOf(cases);
+  const count = (pick: (r: Row) => boolean) => rows.filter(pick).length;
   const rerunCodes = retryableModuleCaseCodes(cases);
   const summary = [
-    { text: "通过", n: count((c) => c.latest_run?.final_result === "passed"), color: "green" },
-    { text: "失败", n: count((c) => c.latest_run?.final_result === "failed"), color: "red" },
-    { text: "待人工确认", n: count((c) => c.latest_run?.final_result === "uncertain"), color: "orange" },
-    { text: "受阻", n: count((c) => c.latest_run?.final_result === "blocked" && !skipped(c)), color: "default" },
-    { text: "已跳过", n: count(skipped), color: "gold" },
-    { text: "进行中", n: count((c) => Boolean(c.latest_run && !c.latest_run.final_result)), color: "blue" },
-    { text: "未执行", n: count((c) => !c.latest_run), color: "default" },
+    { text: "通过", n: count((r) => r.run?.final_result === "passed"), color: "green" },
+    { text: "失败", n: count((r) => r.run?.final_result === "failed"), color: "red" },
+    { text: "待人工确认", n: count((r) => r.run?.final_result === "uncertain"), color: "orange" },
+    { text: "受阻", n: count((r) => r.run?.final_result === "blocked" && !skipped(r.run)), color: "default" },
+    { text: "已跳过", n: count((r) => skipped(r.run)), color: "gold" },
+    { text: "进行中", n: count((r) => Boolean(r.run && !r.run.final_result)), color: "blue" },
+    { text: "未执行", n: count((r) => !r.run), color: "default" },
   ];
-  const columns: TableColumnsType<ModuleCase> = [
-    { title: "编号", dataIndex: "code", width: 90, render: (v: string) => <span className="mono">{v}</span> },
-    { title: "标题", dataIndex: "title" },
-    { title: "运行环境", dataIndex: "run_env", width: 90, render: (env: ModuleCase["run_env"]) => <Tag color={RUN_ENV_META[env].color}>{RUN_ENV_META[env].text}</Tag> },
+  const columns: TableColumnsType<Row> = [
+    { title: "编号", key: "code", width: 90, render: (_: unknown, r) => <span className="mono">{r.item.code}</span> },
+    { title: "标题", key: "title", render: (_: unknown, r) => r.item.title },
+    {
+      title: "端",
+      dataIndex: "target",
+      width: 110,
+      filters: TARGETS.map((t) => ({ text: TARGET_META[t].text, value: t })),
+      onFilter: (value, r) => r.target === value,
+      render: (t: Target) => <TargetTags targets={[t]} />,
+    },
     {
       title: "最近结果",
       key: "result",
       width: 120,
-      render: (_: unknown, row) => <Tag color={skipped(row) ? "gold" : RESULT_COLOR[row.latest_run?.final_result ?? ""] ?? "blue"}>{resultText(row.latest_run)}</Tag>,
+      render: (_: unknown, r) => <Tag color={skipped(r.run) ? "gold" : RESULT_COLOR[r.run?.final_result ?? ""] ?? "blue"}>{resultText(r.run)}</Tag>,
     },
     {
       title: "受阻 / 跳过原因",
       key: "blocked",
       width: 320,
-      render: (_: unknown, row) => row.latest_run?.skip_reason ?? row.latest_run?.blocked_reason ?? "—",
+      render: (_: unknown, r) => r.run?.skip_reason ?? r.run?.blocked_reason ?? "—",
     },
-    { title: "时间", key: "time", width: 180, render: (_: unknown, row) => (row.latest_run ? formatDate(row.latest_run.queued_at) : "—") },
-    { title: "详情", key: "link", width: 90, render: (_: unknown, row) => (row.latest_run ? <a className="mod-link" href={`#/runs/${row.latest_run.run_id}`}>查看</a> : "—") },
+    { title: "时间", key: "time", width: 180, render: (_: unknown, r) => (r.run ? formatDate(r.run.queued_at) : "—") },
+    { title: "详情", key: "link", width: 90, render: (_: unknown, r) => (r.run ? <a className="mod-link" href={`#/runs/${r.run.run_id}`}>查看</a> : "—") },
   ];
   return (
     <section className="mod-panel" aria-label="测试结果">
@@ -57,14 +73,14 @@ export default function ModuleResults({ cases, onRerun }: { cases: ModuleCase[];
         <Space wrap size={8}>
           <div>{summary.map((s) => <Tag key={s.text} color={s.color}>{s.text} {s.n}</Tag>)}</div>
           {onRerun && rerunCodes.length > 0 && (
-            <Button type="primary" size="small" onClick={() => onRerun(rerunCodes)}>
+            <Button type="primary" size="small" onClick={() => onRerun(rerunCodes, retryableModuleTargets(cases))}>
               重跑未通过用例（{rerunCodes.length}）
             </Button>
           )}
         </Space>
       </div>
-      <Table<ModuleCase> rowKey="code" size="small" columns={columns} dataSource={cases} pagination={{ pageSize: 50, showSizeChanger: true, pageSizeOptions: [20, 50, 100, 200], showTotal: (n) => `共 ${n} 条` }} locale={{ emptyText: "这个模块还没有用例" }} />
-      <div className="mod-field-meta">结果文字：{Object.values(RESULT_TEXT).join(" / ")}；「未执行」「进行中」「已跳过」都不算通过。</div>
+      <Table<Row> rowKey={(r) => `${r.item.code}:${r.target}`} size="small" columns={columns} dataSource={rows} pagination={{ pageSize: 50, showSizeChanger: true, pageSizeOptions: [20, 50, 100, 200], showTotal: (n) => `共 ${n} 条` }} locale={{ emptyText: "这个模块还没有用例" }} />
+      <div className="mod-field-meta">结果文字：{Object.values(RESULT_TEXT).join(" / ")}；按端分行统计，「未执行」「进行中」「已跳过」都不算通过。</div>
     </section>
   );
 }

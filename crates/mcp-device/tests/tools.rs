@@ -105,6 +105,10 @@ impl DeviceApi for Fake {
         Ok((720, 1600))
     }
     async fn shell(&self, cmd: &str) -> device::Result<String> {
+        if cmd.starts_with("am start ") {
+            self.calls.lock().unwrap().push(cmd.to_string());
+            return Ok(String::new());
+        }
         match (cmd, self.focus.lock().unwrap().clone()) {
             ("dumpsys window", Some(pkg)) => Ok(format!("  mCurrentFocus=Window{{1a u0 {pkg}/.MainActivity}}\n")),
             _ => Err(DeviceError::Unsupported("shell".into())),
@@ -134,7 +138,7 @@ fn cfg(dir: &std::path::Path, max_steps: u32) -> ServerConfig {
         run_dir: dir.into(), case_id: "TC-T".into(), platform: "android".into(), model: "fake".into(), max_steps,
         high_risk: mcp_device::guard::DEFAULT_HIGH_RISK.iter().map(|s| s.to_string()).collect(),
         stuck_n: mcp_device::guard::DEFAULT_STUCK_N, stuck_keep: mcp_device::guard::DEFAULT_KEEP,
-        package: None, activity: None, human_timeout: Duration::from_secs(5), settle: Duration::ZERO, secrets: vec![],
+        package: None, activity: None, url: None, human_timeout: Duration::from_secs(5), settle: Duration::ZERO, secrets: vec![],
     }
 }
 
@@ -589,6 +593,20 @@ async fn 没配置包名时启动应用明确报错_配置后按先停后启() {
     let s = DeviceServer::new(fake.clone(), c).unwrap();
     s.restart_app().await.unwrap();
     assert_eq!(*fake.calls.lock().unwrap(), ["stop com.hafa.pikka", "launch com.hafa.pikka/com.hafa.pikka.MainActivity"], "重启必须先强停再启动");
+}
+
+#[tokio::test]
+async fn 网页链接模式_启动和重启都是用浏览器打开网址() {
+    let d = run_dir();
+    let mut c = cfg(&d, 40);
+    c.package = Some("com.android.chrome".into());
+    c.url = Some("https://t.example.com/a?x=1&y=2".into());
+    let fake = Fake::still(list_page());
+    let s = DeviceServer::new(fake.clone(), c).unwrap();
+    let out = txt(&s.restart_app().await.unwrap());
+    let calls = fake.calls.lock().unwrap().clone();
+    assert_eq!(calls[0], "stop com.android.chrome", "{calls:?} {out}");
+    assert_eq!(calls[1..], ["am start -a android.intent.action.VIEW -d 'https://t.example.com/a?x=1&y=2' -p 'com.android.chrome'".to_string()], "不启动 Activity：{calls:?}");
 }
 
 #[tokio::test]

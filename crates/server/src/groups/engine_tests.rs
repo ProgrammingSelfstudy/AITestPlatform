@@ -585,7 +585,7 @@ async fn 分工出用例_缺预算和截图时叫主席_生成复核完发回群
     assert_eq!((claimed.screenshots.len(), claimed.writer_role.as_deref()), (1, Some("writer")));
     assert!(claimed.focus.contains("邮箱登录的正常和异常") && claimed.focus.contains("首页点邮箱登录") && claimed.focus.contains("REQ-01 登录"), "{}", claimed.focus);
     assert!(!claimed.focus.contains("存疑内容"), "有争议的档案字段不能当依据");
-    crate::modules::save_outline(pool, n, claimed.id, &crate::modules::OutlineInput { items: vec![crate::modules::OutlineItemInput { title: "邮箱登录成功".into(), scope: String::new(), shots: vec![1] }] }).await.unwrap();
+    crate::modules::save_outline(pool, n, claimed.id, &crate::modules::OutlineInput { items: vec![crate::modules::OutlineItemInput { title: "邮箱登录成功".into(), reqs: vec![], scope: String::new(), shots: vec![1] }] }).await.unwrap();
     crate::modules::save_case(pool, n, claimed.id, 1, CASE_YAML).await.unwrap();
     crate::modules::finish(pool, n, claimed.id, &crate::modules::FinishInput { ok: true, detail: "逐条生成完成".into(), cases_text: None }).await.unwrap();
     super::tasks::progress(&w.state).await.unwrap();

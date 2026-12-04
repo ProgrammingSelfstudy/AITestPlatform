@@ -52,7 +52,7 @@ async fn world() -> World {
     let node = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(node).bind(CAPS).execute(st.pool()).await.unwrap();
     sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'DEV0', 'android', 'idle')").bind(node).execute(st.pool()).await.unwrap();
-    let case = NewCase {
+    let case = NewCase { web_entry: None, web_url: None,
         code: "TC-04".into(),
         title: "滑动并添加歌曲".into(),
         level: String::new(),

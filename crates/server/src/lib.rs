@@ -451,6 +451,10 @@ impl AppState {
                     });
                     let assign = RunAssign {
                         openai_grant,
+                        target: c.target,
+                        // 只有链接入口的执行带网址；装包只对跑 App（含内嵌网页）的执行有意义
+                        package: c.package_url.filter(|_| !c.target.is_ios() && c.web_url.is_none()).map(|url| protocol::AppPackage { task_id: c.task_id, url }),
+                        web_url: c.web_url,
                         kind: c.kind, self_login: c.self_login,
                         run_id: c.run_id, case: c.case, device_serial: c.device_serial, executor: c.executor, judge: c.judge, extra_judges: c.extra_judges,
                         lease_id: c.lease_id, needs_cleanup: c.needs_cleanup, limits,

@@ -16,7 +16,7 @@ async fn state() -> AppState {
 }
 
 fn nc(code: &str, level: &str, step: &str) -> NewCase {
-    NewCase {
+    NewCase { web_entry: None, web_url: None,
         code: code.into(),
         title: format!("{code} 标题"),
         level: level.into(),

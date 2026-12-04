@@ -58,6 +58,12 @@ struct Claimed {
     /// 群里分工出用例时的范围和模块档案事实
     #[serde(default)]
     focus: String,
+    /// 需求文档按标题拆出的条目
+    #[serde(default)]
+    reqs: Vec<casegen::ReqItem>,
+    /// 这次生成要覆盖的端
+    #[serde(default)]
+    targets: Vec<protocol::Target>,
     /// 测试用例角色是 OpenAI API 时的调用授权
     #[serde(default)]
     openai_grant: Option<Uuid>,
@@ -74,6 +80,8 @@ struct OutlineEntry {
     scope: String,
     #[serde(default)]
     shots: Vec<u32>,
+    #[serde(default)]
+    reqs: Vec<String>,
     #[serde(default)]
     status: String,
 }
@@ -184,7 +192,7 @@ async fn run_request(cfg: &CasegenConfig, client: &reqwest::Client, claimed: &Cl
     if images.is_empty() {
         return fail("请求里没有截图".into(), vec![]);
     }
-    let input = Input { module: &claimed.module, doc: &claimed.doc, ui_links: &claimed.ui_links, images: &images, focus: &claimed.focus };
+    let input = Input { module: &claimed.module, doc: &claimed.doc, ui_links: &claimed.ui_links, images: &images, focus: &claimed.focus, reqs: &claimed.reqs, targets: &claimed.targets };
     let started = std::time::Instant::now();
     let id = claimed.id.to_string();
     let gateway = claimed.openai_grant.map(|grant| crate::openai_gateway(&cfg.platform_http, &cfg.node_token, cfg.node_id, grant));
@@ -207,7 +215,7 @@ async fn run_request(cfg: &CasegenConfig, client: &reqwest::Client, claimed: &Cl
     // 1. 大纲：继续生成时沿用服务端已有的，不重新出
     let mut outline: Vec<OutlineEntry> = claimed.outline.as_ref().and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     if outline.is_empty() {
-        let outcome = call(casegen::OUTLINE_SYSTEM, casegen::build_outline_prompt(&input), images.clone()).await;
+        let outcome = call(casegen::outline_system(&claimed.targets), casegen::build_outline_prompt(&input), images.clone()).await;
         if outcome.quota_exhausted {
             tracing::warn!("测试用例角色额度用完，已停止，不换计费方式");
         }
@@ -218,22 +226,26 @@ async fn run_request(cfg: &CasegenConfig, client: &reqwest::Client, claimed: &Cl
             Ok(items) => items,
             Err(reason) => return fail(format!("出大纲失败：{reason}"), vec![]),
         };
-        let body = json!({ "items": items.iter().map(|i| json!({"title": i.title, "scope": i.scope, "shots": i.shots})).collect::<Vec<_>>() });
+        let body = json!({ "items": items.iter().map(|i| json!({"title": i.title, "scope": i.scope, "shots": i.shots, "reqs": i.reqs})).collect::<Vec<_>>() });
         if let Err(e) = put_json(cfg, client, &["api", "casegen-requests", &id, "outline"], &body, "大纲").await {
             return fail(format!("{e:#}"), vec![]);
         }
-        outline = items.into_iter().enumerate().map(|(i, it)| OutlineEntry { no: i + 1, title: it.title, scope: it.scope, shots: it.shots, status: "pending".into() }).collect();
+        outline = items.into_iter().enumerate().map(|(i, it)| OutlineEntry { no: i + 1, title: it.title, scope: it.scope, shots: it.shots, reqs: it.reqs, status: "pending".into() }).collect();
     }
-    let titles: Vec<casegen::OutlineItem> = outline.iter().map(|e| casegen::OutlineItem { title: e.title.clone(), scope: e.scope.clone(), shots: e.shots.clone() }).collect();
+    let titles: Vec<casegen::OutlineItem> = outline.iter().map(|e| casegen::OutlineItem { title: e.title.clone(), scope: e.scope.clone(), shots: e.shots.clone(), reqs: e.reqs.clone() }).collect();
 
     // 2. 一条一条生成，每条生成完立刻入库
-    let (mut saved, mut rejected) = (0usize, 0usize);
+    let (mut saved, mut rejected, mut full_doc) = (0usize, 0usize, 0usize);
     let mut briefs = vec![];
     for entry in outline.iter().filter(|e| e.status != "done") {
         let shot_nos: Vec<u32> = if entry.shots.is_empty() { (1..=images.len() as u32).collect() } else { entry.shots.iter().copied().filter(|n| *n >= 1 && (*n as usize) <= images.len()).collect() };
         let shot_nos = if shot_nos.is_empty() { (1..=images.len() as u32).collect() } else { shot_nos };
         let subset: Vec<Image> = shot_nos.iter().map(|n| images[*n as usize - 1].clone()).collect();
-        let outcome = call(casegen::CASE_SYSTEM, casegen::build_case_prompt(&input, &titles, entry.no, &shot_nos), subset).await;
+        if !claimed.reqs.is_empty() && casegen::pick_reqs(&entry.reqs, &claimed.reqs).is_empty() {
+            full_doc += 1;
+            tracing::info!("第 {} 条大纲没给出有效的需求编号，这一条按整份文档生成", entry.no);
+        }
+        let outcome = call(casegen::case_system(&claimed.targets), casegen::build_case_prompt(&input, &titles, entry.no, &shot_nos), subset).await;
         if outcome.quota_exhausted {
             tracing::warn!("测试用例角色额度用完，已停止，不换计费方式");
         }
@@ -257,7 +269,8 @@ async fn run_request(cfg: &CasegenConfig, client: &reqwest::Client, claimed: &Cl
             Err(e) => return fail(format!("第 {} 条「{}」回报失败：{e:#}", entry.no, entry.title), briefs),
         }
     }
-    let note = format!("角色「{}」逐条生成完成：入库 {saved} 条{}，用时 {:.0} 秒", role.name, if rejected > 0 { format!("，{rejected} 条没通过校验") } else { String::new() }, started.elapsed().as_secs_f64());
+    let whole = if full_doc > 0 { format!("，{full_doc} 条没给出需求编号、按整份文档生成") } else { String::new() };
+    let note = format!("角色「{}」逐条生成完成：入库 {saved} 条{}{whole}，用时 {:.0} 秒", role.name, if rejected > 0 { format!("，{rejected} 条没通过校验") } else { String::new() }, started.elapsed().as_secs_f64());
     RunResult { ok: true, detail: note, briefs }
 }
 

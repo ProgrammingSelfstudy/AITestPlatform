@@ -3,6 +3,7 @@ import type { ColumnsType } from "antd/es/table";
 import { useCallback, useMemo, useState } from "react";
 import { cancelRun, fetchReviewStats, fetchTask, fetchTasks, type RunView, type TaskDetail, type TaskSummary } from "./api";
 import NewTaskDialog from "./NewTaskDialog";
+import { targetText } from "./targets";
 import { readReviewToken, rememberReviewToken, writeTokenAction } from "./reviewLogic";
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { blockedLabel, FinalTag, formatDate, formatDuration, hasDisagreement, isTerminal, JudgeTag, LoadError, parseSummary, Pill, SegBar, StatusPill, VerdictTag, type VerdictCounts } from "./runUi";
@@ -260,6 +261,7 @@ export function TaskPage({ id }: { id: string }) {
         </div>
       ),
     },
+    { title: "端", dataIndex: "target", width: 104, render: (_, run) => targetText(run.target) },
     {
       title: "状态", width: 152,
       render: (_, run) => (
@@ -329,6 +331,18 @@ export function TaskPage({ id }: { id: string }) {
                       {[task.judge.model ?? "模型来源默认", task.judge.effort].filter(Boolean).join(" · ")}
                     </span>
                   </span>
+                  {task.web_url && (
+                    <span className="task-meta-item">
+                      <span className="task-meta-label">web 测试链接</span>
+                      <span className="code-tag code-tag-muted">{task.web_url}</span>
+                    </span>
+                  )}
+                  {task.package_url && (
+                    <span className="task-meta-item">
+                      <span className="task-meta-label">测试包</span>
+                      <span className="code-tag code-tag-muted">{task.package_url}</span>
+                    </span>
+                  )}
                   <span className="task-meta-item">
                     <span className="task-meta-label">创建于</span>
                     <span className="mono">{formatDate(task.created_at)}</span>
@@ -351,7 +365,7 @@ export function TaskPage({ id }: { id: string }) {
                 columns={columns}
                 dataSource={task.runs}
                 pagination={false}
-                scroll={{ x: 1034 }}
+                scroll={{ x: 1138 }}
                 onRow={(run) => ({
                   className: "task-row",
                   onClick: (event) => {
@@ -368,6 +382,7 @@ export function TaskPage({ id }: { id: string }) {
         <NewTaskDialog
           initialCases={rerunCodes}
           initialNode={task.node_id}
+          initialTargets={[...new Set(task.runs.filter((r) => rerunCodes.includes(r.code) && r.final_result !== "passed" && r.blocked_reason !== "skipped").flatMap((r) => (r.target ? [r.target] : [])))]}
           onClose={() => {
             setRerunOpen(false);
             reload();

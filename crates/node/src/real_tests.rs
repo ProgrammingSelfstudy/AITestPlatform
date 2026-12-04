@@ -56,7 +56,7 @@ impl Fixture {
             r#"{"steps":[],"result":"passed","reason":"执行员认为通过"}"#,
         )
         .unwrap();
-        let assign = RunAssign { openai_grant: None,
+        let assign = RunAssign { target: protocol::Target::AndroidApp, web_url: None, package: None, openai_grant: None,
             run_id,
             case: CaseSpec {
                 code: "TC-节点".into(),

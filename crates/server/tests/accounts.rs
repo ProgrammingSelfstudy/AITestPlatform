@@ -97,7 +97,7 @@ async fn seed_node(pool: &PgPool, devices: usize) -> (Uuid, Vec<Uuid>) {
 }
 
 async fn seed_cases(pool: &PgPool, project: &str) {
-    let case = |code: &str, step: &str| NewCase {
+    let case = |code: &str, step: &str| NewCase { web_entry: None, web_url: None,
         code: code.into(),
         title: "合成用例".into(),
         level: String::new(),

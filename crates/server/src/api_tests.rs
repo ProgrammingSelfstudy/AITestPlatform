@@ -837,11 +837,12 @@ async fn 逐条生成_一条一条入库_失败保留已有的_继续只生成�
     let (status, _, bytes) = claim().await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&bytes)["outline"].is_null(), "第一次领到时还没有大纲");
+    assert_eq!(json_body(&bytes)["reqs"][0]["code"], json!("REQ-01"), "领到时带着文档拆出的需求条目");
 
     // 大纲：越界的截图编号被丢掉；同一请求只能有一份大纲；没大纲时不能提交用例
     let no_outline = put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await.0;
     assert_eq!(no_outline, StatusCode::CONFLICT);
-    let outline = json!({"items": [{"title": "进入语聊房", "scope": "入口", "shots": [1, 99]}, {"title": "退出语聊房"}, {"title": "房间设置"}]});
+    let outline = json!({"items": [{"title": "进入语聊房", "scope": "入口", "shots": [1, 99], "reqs": ["req-1", "REQ-99"]}, {"title": "退出语聊房"}, {"title": "房间设置"}]});
     let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/outline"), outline.clone()).await;
     assert_eq!((status, json_body(&bytes)["total"].clone()), (StatusCode::OK, json!(3)), "{}", text(&bytes));
     assert_eq!(put(format!("/api/casegen-requests/{request_id}/outline"), outline).await.0, StatusCode::CONFLICT);
@@ -855,6 +856,9 @@ async fn 逐条生成_一条一条入库_失败保留已有的_继续只生成�
     assert_eq!(saved["saved"], json!(true));
     let code1 = saved["case"]["code"].as_str().unwrap().to_string();
     assert_eq!(status_of_case(&world, &code1).await.0, "draft");
+    // 不存在的需求编号丢掉；用例记下依据的编号
+    let reqs: Vec<String> = sqlx::query_scalar("select req_codes from test_cases where code = $1").bind(&code1).fetch_one(world.state.pool()).await.unwrap();
+    assert_eq!(reqs, ["REQ-01"]);
     let modules = json_body(&request(&world.app, Method::GET, "/api/projects/hafa/modules", &[], "").await.2);
     assert_eq!((modules[0]["case_count"].clone(), modules[0]["latest_request"]["done"].clone(), modules[0]["latest_request"]["total"].clone()), (json!(1), json!(1), json!(3)));
     // 同一条不能重复提交
@@ -1378,7 +1382,7 @@ impl World {
             .unwrap();
         sqlx::query("insert into devices (node_id, serial, platform, status) values ($1,'测试设备','android','idle')")
             .bind(node).execute(state.pool()).await.unwrap();
-        let case = NewCase {
+        let case = NewCase { web_entry: None, web_url: None,
             code: "TC-04".into(),
             title: "切换选中状态".into(),
             level: "简单流程".into(),
@@ -1394,11 +1398,11 @@ impl World {
             note: String::new(),
             should_fail: false,
         };
-        let another = NewCase {
+        let another = NewCase { web_entry: None, web_url: None,
             code: "TC-05".into(),
             ..case.clone()
         };
-        let blocked = NewCase {
+        let blocked = NewCase { web_entry: None, web_url: None,
             code: "TC-07".into(),
             ..case.clone()
         };
@@ -3068,7 +3072,7 @@ async fn 模块详情_ui图增删_用例csv往返_录屏列表() {
     assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
     let exported = String::from_utf8(body.to_vec()).unwrap();
     assert!(exported.starts_with('\u{feff}'), "带 BOM，Excel 能直接打开");
-    assert!(exported.contains("CSV-1,充值成功,app,高") && exported.contains("CSV-2,H5 活动页,h5"), "{exported}");
+    assert!(exported.contains("CSV-1,充值成功,安卓 App,,高") && exported.contains("CSV-2,H5 活动页,安卓网页,App 内"), "{exported}");
     assert!(exported.contains("\"点充值\n选 6 元\n确认\"") && exported.contains("未执行"));
     // 导出的文件直接再导入：内容没变，一条都不更新
     let (_, _, bytes) = browser_post(&world.app, &import, json!({"csv": exported})).await;
@@ -3082,7 +3086,7 @@ async fn 模块详情_ui图增删_用例csv往返_录屏列表() {
     let before: i64 = sqlx::query_scalar("select count(*) from test_cases").fetch_one(pool).await.unwrap();
     for (bad, want) in [
         ("编号,标题,步骤,预期\r\nOK-1,好,点一下,成功\r\nBAD-2,没步骤,,成功\r\n", "第 3 行：步骤不能为空"),
-        ("编号,标题,运行环境,步骤,预期\r\nOK-1,好,ios,点,成功\r\n", "运行环境只能是"),
+        ("编号,标题,运行环境,步骤,预期\r\nOK-1,好,电视,点,成功\r\n", "端只能是"),
         ("编号,标题,步骤,预期\r\nTC-04,占别人的编号,点,成功\r\n", "已经被别的模块"),
         ("编号,标题,步骤,预期\r\nPW-1,有密码,输入密码：hunter2,成功\r\n", "明文密码"),
         ("标题,步骤\r\n缺列,点\r\n", "缺少这些列"),
@@ -3130,7 +3134,7 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     let body = json!({
         "code": "PROF-01",
         "title": "修改昵称",
-        "run_env": "app",
+        "targets": ["android_app"],
         "level": "高",
         "preconditions": ["已登录"],
         "steps": ["进入编辑页", "输入新昵称"],
@@ -3153,7 +3157,7 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     let update_path = format!("{base}/PROF-01/update");
     let update_body = json!({
         "title": "修改昵称",
-        "run_env": "app",
+        "targets": ["android_app"],
         "level": "高",
         "preconditions": ["已登录"],
         "steps": ["进入编辑页", "输入新昵称"],
@@ -3163,11 +3167,24 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     assert_eq!((status, json_body(&bytes)), (StatusCode::OK, json!({"updated": false, "version": 1})));
     let mut changed = update_body.clone();
     changed["title"] = json!("修改昵称与签名");
-    changed["run_env"] = json!("h5");
+    changed["targets"] = json!(["android_app", "android_web"]);
+    changed["web_entry"] = json!("url");
+    changed["web_url"] = json!("/act/1");
     let (status, _, bytes) = browser_post(&world.app, &update_path, changed).await;
     assert_eq!((status, json_body(&bytes)), (StatusCode::OK, json!({"updated": true, "version": 2})));
     let other_update = format!("/api/modules/{other_module}/cases/PROF-01/update");
     assert_eq!(browser_post(&world.app, &other_update, update_body).await.0, StatusCode::NOT_FOUND);
+
+    let (_, _, bytes) = request(&world.app, Method::GET, &base, &[], "").await;
+    let row = &json_body(&bytes)[0];
+    assert_eq!((row["targets"].clone(), row["web_entry"].clone(), row["web_url"].clone(), row["latest_runs"].clone()), (json!(["android_app", "android_web"]), json!("url"), json!("/act/1"), json!([])));
+
+    // 项目测试链接：能存能读，不收带账号的地址
+    let settings = "/api/projects/hafa/settings";
+    let (status, _, bytes) = browser_post(&world.app, settings, json!({"web_url": "https://u:p@t.example.com"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", text(&bytes));
+    assert_eq!(browser_post(&world.app, settings, json!({"web_url": "https://t.example.com/h5"})).await.0, StatusCode::OK);
+    assert_eq!(json_body(&request(&world.app, Method::GET, settings, &[], "").await.2), json!({"web_url": "https://t.example.com/h5"}));
 
     // 4. 删除无历史执行的用例 → 物理删除
     let (status, _, bytes) = browser_post(&world.app, &format!("{base}/PROF-01/delete"), json!({})).await;

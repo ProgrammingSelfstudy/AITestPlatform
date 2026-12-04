@@ -74,6 +74,36 @@ impl RealExecutor {
         run_setup(&t, |_| {}).await
     }
 
+    /// 执行后恢复环境：App 执行按原来的方式收尾；浏览器网页执行只关掉浏览器。
+    async fn finish_device(&self, serial: &str, browser: Option<&str>) -> SetupResult {
+        let Some(browser) = browser else { return self.teardown(serial).await };
+        match device::Android::new(serial).stop_app(browser).await {
+            Ok(()) => SetupResult::Ok,
+            Err(e) => {
+                tracing::warn!("关闭手机浏览器失败：{e}");
+                SetupResult::StepFailed { msg: format!("关闭手机浏览器失败：{e}"), page: vec![] }
+            }
+        }
+    }
+
+    /// 浏览器网页执行的前置：重新打开浏览器并进到测试链接。需要账号的用例服务端建任务时就跳过了。
+    async fn setup_web(&self, a: &RunAssign, rep: &Reporter, dev: &dyn DeviceApi, browser: &str, url: &str) -> Option<(i32, Vec<(String, String)>)> {
+        if a.lease_id.is_some() {
+            rep.blocked(BlockedReason::Setup, "手机浏览器里的网页用例暂不支持需要账号的".into());
+            return None;
+        }
+        if let Err(e) = dev.stop_app(browser).await {
+            rep.blocked(BlockedReason::Setup, format!("执行前关闭手机浏览器失败：{e}"));
+            return None;
+        }
+        if let Err(e) = dev.shell(&device::open_url_command(browser, url)).await {
+            rep.blocked(BlockedReason::Setup, format!("用手机浏览器打开测试链接失败：{}", e.to_string().replace(url, without_query(url))));
+            return None;
+        }
+        rep.log("info", format!("[setup] 已用 {browser} 打开测试链接"));
+        Some((self.0.bottom_shift.get(&a.device_serial).copied().unwrap_or(0), vec![]))
+    }
+
     pub(crate) async fn teardown_generic(&self, dev: &dyn DeviceApi) -> SetupResult {
         if self.0.package.is_empty() {
             return SetupResult::Ok;
@@ -224,6 +254,16 @@ impl RunExecutor for RealExecutor {
     }
 }
 
+/// 网址里的查询串、锚点可能带令牌，写进提示词和报错前去掉
+fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// 跑网页链接用的手机浏览器
+fn browser_package() -> String {
+    std::env::var("HAFA_BROWSER_PACKAGE").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "com.android.chrome".into())
+}
+
 /// 把脱敏清单写到 `runs_dir/.secrets/<run_id>.json`（0600，不在 run 目录里，证据接口读不到）。
 /// 没有要脱敏的值时返回 `None`。
 fn write_secrets_file(runs_dir: &Path, run_id: uuid::Uuid, secrets: &[(String, String)]) -> std::io::Result<Option<PathBuf>> {
@@ -276,7 +316,21 @@ impl RealExecutor {
         // 1. 前置状态
         let device = lock_device(&serial).await;
         let send = Arc::new(send);
-        let Some((bottom_shift, secrets)) = self.setup(&a, &rep, &*send).await else { return };
+        // 手机浏览器里的网页执行：不装包、不做 App 的登录准备
+        let web = a.web_url.clone().filter(|_| a.target.is_web());
+        if let Some(package) = a.package.as_ref().filter(|_| web.is_none()) {
+            rep.log("info", "[setup] 准备本任务的测试包（先卸载再安装）".into());
+            match crate::package::ensure_installed(&crate::package::Tools::from_env(), &c.state_dir, &c.runs_dir, &serial, package, &c.package).await {
+                Ok(note) => rep.log("info", format!("[setup] {note}")),
+                Err(why) => return rep.blocked(BlockedReason::Setup, why),
+            }
+        }
+        let browser = browser_package();
+        let prepared = match &web {
+            Some(url) => self.setup_web(&a, &rep, &device::Android::new(&serial), &browser, url).await,
+            None => self.setup(&a, &rep, &*send).await,
+        };
+        let Some((bottom_shift, secrets)) = prepared else { return };
 
         // 通用模式的前置准备不处理登录：领到账号的用例，让执行员先退出手机上已有的登录，再用邮箱登录本次的账号
         let walkthrough = a.kind == RunKind::Walkthrough;
@@ -294,7 +348,7 @@ impl RealExecutor {
         let secrets_file = match write_secrets_file(&c.runs_dir, a.run_id, &secrets) {
             Ok(f) => f,
             Err(e) => {
-                self.teardown(&serial).await;
+                self.finish_device(&serial, web.as_ref().map(|_| browser.as_str())).await;
                 return rep.blocked(BlockedReason::Other, format!("写脱敏清单失败：{e}"));
             }
         };
@@ -310,10 +364,10 @@ impl RealExecutor {
                 ("HAFA_CASE_ID".into(), a.case.code.clone()),
                 ("HAFA_MAX_STEPS".into(), limits.max_steps.to_string()),
                 ("HAFA_MODEL".into(), a.executor.model.clone().unwrap_or_default()),
-                ("HAFA_APP_PACKAGE".into(), c.package.clone()),
-                ("HAFA_APP_ACTIVITY".into(), c.activity.clone()),
+                ("HAFA_APP_PACKAGE".into(), if web.is_some() { browser.clone() } else { c.package.clone() }),
+                ("HAFA_APP_ACTIVITY".into(), if web.is_some() { String::new() } else { c.activity.clone() }),
                 ("HAFA_BOTTOM_SHIFT".into(), bottom_shift.to_string()),
-            ]).chain(crate::params::mcp_env()).collect(),
+            ]).chain(web.iter().map(|url| ("HAFA_APP_URL".into(), url.clone()))).chain(crate::params::mcp_env()).collect(),
         };
         // Gemini（agy）执行员用的设备服务参数和 Codex 完全一样，只是换一个执行循环
         let agy_exec = (a.executor.source == ModelSource::Agy).then(|| {
@@ -341,8 +395,8 @@ impl RealExecutor {
         o.secrets_json = (!secrets.is_empty()).then(|| serde_json::to_string(&secrets).expect("可序列化"));
         o.reasoning_effort = a.executor.effort.clone();
         o.timeout = Duration::from_secs(u64::from(limits.timeout_s));
-        let know = AppKnowledge { info: c.app_info.clone(), verified: vec![] };
-        let hints = if c.hafa_hints {
+        let know = AppKnowledge { info: if web.is_some() { String::new() } else { c.app_info.clone() }, verified: vec![] };
+        let hints = if c.hafa_hints && web.is_none() {
             device_hints(c.screen.0, c.screen.1, bottom_shift)
         } else {
             generic_device_hints(c.screen.0, c.screen.1, bottom_shift)
@@ -350,6 +404,11 @@ impl RealExecutor {
         let mut prompt = build_task_prompt(&case, &know, &hints);
         if walkthrough {
             prompt.push_str(WALKTHROUGH_NOTE);
+        }
+        if let Some(url) = &web {
+            prompt.push_str(&format!("\n\n本次在安卓手机浏览器里测网页，页面已经打开：{}\n只在这个网页里操作；launch_app / restart_app 会重新打开它。", without_query(url)));
+        } else if a.target.is_web() {
+            prompt.push_str("\n\n本次测的是被测 App 内嵌的网页：按步骤从 App 里进入，不要打开手机浏览器。");
         }
         let warnings = rep.clone();
         let upload = {
@@ -377,7 +436,7 @@ impl RealExecutor {
         if let Some(f) = &secrets_file {
             let _ = std::fs::remove_file(f); // MCP 没来得及读也不留明文
         }
-        let teardown = self.teardown(&serial).await;
+        let teardown = self.finish_device(&serial, web.as_ref().map(|_| browser.as_str())).await;
         drop(device);
         recorder.wait_for_upload().await;
         if teardown != SetupResult::Ok {

@@ -4,6 +4,7 @@
 //! 节点令牌从环境变量读取。测试账号凭证只走单独的本机 HTTP 接口，不经过 WebSocket。
 
 pub mod casegen_run;
+pub mod package;
 pub mod real;
 pub mod params;
 pub mod roles;

@@ -7,6 +7,8 @@
 use axum::http::header;
 use axum::response::IntoResponse;
 
+use protocol::Target;
+
 use super::*;
 
 // ---------------------------------------------------------------- 公共
@@ -35,6 +37,50 @@ async fn writer(state: &ApiState, headers: &HeaderMap) -> Result<Uuid, ApiError>
 
 fn bad(message: impl Into<String>) -> ApiError {
     (StatusCode::BAD_REQUEST, message.into())
+}
+
+// ---------------------------------------------------------------- 项目设置
+
+#[derive(Debug, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectSettings {
+    /// 默认的 web 测试链接；空 = 没配
+    #[serde(default)]
+    web_url: Option<String>,
+}
+
+pub(crate) async fn api_project_settings(State(state): State<ApiState>, Path(project): Path<String>) -> Result<Json<ProjectSettings>, ApiError> {
+    let web_url: Option<Option<String>> = sqlx::query_scalar("select web_url from projects where name = $1")
+        .bind(&project)
+        .fetch_optional(state.app.pool())
+        .await
+        .map_err(|e| internal("查询项目设置失败", e))?;
+    let web_url = web_url.ok_or((StatusCode::NOT_FOUND, "没有这个项目".to_string()))?;
+    Ok(Json(ProjectSettings { web_url }))
+}
+
+pub(crate) async fn api_save_project_settings(
+    State(state): State<ApiState>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<ProjectSettings>, JsonRejection>,
+) -> Result<Json<ProjectSettings>, ApiError> {
+    let Json(input) = body.map_err(|_| bad("项目设置格式无效"))?;
+    let web_url = input.web_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    if web_url.as_deref().is_some_and(|u| !crate::cases::web_url_ok(u)) {
+        return Err(bad("测试链接要是 http:// 或 https:// 开头的网址，且不能带账号密码（值未显示）"));
+    }
+    writer(&state, &headers).await?;
+    let done = sqlx::query("update projects set web_url = $2 where name = $1")
+        .bind(&project)
+        .bind(&web_url)
+        .execute(state.app.pool())
+        .await
+        .map_err(|e| internal("保存项目设置失败", e))?;
+    if done.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "没有这个项目".into()));
+    }
+    Ok(Json(ProjectSettings { web_url }))
 }
 
 // ---------------------------------------------------------------- UI 图
@@ -210,30 +256,51 @@ pub(crate) async fn api_delete_screenshot(
 
 // ---------------------------------------------------------------- CSV
 
-pub(crate) const CSV_HEADER: [&str; 9] = ["编号", "标题", "运行环境", "级别", "前置条件", "步骤", "预期", "复核状态", "最近结果"];
+pub(crate) const CSV_HEADER: [&str; 10] = ["编号", "标题", "端", "网页入口", "级别", "前置条件", "步骤", "预期", "复核状态", "最近结果"];
 const MAX_IMPORT_ROWS: usize = 500;
 const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 
-/// 运行环境：app / h5 / browser。库里目前存的是 platforms（android / ios / app / h5 / web / browser），没写的按 app。
-pub(crate) fn run_env_of(platforms: &[String]) -> &'static str {
-    let has = |names: &[&str]| platforms.iter().any(|p| names.contains(&p.to_lowercase().as_str()));
-    if has(&["browser", "web", "pc"]) {
-        "browser"
-    } else if has(&["h5", "mweb", "m-web"]) {
-        "h5"
-    } else {
-        "app"
-    }
+/// 「端」单元格 / 请求里的端写法拆成一个个词
+fn words(cell: &str) -> Vec<String> {
+    cell.split(['、', ',', '，', '/', ';', '；', '\n']).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()
 }
 
-/// 导入时运行环境对应写进 platforms 的值。
-fn platforms_of(env: &str) -> Vec<String> {
-    vec![match env {
-        "h5" => "h5",
-        "browser" => "browser",
-        _ => "android",
+/// 解析端和网页入口。`entry` 可以是 `in_app` / `App 内`、`url` / `链接`，或直接写网址（以 `/` 开头是路径）。
+/// 选了链接入口而网址留空时，表示用项目 / 任务的测试链接。
+fn parse_ends(raw_targets: &[String], entry: &str, url: &str, problems: &mut Vec<String>) -> (Vec<Target>, Option<&'static str>, Option<String>) {
+    let mut targets = vec![];
+    for word in raw_targets.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
+        match Target::parse(word) {
+            Some((t, _)) => targets.push(t),
+            None => problems.push(format!("端只能是 安卓 App、iOS App、安卓网页、iOS 网页（不认识「{}」）", word.chars().take(20).collect::<String>())),
+        }
     }
-    .to_string()]
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        targets.push(Target::AndroidApp);
+    }
+    if !targets.iter().any(|t| t.is_web()) {
+        return (targets, None, None);
+    }
+    let compact: String = entry.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+    let (kind, mut link) = match compact.as_str() {
+        "" => (protocol::targets::implied_entry(raw_targets), url.trim().to_string()),
+        "in_app" | "app内" => (Some(protocol::targets::WEB_IN_APP), String::new()),
+        "url" | "链接" => (Some(protocol::targets::WEB_URL), url.trim().to_string()),
+        _ => (Some(protocol::targets::WEB_URL), entry.trim().to_string()),
+    };
+    let kind = kind.or((!link.is_empty()).then_some(protocol::targets::WEB_URL));
+    if kind.is_none() {
+        problems.push("勾了网页端要写网页入口：App 内，或链接（网址 / 以 / 开头的路径 / 只写「链接」用项目测试链接）".into());
+    }
+    if kind != Some(protocol::targets::WEB_URL) {
+        link.clear();
+    }
+    if !link.is_empty() && !crate::cases::web_ref_ok(&link) {
+        problems.push("网页地址要是 http(s) 网址（不能带账号密码）或以 / 开头的路径（值未显示）".into());
+    }
+    (targets, kind, Some(link).filter(|l| !l.is_empty()))
 }
 
 fn review_text(status: &str) -> &'static str {
@@ -352,7 +419,9 @@ fn lines_of(cell: &str) -> Vec<String> {
 pub(crate) struct CsvCase {
     pub code: String,
     pub title: String,
-    pub env: &'static str,
+    pub targets: Vec<Target>,
+    pub web_entry: Option<&'static str>,
+    pub web_url: Option<String>,
     pub level: String,
     pub preconditions: Vec<String>,
     pub steps: Vec<String>,
@@ -363,7 +432,9 @@ pub(crate) struct CsvCase {
 pub(crate) fn validate_case_fields(
     raw_code: &str,
     raw_title: &str,
-    raw_env: &str,
+    raw_targets: &[String],
+    raw_entry: &str,
+    raw_url: &str,
     raw_level: &str,
     raw_preconditions: &[String],
     raw_steps: &[String],
@@ -378,16 +449,7 @@ pub(crate) fn validate_case_fields(
     if title.is_empty() || title.chars().count() > 200 {
         problems.push("标题不能为空，也不超过 200 个字".into());
     }
-    let env_text = raw_env.trim().to_lowercase();
-    let env = match env_text.as_str() {
-        "" | "app" => "app",
-        "h5" => "h5",
-        "browser" | "浏览器" => "browser",
-        _ => {
-            problems.push("运行环境只能是 app、h5、browser（或留空按 app）".into());
-            "app"
-        }
-    };
+    let (targets, web_entry, web_url) = parse_ends(raw_targets, raw_entry, raw_url, &mut problems);
     let level = raw_level.trim().to_string();
     if level.chars().count() > 40 {
         problems.push("级别不超过 40 个字".into());
@@ -401,12 +463,12 @@ pub(crate) fn validate_case_fields(
         problems.push("预期不能为空（一行一条，评审员要逐条判定）".into());
     }
     // 规则 2：明文密码一律拒绝，错误里不回显值
-    let all = [title.as_str(), &preconditions.join("\n"), &steps.join("\n"), &expected.join("\n")].join("\n");
+    let all = [title.as_str(), web_url.as_deref().unwrap_or(""), &preconditions.join("\n"), &steps.join("\n"), &expected.join("\n")].join("\n");
     if plain_password_line(&all).is_some() {
         problems.push("里面有明文密码：账号密码只能写成 {{account.xxx}} 占位符（值未显示）".into());
     }
     if problems.is_empty() {
-        Ok(CsvCase { code, title, env, level, preconditions, steps, expected })
+        Ok(CsvCase { code, title, targets, web_entry, web_url, level, preconditions, steps, expected })
     } else {
         Err(problems)
     }
@@ -416,14 +478,15 @@ pub(crate) fn validate_case_fields(
 pub(crate) fn parse_cases(text: &str) -> Result<Vec<CsvCase>, Vec<String>> {
     let rows = parse_csv(text).map_err(|e| vec![e])?;
     let mut rows = rows.into_iter();
-    let Some(header) = rows.next() else { return Err(vec!["文件是空的：第一行要是表头（编号、标题、运行环境、级别、前置条件、步骤、预期）".into()]) };
+    let Some(header) = rows.next() else { return Err(vec!["文件是空的：第一行要是表头（编号、标题、端、网页入口、级别、前置条件、步骤、预期）".into()]) };
     let column = |name: &str| header.iter().position(|h| h.trim() == name);
     let missing: Vec<&str> = ["编号", "标题", "步骤", "预期"].into_iter().filter(|n| column(n).is_none()).collect();
     if !missing.is_empty() {
         return Err(vec![format!("表头缺少这些列：{}。可以先「导出 CSV」拿到模板", missing.join("、"))]);
     }
-    let (c_code, c_title, c_env, c_level, c_pre, c_steps, c_exp) =
-        (column("编号"), column("标题"), column("运行环境"), column("级别"), column("前置条件"), column("步骤"), column("预期"));
+    // 「运行环境」是以前的列名，照常认
+    let (c_code, c_title, c_env, c_entry, c_level, c_pre, c_steps, c_exp) =
+        (column("编号"), column("标题"), column("端").or_else(|| column("运行环境")), column("网页入口"), column("级别"), column("前置条件"), column("步骤"), column("预期"));
     fn get(row: &[String], col: Option<usize>) -> &str {
         col.and_then(|i| row.get(i)).map(|s| s.as_str()).unwrap_or("")
     }
@@ -440,10 +503,11 @@ pub(crate) fn parse_cases(text: &str) -> Result<Vec<CsvCase>, Vec<String>> {
         let line = i + 2; // 表头是第 1 行
         let code = get(row, c_code).trim().to_string();
         let title = unguard(get(row, c_title));
-        let env_text = get(row, c_env);
+        let ends = words(get(row, c_env));
+        let entry = unguard(get(row, c_entry));
         let level = unguard(get(row, c_level));
         let (preconditions, steps, expected) = (lines_of(get(row, c_pre)), lines_of(get(row, c_steps)), lines_of(get(row, c_exp)));
-        let mut problems = match validate_case_fields(&code, title, env_text, level, &preconditions, &steps, &expected) {
+        let mut problems = match validate_case_fields(&code, title, &ends, entry, "", level, &preconditions, &steps, &expected) {
             Ok(validated) => {
                 if !seen.insert(validated.code.clone()) {
                     vec![format!("编号 {} 在文件里重复了", validated.code)]
@@ -472,16 +536,15 @@ pub(crate) async fn api_cases_csv(State(state): State<ApiState>, Path(id): Path<
     let pool = state.app.pool();
     require_module(pool, module).await?;
     let rows = sqlx::query(
-        "select c.code, c.title, c.level, c.platforms, c.preconditions, c.steps, c.expected, c.review_status,
-                r.id as run_id, r.final_result, r.blocked_reason
+        "select c.id as case_id, c.code, c.title, c.level, c.platforms, c.web_entry, c.web_url, c.preconditions, c.steps, c.expected, c.review_status
          from test_cases c
-         left join lateral (select * from runs x where x.case_id = c.id order by x.seq desc limit 1) r on true
          where c.module_id = $1 and c.status != 'archived' order by c.code",
     )
     .bind(module)
     .fetch_all(pool)
     .await
     .map_err(|e| internal("导出用例失败", e))?;
+    let per_target = super::latest_runs_by_target(pool, module).await.map_err(|e| internal("导出用例失败", e))?;
     let strings = |v: serde_json::Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
     let mut out = String::from('\u{feff}');
     out.push_str(&csv_line(&CSV_HEADER.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
@@ -489,17 +552,34 @@ pub(crate) async fn api_cases_csv(State(state): State<ApiState>, Path(id): Path<
     for r in &rows {
         let platforms: Vec<String> = r.get("platforms");
         let expected: Vec<String> = r.get::<serde_json::Value, _>("expected").as_array().map(|a| a.iter().filter_map(|e| e["text"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        let final_result: Option<String> = r.get("final_result");
+        let targets = protocol::targets::targets_of(&platforms);
+        let entry = match (r.get::<Option<String>, _>("web_entry").as_deref(), r.get::<Option<String>, _>("web_url")) {
+            (_, _) if !targets.iter().any(|t| t.is_web()) => String::new(),
+            (Some(protocol::targets::WEB_URL), Some(url)) => url,
+            (Some(protocol::targets::WEB_URL), None) => "链接".into(),
+            _ => "App 内".into(),
+        };
+        let runs = per_target.get(&r.get::<Uuid, _>("case_id")).map(Vec::as_slice).unwrap_or(&[]);
+        let result_of = |t: Target| {
+            let run = runs.iter().find(|x| x.target == t.code()).map(|x| &x.run);
+            result_text(run.and_then(|x| x.final_result.as_deref()), run.and_then(|x| x.blocked_reason.as_deref()), run.is_some())
+        };
+        // 只有一个端时只写结果；多个端分开写
+        let results = match targets.as_slice() {
+            [only] => result_of(*only),
+            many => many.iter().map(|t| format!("{}：{}", t.label(), result_of(*t))).collect::<Vec<_>>().join("；"),
+        };
         let line = [
             r.get::<String, _>("code"),
             r.get::<String, _>("title"),
-            run_env_of(&platforms).to_string(),
+            protocol::targets::labels(&targets),
+            entry,
             r.get::<String, _>("level"),
             strings(r.get("preconditions")).join("\n"),
             strings(r.get("steps")).join("\n"),
             expected.join("\n"),
             review_text(&r.get::<String, _>("review_status")).to_string(),
-            result_text(final_result.as_deref(), r.get::<Option<String>, _>("blocked_reason").as_deref(), r.get::<Option<Uuid>, _>("run_id").is_some()),
+            results,
         ];
         out.push_str(&csv_line(&line));
         out.push_str("\r\n");
@@ -564,28 +644,30 @@ pub(crate) async fn api_import_cases(
         }
         let expected: Vec<serde_json::Value> = c.expected.iter().enumerate().map(|(i, t)| serde_json::json!({ "idx": i + 1, "text": t })).collect();
         let row = sqlx::query(
-            "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, should_fail, status, module_id, origin, review_status)
-             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,'imported','approved')
+            "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, should_fail, status, module_id, origin, review_status, web_entry, web_url)
+             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,'imported','approved',$11,$12)
              on conflict (project_id, code) do update set
                title = excluded.title, level = excluded.level, platforms = excluded.platforms,
                preconditions = excluded.preconditions, steps = excluded.steps, expected = excluded.expected,
-               should_fail = excluded.should_fail, version = test_cases.version + 1, updated_at = now()
+               should_fail = excluded.should_fail, web_entry = excluded.web_entry, web_url = excluded.web_url, version = test_cases.version + 1, updated_at = now()
              where test_cases.module_id = excluded.module_id
-               and (test_cases.title, test_cases.level, test_cases.platforms, test_cases.preconditions, test_cases.steps, test_cases.expected, test_cases.should_fail)
+               and (test_cases.title, test_cases.level, test_cases.platforms, test_cases.preconditions, test_cases.steps, test_cases.expected, test_cases.should_fail, test_cases.web_entry, test_cases.web_url)
                    is distinct from
-                   (excluded.title, excluded.level, excluded.platforms, excluded.preconditions, excluded.steps, excluded.expected, excluded.should_fail)
+                   (excluded.title, excluded.level, excluded.platforms, excluded.preconditions, excluded.steps, excluded.expected, excluded.should_fail, excluded.web_entry, excluded.web_url)
              returning (xmax = 0) as inserted",
         )
         .bind(project_id)
         .bind(&c.code)
         .bind(&c.title)
         .bind(&c.level)
-        .bind(platforms_of(c.env))
+        .bind(protocol::targets::codes(&c.targets))
         .bind(serde_json::json!(c.preconditions))
         .bind(serde_json::json!(c.steps))
         .bind(serde_json::Value::Array(expected))
         .bind(c.level == crate::cases::NEGATIVE_LEVEL)
         .bind(module)
+        .bind(c.web_entry)
+        .bind(&c.web_url)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| internal("导入用例失败", e))?;
@@ -607,7 +689,11 @@ pub(crate) struct SingleCaseInput {
     code: String,
     title: String,
     #[serde(default)]
-    run_env: String,
+    targets: Vec<String>,
+    #[serde(default)]
+    web_entry: Option<String>,
+    #[serde(default)]
+    web_url: Option<String>,
     #[serde(default)]
     level: String,
     #[serde(default)]
@@ -624,7 +710,11 @@ pub(crate) struct SingleCaseInput {
 pub(crate) struct UpdateCaseInput {
     title: String,
     #[serde(default)]
-    run_env: String,
+    targets: Vec<String>,
+    #[serde(default)]
+    web_entry: Option<String>,
+    #[serde(default)]
+    web_url: Option<String>,
     #[serde(default)]
     level: String,
     #[serde(default)]
@@ -655,7 +745,7 @@ pub(crate) async fn api_create_case(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let module = module_uuid(&id)?;
     let Json(input) = body.map_err(|_| bad("用例参数格式无效"))?;
-    let case = validate_case_fields(&input.code, &input.title, &input.run_env, &input.level, &input.preconditions, &input.steps, &input.expected)
+    let case = validate_case_fields(&input.code, &input.title, &input.targets, input.web_entry.as_deref().unwrap_or(""), input.web_url.as_deref().unwrap_or(""), &input.level, &input.preconditions, &input.steps, &input.expected)
         .map_err(|errs| bad(errs.join("；")))?;
     writer(&state, &headers).await?;
     let pool = state.app.pool();
@@ -683,20 +773,22 @@ pub(crate) async fn api_create_case(
     let account_identity = checked_identity(&mut tx, &input.account_identity).await?;
     let expected: Vec<serde_json::Value> = case.expected.iter().enumerate().map(|(i, t)| serde_json::json!({ "idx": i + 1, "text": t })).collect();
     sqlx::query(
-        "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, should_fail, status, module_id, origin, review_status, account_identity)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,'imported','approved',$11)",
+        "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, should_fail, status, module_id, origin, review_status, account_identity, web_entry, web_url)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,'imported','approved',$11,$12,$13)",
     )
     .bind(project_id)
     .bind(&case.code)
     .bind(&case.title)
     .bind(&case.level)
-    .bind(platforms_of(case.env))
+    .bind(protocol::targets::codes(&case.targets))
     .bind(serde_json::json!(case.preconditions))
     .bind(serde_json::json!(case.steps))
     .bind(serde_json::Value::Array(expected))
     .bind(case.level == crate::cases::NEGATIVE_LEVEL)
     .bind(module)
     .bind(&account_identity)
+    .bind(case.web_entry)
+    .bind(&case.web_url)
     .execute(&mut *tx)
     .await
     .map_err(|e| internal("新增用例失败", e))?;
@@ -713,7 +805,7 @@ pub(crate) async fn api_update_case(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let module = module_uuid(&id)?;
     let Json(input) = body.map_err(|_| bad("用例参数格式无效"))?;
-    let case = validate_case_fields(&code, &input.title, &input.run_env, &input.level, &input.preconditions, &input.steps, &input.expected)
+    let case = validate_case_fields(&code, &input.title, &input.targets, input.web_entry.as_deref().unwrap_or(""), input.web_url.as_deref().unwrap_or(""), &input.level, &input.preconditions, &input.steps, &input.expected)
         .map_err(|errs| bad(errs.join("；")))?;
     writer(&state, &headers).await?;
     let pool = state.app.pool();
@@ -733,22 +825,24 @@ pub(crate) async fn api_update_case(
     let expected: Vec<serde_json::Value> = case.expected.iter().enumerate().map(|(i, t)| serde_json::json!({ "idx": i + 1, "text": t })).collect();
     let new_version: Option<i32> = sqlx::query_scalar(
         "update test_cases set
-           title = $2, level = $3, platforms = $4, preconditions = $5, steps = $6, expected = $7, should_fail = $8, account_identity = $9,
+           title = $2, level = $3, platforms = $4, preconditions = $5, steps = $6, expected = $7, should_fail = $8, account_identity = $9, web_entry = $10, web_url = $11,
            version = version + 1, updated_at = now()
          where id = $1
-           and (title, level, platforms, preconditions, steps, expected, should_fail, account_identity)
-               is distinct from ($2, $3, $4, $5, $6, $7, $8, $9)
+           and (title, level, platforms, preconditions, steps, expected, should_fail, account_identity, web_entry, web_url)
+               is distinct from ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          returning version",
     )
     .bind(case_id)
     .bind(&case.title)
     .bind(&case.level)
-    .bind(platforms_of(case.env))
+    .bind(protocol::targets::codes(&case.targets))
     .bind(serde_json::json!(case.preconditions))
     .bind(serde_json::json!(case.steps))
     .bind(serde_json::Value::Array(expected))
     .bind(case.level == crate::cases::NEGATIVE_LEVEL)
     .bind(&account_identity)
+    .bind(case.web_entry)
+    .bind(&case.web_url)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| internal("修改用例失败", e))?;
@@ -833,7 +927,7 @@ pub(crate) async fn api_module_recordings(State(state): State<ApiState>, Path(id
     let rows = sqlx::query(
         "select c.code, c.title, r.id as run_id, r.final_result
          from test_cases c
-         join lateral (select * from runs x where x.case_id = c.id order by x.seq desc limit 1) r on true
+         join lateral (select * from runs x where x.case_id = c.id and x.blocked_reason is distinct from 'skipped' order by x.seq desc limit 1) r on true
          where c.module_id = $1 and c.status != 'archived' order by c.code",
     )
     .bind(module)
@@ -900,28 +994,38 @@ mod tests {
             head,
             &["T1", "好用例", "app", "点一下", "出现页面"],
             &["T1", "编号重复", "app", "点一下", "出现页面"],
-            &["T3", "环境不对", "ios", "点一下", "出现页面"],
+            &["T3", "端不认识", "电视", "点一下", "出现页面"],
             &["T4", "没有步骤", "", "", "出现页面"],
             &["T5", "有密码", "", "输入密码：hunter2", "登录成功"],
         ]);
         let errors = parse_cases(&bad).unwrap_err().join("|");
-        for want in ["第 3 行：编号 T1 在文件里重复", "第 4 行：运行环境只能是", "第 5 行：步骤不能为空", "第 6 行：里面有明文密码"] {
+        for want in ["第 3 行：编号 T1 在文件里重复", "第 4 行：端只能是", "第 5 行：步骤不能为空", "第 6 行：里面有明文密码"] {
             assert!(errors.contains(want), "{want} 不在 {errors}");
         }
         assert!(!errors.contains("hunter2"), "错误里不能回显密码");
         // 全部合格：环境留空按 app，一个单元格里换行就是多步
         let ok = text(&[head, &["T1", "好用例", "", "点入口\n点充值", "出现页面\n显示金额"], &["T2", "h5 用例", "h5", "打开链接", "能看到"]]);
         let cases = parse_cases(&ok).unwrap();
-        assert_eq!((cases[0].env, cases[0].steps.len(), cases[0].expected.len(), cases[1].env), ("app", 2, 2, "h5"));
+        assert_eq!((cases[0].targets.clone(), cases[0].steps.len(), cases[0].expected.len(), cases[1].targets.clone()), (vec![Target::AndroidApp], 2, 2, vec![Target::AndroidWeb]));
     }
 
     #[test]
-    fn 运行环境按_platforms_推导() {
-        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(run_env_of(&p(&["android"])), "app");
-        assert_eq!(run_env_of(&p(&[])), "app");
-        assert_eq!(run_env_of(&p(&["h5"])), "h5");
-        assert_eq!(run_env_of(&p(&["web"])), "browser");
-        assert_eq!(platforms_of("browser"), p(&["browser"]));
+    fn 端和网页入口的解析() {
+        let ends = |t: &str, entry: &str| {
+            let mut problems = vec![];
+            let (targets, kind, url) = parse_ends(&words(t), entry, "", &mut problems);
+            (protocol::targets::labels(&targets), kind, url, problems.len())
+        };
+        assert_eq!(ends("", ""), ("安卓 App".into(), None, None, 0));
+        assert_eq!(ends("安卓 App、iOS App", "App 内"), ("安卓 App、iOS App".into(), None, None, 0), "没勾网页端，入口忽略");
+        assert_eq!(ends("h5", ""), ("安卓网页".into(), Some("in_app"), None, 0));
+        assert_eq!(ends("browser", ""), ("安卓网页".into(), Some("url"), None, 0));
+        assert_eq!(ends("安卓网页,iOS 网页", "/act/1"), ("安卓网页、iOS 网页".into(), Some("url"), Some("/act/1".into()), 0));
+        assert_eq!(ends("安卓网页", "链接"), ("安卓网页".into(), Some("url"), None, 0));
+        assert_eq!(ends("安卓网页", "").3, 1, "新写法勾了网页端要写入口");
+        assert_eq!(ends("安卓网页", "ftp://x").3, 1);
+        assert_eq!(ends("安卓网页", "https://u:p@x.com/").3, 1);
+        assert_eq!(ends("电视", "").3, 1);
     }
+
 }

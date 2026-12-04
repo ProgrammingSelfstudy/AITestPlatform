@@ -1,10 +1,11 @@
-import { Alert, Form, Input, Modal, Select, Skeleton } from "antd";
+import { Alert, Checkbox, Form, Input, Modal, Select, Skeleton } from "antd";
 import { useEffect, useRef, useState } from "react";
-import { createTask, fetchCases, fetchFlowTemplates, fetchModels, fetchNodeRoles, fetchNodes, fetchRoleLimits, ROLE_SLOT_LIMIT, type FlowTemplate, type ModelRole, type ReviewStatus, type RoleView } from "./api";
+import { createTask, fetchCases, fetchFlowTemplates, fetchModels, fetchNodeRoles, fetchNodes, fetchProjectSettings, fetchRoleLimits, ROLE_SLOT_LIMIT, type FlowTemplate, type ModelRole, type ReviewStatus, type RoleView } from "./api";
 import { readReviewToken, rememberReviewToken, writeTokenAction } from "./reviewLogic";
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { LoadError } from "./runUi";
 import IdentityHint from "./IdentityHint";
+import { isWeb, targetOptions, type Target } from "./targets";
 import { forgetUserName, NEED_LOGIN_MESSAGE, readUserName, rememberUserName, userNameExpiry } from "./identity";
 import { REFRESH_MS, usePolling } from "./usePolling";
 
@@ -35,11 +36,27 @@ interface Fields {
   judge: string;
   /** 其他判定员（角色 id）：和上面的判定员同时评审同一份证据，各自出结论 */
   moreJudges?: string[];
+  targets: Target[];
+  webUrl?: string;
+  packageUrl?: string;
   userName: string;
 }
 
-export default function NewTaskDialog({ onClose, initialCases, initialNode }: { onClose: () => void; initialCases?: string[]; initialNode?: string }) {
+const DEFAULT_TARGETS: Target[] = ["android_app", "android_web"];
+const linkRule = { pattern: /^https?:\/\/\S+$/, message: "要是 http:// 或 https:// 开头的网址" };
+
+export default function NewTaskDialog({ onClose, initialCases, initialNode, initialTargets }: { onClose: () => void; initialCases?: string[]; initialNode?: string; initialTargets?: Target[] }) {
   const [form] = Form.useForm<Fields>();
+  const targets: Target[] = Form.useWatch("targets", form) ?? [];
+  const packageUrl = Form.useWatch("packageUrl", form);
+  // 项目里配的测试链接带进来，本次可以改；读不到就留空
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchProjectSettings(project, controller.signal)
+      .then((s) => { if (!controller.signal.aborted && s?.web_url && !form.getFieldValue("webUrl")) form.setFieldValue("webUrl", s.web_url); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [form]);
   const { data, error } = usePolling(loadChoices, REFRESH_MS, onceLoaded);
   const { data: nodes, error: nodeError } = usePolling(fetchNodes);
   const submitLock = useRef(false);
@@ -202,6 +219,9 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode }: { 
         case_codes: fields.cases,
         executor: { role: fields.executorRole, model: fields.executor, ...(fields.effort ? { effort: fields.effort } : {}) },
         judge: { role: fields.judgeRole, model: fields.judge },
+        targets: fields.targets,
+        ...(fields.targets.some(isWeb) && fields.webUrl?.trim() ? { web_url: fields.webUrl.trim() } : {}),
+        ...(fields.targets.some((t) => t === "android_app" || t === "android_web") && fields.packageUrl?.trim() ? { package_url: fields.packageUrl.trim() } : {}),
         ...(fields.moreJudges?.length
           ? { more_judges: fields.moreJudges.map((id) => ({ role: id, model: judgeRoles.find((r) => r.id === id)?.default.model ?? "" })) }
           : {}),
@@ -225,7 +245,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode }: { 
       cancelButtonProps={{ disabled: busy }}
       okButtonProps={{ disabled: busy || !data || !hasOnlineNodes || nodeUnavailable }}
     >
-      <Form form={form} layout="vertical" disabled={busy} onFinish={(fields) => submit(fields)} className="new-task-form" initialValues={{ userName: readUserName() }}>
+      <Form form={form} layout="vertical" disabled={busy} onFinish={(fields) => submit(fields)} className="new-task-form" initialValues={{ userName: readUserName(), targets: initialTargets?.length ? initialTargets : DEFAULT_TARGETS }}>
         <Alert
           type="info" title="执行规则" showIcon
           description="任务在服务器这台电脑的节点上、用它登录的模型来源执行；额度用完会暂停并通知，不会自动换计费方式。"
@@ -263,6 +283,22 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode }: { 
                 }))}
               />
             </Form.Item>
+            <Form.Item name="targets" label="在哪些端跑" extra="只跑用例勾了、这里也选了的端；每个端单独出结果。" rules={[{ type: "array", required: true, min: 1, message: "请至少选一个端" }]}>
+              <Checkbox.Group options={targetOptions} />
+            </Form.Item>
+            {targets.some(isWeb) && (
+              <Form.Item name="webUrl" label="web 测试链接" extra="默认是项目里配的链接，本次可以改；手机浏览器打开链接的网页用例用它。" rules={[linkRule]}>
+                <Input autoComplete="off" placeholder="https://test.example.com" maxLength={2000} />
+              </Form.Item>
+            )}
+            {targets.some((t) => t === "android_app" || t === "android_web") && (
+              <Form.Item name="packageUrl" label="安卓测试包链接（选填）" extra="APK 直接下载地址。不填就用手机上现有的版本。" rules={[linkRule]}>
+                <Input autoComplete="off" placeholder="https://…/app.apk" maxLength={4000} />
+              </Form.Item>
+            )}
+            {packageUrl?.trim() && (
+              <Alert type="warning" showIcon title="开跑前会先卸载手机上的被测 App，再安装这个包" description="手机上这个 App 的登录状态和本地数据会清掉，不能恢复。包名和节点配置的被测应用对不上时什么都不卸载。" />
+            )}
             {flows.length > 0 && usingNodeRoles && (
               <Form.Item label="流程" extra={flowNotes.length > 0 && flowCode ? `${flowNotes.join("；")}。` : "选了流程，下面的执行员、判定员按流程里的角色自动选好（仍可手动改）。流程在「参数配置」里配置。"}>
                 <Select

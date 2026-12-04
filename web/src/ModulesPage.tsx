@@ -4,6 +4,7 @@ import { fetchModules, type ModuleView } from "./api";
 import ChatTabs from "./ChatTabs";
 import Decisions from "./Decisions";
 import GenerateDialog from "./GenerateDialog";
+import ProjectSettingsDialog from "./ProjectSettingsDialog";
 import { formatDate, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
 import "./modules.css";
@@ -90,6 +91,7 @@ function deriveModuleStage(mod: ModuleView): ModuleStageInfo {
 export default function ModulesPage() {
   const [showGenerate, setShowGenerate] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
 
   // 防闪烁轮询：数据未变化时复用旧数组引用，避免骨架屏或列表重绘闪动
   const cacheRef = useRef<{ sig: string; data: ModuleView[] } | null>(null);
@@ -108,11 +110,13 @@ export default function ModulesPage() {
   return (
     <div className="mod-page">
       <Decisions onOpenDirector={() => setShowAdmin(true)} />
+      {showSettings && <ProjectSettingsDialog project={project} onClose={() => setShowSettings(false)} />}
       <header className="mod-list-header">
         <div className="mod-list-title-group">
           <h1 className="mod-list-title">模块</h1>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
+          <Button onClick={() => setShowSettings(true)}>项目配置</Button>
           <Button onClick={() => setShowAdmin(true)}>总监群</Button>
           <Button type="primary" onClick={() => setShowGenerate(true)}>
             新建任务（生成用例）

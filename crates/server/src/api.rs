@@ -108,6 +108,10 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
                 .route_layer(authorize_write.clone())
                 .get(crate::modules::api_module_cases),
         )
+        .route(
+            "/api/projects/{project}/settings",
+            post(crate::modules::assets::api_save_project_settings).route_layer(authorize_write.clone()).get(crate::modules::assets::api_project_settings),
+        )
         .route("/api/modules/{id}/cases.csv", get(crate::modules::assets::api_cases_csv))
         .route("/api/modules/{id}/cases/import", post(crate::modules::assets::api_import_cases).route_layer(authorize_write.clone()).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
         .route("/api/modules/{id}/cases/{code}/update", post(crate::modules::assets::api_update_case).route_layer(authorize_write.clone()))
@@ -712,6 +716,15 @@ struct CreateRequest {
     /// 其他判定员：和 `judge` 同时评审同一份证据，各自独立出结论（可能不一样），结果分别记录。数量受「判定员」岗位角色上限限制。
     #[serde(default)]
     more_judges: Vec<JudgeChoice>,
+    /// 在哪些端跑；空 = 默认（安卓两端）
+    #[serde(default)]
+    targets: Vec<protocol::Target>,
+    /// 本次任务用的 web 测试链接；不填用项目配置的
+    #[serde(default)]
+    web_url: Option<String>,
+    /// 本次要装的安卓测试包（APK 直链）
+    #[serde(default)]
+    package_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -813,6 +826,11 @@ async fn create_task(
             return Err(bad_request(format!("判定员最多同时 {limit} 个（上限在参数配置里设置），现在选了 {} 个", 1 + extra_judges.len())));
         }
     }
+    let link = |value: &Option<String>, what: &str| match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if !crate::cases::web_url_ok(v) => Err(bad_request(format!("{what}要是 http:// 或 https:// 开头的网址，且不能带账号密码（值未显示）"))),
+        v => Ok(v.map(str::to_string)),
+    };
+    let options = runs::TaskOptions { targets: request.targets.clone(), web_url: link(&request.web_url, "web 测试链接")?, package_url: link(&request.package_url, "测试包链接")? };
     if !owner_checked {
         initiator = Some(require_browser_user(&state, &headers).await?);
     }
@@ -831,7 +849,7 @@ async fn create_task(
             effort: None,
         },
     };
-    let mut created = runs::create_task_by(state.app.pool(), &task, &extra_judges, initiator)
+    let mut created = runs::create_task_by(state.app.pool(), &task, &extra_judges, initiator, &options)
         .await
         .map_err(|e| run_error(e, "创建任务失败"))?;
     let no_account = runs::skip_account_runs(state.app.pool(), created.task_id).await.map_err(|e| run_error(e, "创建任务失败"))?;
@@ -986,6 +1004,11 @@ struct TaskDetail {
     #[serde(flatten)]
     task: TaskInfo,
     runs: Vec<RunView>,
+    /// 发任务时选的端；空 = 默认
+    targets: Vec<String>,
+    /// 本次用的 web 测试链接和测试包链接（都去掉查询串）
+    web_url: Option<String>,
+    package_url: Option<String>,
 }
 
 async fn task_detail(
@@ -1007,7 +1030,13 @@ async fn task_detail(
     let runs = runs::task_runs(pool, id)
         .await
         .map_err(|e| internal("查询任务的 run 失败", e))?;
-    Ok(Json(TaskDetail { task, runs }))
+    let (targets, web_url, package_url): (Vec<String>, Option<String>, Option<String>) = sqlx::query_as("select targets, web_url, package_url from tasks where id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| internal("查询任务失败", e))?;
+    let shown = |u: Option<String>| u.as_deref().map(crate::cases::shown_url);
+    Ok(Json(TaskDetail { task, runs, targets, web_url: shown(web_url), package_url: shown(package_url) }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1137,13 +1166,14 @@ async fn load_run(
     let record: Option<RunRecord> = sqlx::query_as(
         "select r.id as run_id, r.case_spec->>'code' as code, r.status, r.executor_result, r.judge_status,
                 r.final_result, r.blocked_reason, r.case_version, r.queued_at, r.started_at, r.finished_at, d.serial as device_serial,
-                r.task_id, r.case_spec, r.executor_reason, r.cost
+                r.target, r.web_url, r.task_id, r.case_spec, r.executor_reason, r.cost
          from runs r left join devices d on d.id = r.device_id where r.id = $1",
     )
     .bind(id).fetch_optional(&mut *tx).await?;
     let Some(mut record) = record else {
         return Ok(None);
     };
+    record.run.web_url = record.run.web_url.as_deref().map(crate::cases::shown_url);
     let mut run_steps: Vec<StepView> = sqlx::query_as(
         "select idx, at_ms, tool, args, result, file_ref, ts from run_steps where run_id = $1 order by idx",
     )

@@ -11,10 +11,13 @@ const fetchMock = vi.fn<typeof fetch>();
 const MOD = "bbbbbbbb-0000-0000-0000-000000000001";
 
 const shot = (id: string, name: string): ModuleShot => ({ id, name, content_type: "image/png", size: 2048, created_at: "2026-11-24T00:00:00Z", created_by: "小明" });
-const kase = (code: string, over: Partial<ModuleCase> = {}): ModuleCase => ({
-  code, title: `标题-${code}`, run_env: "app", level: "高", preconditions: ["已登录"], origin: "imported", review_status: "approved", review_note: "",
-  steps: ["点入口", "点充值"], expected: ["到账", "出现流水"], latest_run: null, ...over,
-});
+const kase = (code: string, over: Partial<ModuleCase> = {}): ModuleCase => {
+  const c: ModuleCase = {
+    code, title: `标题-${code}`, targets: ["android_app"], level: "高", preconditions: ["已登录"], origin: "imported", review_status: "approved", review_note: "",
+    steps: ["点入口", "点充值"], expected: ["到账", "出现流水"], latest_run: null, ...over,
+  };
+  return { ...c, latest_runs: over.latest_runs ?? (c.latest_run ? [{ ...c.latest_run, target: c.targets[0] }] : []) };
+};
 const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
 
 beforeEach(() => {
@@ -72,14 +75,12 @@ test("UI 图：没填名字不发请求并提示", async () => {
   expect(posts()).toHaveLength(0);
 });
 
-test("测试用例：每条都逐条呈现（步骤、预期按行编号），运行环境有标签；有导出链接", async () => {
-  const cases = [kase("T-1"), kase("T-2", { run_env: "h5", steps: ["打开链接"], expected: ["看到活动"] }), kase("T-3", { run_env: "browser" })];
+test("测试用例：每条都逐条呈现（步骤、预期按行编号），端有标签；有导出链接", async () => {
+  const cases = [kase("T-1"), kase("T-2", { targets: ["android_web"], web_entry: "url", web_url: "/act/1", steps: ["打开链接"], expected: ["看到活动"] }), kase("T-3", { targets: ["ios_app", "ios_web"], web_entry: "in_app" })];
   render(<ModuleCases moduleId={MOD} cases={cases} userName="小明" onChanged={() => {}} />);
   expect(screen.getByText("测试用例（共 3 条）")).toBeInTheDocument();
   for (const code of ["T-1", "T-2", "T-3"]) expect(screen.getByText(code)).toBeInTheDocument();
-  expect(screen.getByText("App")).toBeInTheDocument();
-  expect(screen.getByText("H5")).toBeInTheDocument();
-  expect(screen.getByText("浏览器")).toBeInTheDocument();
+  for (const text of ["安卓 App", "安卓网页", "iOS App", "iOS 网页", "/act/1", "App 内网页"]) expect(screen.getByText(text)).toBeInTheDocument();
   expect(screen.getAllByText("点充值").length).toBe(2);
   expect(screen.getByRole("link", { name: "导出 CSV" })).toHaveAttribute("href", `/api/modules/${MOD}/cases.csv`);
 });
@@ -121,7 +122,7 @@ test("测试结果：每条一行，没跑过写「未执行」，汇总各类�
 test("测试结果：条件不足跳过的单独一类「已跳过」，写出原因，不算受阻也不算通过", () => {
   const skippedRun = { run_id: "r9", task_id: "t1", status: "blocked", final_result: "blocked" as const, blocked_reason: "skipped", skip_reason: "这条用例是 H5 页面，平台还没有 H5 执行器，已跳过", queued_at: "2026-11-24T00:00:00Z" };
   const blockedRun = { ...skippedRun, run_id: "r8", blocked_reason: "link", skip_reason: null };
-  render(<ModuleResults cases={[kase("H5-1", { run_env: "h5", latest_run: skippedRun }), kase("B-1", { latest_run: blockedRun })]} />);
+  render(<ModuleResults cases={[kase("H5-1", { targets: ["android_web"], latest_run: skippedRun }), kase("B-1", { latest_run: blockedRun })]} />);
   expect(screen.getByText("已跳过 1")).toBeInTheDocument();
   expect(screen.getByText("受阻 1")).toBeInTheDocument();
   expect(screen.getByText("通过 0")).toBeInTheDocument();
@@ -156,7 +157,7 @@ test("测试用例：支持在线新增、编辑和删除（有历史执行返�
   await user.click(createDialog.getByRole("button", { name: /保存用例/ }));
   expect(await screen.findByText(/已新增用例 PROF-01/)).toBeInTheDocument();
   const createdBody = JSON.parse(String(posts()[0][1]?.body));
-  expect(createdBody).toMatchObject({ code: "PROF-01", title: "修改昵称", run_env: "app", steps: ["进入编辑页", "输入昵称"], expected: ["提示保存成功"] });
+  expect(createdBody).toMatchObject({ code: "PROF-01", title: "修改昵称", targets: ["android_app"], web_entry: null, steps: ["进入编辑页", "输入昵称"], expected: ["提示保存成功"] });
 
   // 2. 编辑已有用例（编号只读）
   await user.click(screen.getByRole("button", { name: /编\s*辑/ }));
@@ -198,5 +199,16 @@ test("测试结果：一键重跑只挑已批准且终态未通过的非跳过�
   const user = userEvent.setup();
   render(<ModuleResults cases={cases} onRerun={onRerun} />);
   await user.click(screen.getByRole("button", { name: /重跑未通过用例（3）/ }));
-  expect(onRerun).toHaveBeenCalledWith(["FAIL-1", "UNC-1", "BLK-1"]);
+  expect(onRerun).toHaveBeenCalledWith(["FAIL-1", "UNC-1", "BLK-1"], ["android_app"]);
+});
+
+test("测试结果：一条用例勾多个端，每个端一行分开算，重跑只带没通过的端", async () => {
+  const run = (target: "android_app" | "android_web", final_result: "passed" | "failed") => ({ target, run_id: `r-${target}`, task_id: "t1", status: "finished", final_result, blocked_reason: null, skip_reason: null, queued_at: "2026-11-24T00:00:00Z" });
+  const cases = [kase("M-1", { targets: ["android_app", "ios_app", "android_web"], latest_runs: [run("android_app", "passed"), run("android_web", "failed")] })];
+  const onRerun = vi.fn();
+  render(<ModuleResults cases={cases} onRerun={onRerun} />);
+  for (const text of ["通过 1", "失败 1", "未执行 1"]) expect(screen.getByText(text)).toBeInTheDocument();
+  expect(screen.getAllByText("M-1")).toHaveLength(3);
+  await userEvent.setup().click(screen.getByRole("button", { name: /重跑未通过用例（1）/ }));
+  expect(onRerun).toHaveBeenCalledWith(["M-1"], ["android_web"]);
 });

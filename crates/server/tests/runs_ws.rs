@@ -71,7 +71,7 @@ async fn connect(a: SocketAddr, text: String) -> (Client, protocol::Welcome) {
 }
 
 fn nc(code: &str) -> NewCase {
-    NewCase {
+    NewCase { web_entry: None, web_url: None,
         code: code.into(), title: "t".into(), level: String::new(), platforms: vec![], preconditions: vec![], steps: vec!["s".into()],
         expected: vec![CaseExpected { idx: 1, text: "e".into() }], data: json!({}), refs: vec![], note: String::new(), should_fail: false,
     }

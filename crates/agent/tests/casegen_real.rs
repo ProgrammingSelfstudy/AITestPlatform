@@ -17,7 +17,7 @@ const DOC: &str = "# 红色提示块\n页面左上角有一个红色提示块，
 async fn run(source: ModelSource, model: &str) {
     let images = [Image { media_type: "image/png".into(), bytes: quad() }];
     let links = vec!["https://example.com/design/synthetic".to_string()];
-    let out = casegen::generate(source, Some(model.into()), None, &Input { module: "提示块", doc: DOC, ui_links: &links, images: &images, focus: "" }).await;
+    let out = casegen::generate(source, Some(model.into()), None, &Input { module: "提示块", doc: DOC, ui_links: &links, images: &images, focus: "", reqs: &[], targets: &[] }).await;
     println!("{source:?}（{:.0} 秒）：失败={:?}\n{}\n", out.wall_s, out.failure, out.text);
     assert!(out.failure.is_none(), "{source:?} 失败：{:?}", out.failure);
     assert!(out.text.contains("steps:") && out.text.contains("expected:"), "输出不像用例：{}", out.text);

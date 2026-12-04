@@ -7,6 +7,9 @@
 //! - 未知字段一律容忍（不使用 `deny_unknown_fields`）；
 //! - 账号密码**不出现在任何协议类型里**：`RunAssign` 只带 `lease_id`，凭证走单独的 HTTPS 接口。
 
+pub mod targets;
+pub use targets::Target;
+
 use chrono::{DateTime, Utc};
 use serde::de::{DeserializeOwned, value::MapDeserializer};
 use serde::{Deserialize, Serialize};
@@ -705,6 +708,15 @@ pub struct Welcome {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunAssign {
     pub run_id: Uuid,
+    /// 这次执行跑的是哪个端
+    #[serde(default = "default_target")]
+    pub target: Target,
+    /// 「链接」入口的网页执行要打开的地址
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+    /// 本次任务要装的安卓测试包
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<AppPackage>,
     pub case: CaseSpec,
     pub device_serial: String,
     pub executor: RoleModel,
@@ -729,6 +741,18 @@ pub struct RunAssign {
     /// 走查时 setup 不代为登录，账号只作为脱敏和注入清单交给执行员
     #[serde(default)]
     pub self_login: bool,
+}
+
+fn default_target() -> Target {
+    Target::AndroidApp
+}
+
+/// 任务指定的安卓测试包。同一台手机上一个任务只装一次：先卸载被测应用，再安装。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppPackage {
+    pub task_id: Uuid,
+    /// APK 直接下载地址
+    pub url: String,
 }
 
 /// 仅用于节点的一次性取凭证接口。账号 ID 是登录态缓存的稳定标识。
@@ -957,7 +981,7 @@ mod tests {
             resume: vec![ResumeItem { run_id, decision: ResumeDecision::Continue }],
             ack_run_updates: true,
         }));
-        roundtrip(ServerMsg::RunAssign(RunAssign { openai_grant: None,
+        roundtrip(ServerMsg::RunAssign(RunAssign { target: crate::Target::AndroidApp, web_url: None, package: None, openai_grant: None,
             run_id,
             case: CaseSpec {
                 code: "TC-04".into(), title: "t".into(), preconditions: vec![], steps: vec!["s".into()],
@@ -1048,7 +1072,7 @@ mod tests {
 
     #[test]
     fn 下发任务里没有密码字段() {
-        let assign = RunAssign { openai_grant: None,
+        let assign = RunAssign { target: crate::Target::AndroidApp, web_url: None, package: None, openai_grant: None,
             run_id: Uuid::nil(),
             case: CaseSpec {
                 code: "TC-01".into(), title: "t".into(), preconditions: vec![], steps: vec![], expected: vec![],

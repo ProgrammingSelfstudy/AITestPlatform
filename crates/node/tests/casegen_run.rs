@@ -76,6 +76,7 @@ fn enqueue_input(world: &World, module: &str, writer_role: Option<&str>, shots: 
         node_id: world.node,
         writer_role: writer_role.map(str::to_owned),
         reviewer_role: None,
+        targets: vec![protocol::Target::AndroidApp],
     }
 }
 
@@ -173,6 +174,29 @@ async fn status_of(world: &World, id: Uuid) -> (String, String) {
 
 async fn generated_codes(w: &World) -> Vec<String> {
     sqlx::query_scalar("select code from test_cases where origin = 'generated' order by code").fetch_all(w.st.pool()).await.unwrap()
+}
+
+#[tokio::test]
+async fn 生成单条时只带大纲点到的需求条目_没点到就按整份文档并写进说明() {
+    let w = world().await;
+    RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::ClaudeCli)]).unwrap();
+    let mut input = enqueue_input(&w, "语聊房", None, 1);
+    input.doc = "## 进入\n进入规则甲\n## 退出\n退出规则乙\n".into();
+    let valid = validate(&input).unwrap();
+    let id = create_request(w.st.pool(), "p", w.user, &input, &valid).await.unwrap().request_id;
+    let seen = Seen::default();
+    let generate = scripted(
+        &seen,
+        || Outcome { text: json!({"cases": [{"title": "退出", "reqs": ["REQ-02"]}, {"title": "进入"}]}).to_string(), wall_s: 1.0, ..Default::default() },
+        |no| Outcome { text: case_yaml(no), wall_s: 1.0, ..Default::default() },
+    );
+    assert!(poll_once(&w.cfg, &generate, &no_review()).await.unwrap());
+    let calls = seen.calls();
+    assert!(calls[0].prompt.contains("【REQ-01】进入") && calls[0].prompt.contains("退出规则乙"), "{}", calls[0].prompt);
+    assert!(calls[1].prompt.contains("退出规则乙") && !calls[1].prompt.contains("进入规则甲"), "{}", calls[1].prompt);
+    assert!(calls[2].prompt.contains("进入规则甲") && calls[2].prompt.contains("退出规则乙"), "没给编号的按整份文档：{}", calls[2].prompt);
+    let (status, detail) = status_of(&w, id).await;
+    assert!(status == "finished" && detail.contains("1 条没给出需求编号"), "{status} {detail}");
 }
 
 #[tokio::test]

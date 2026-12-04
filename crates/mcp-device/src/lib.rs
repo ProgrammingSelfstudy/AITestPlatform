@@ -47,6 +47,8 @@ pub struct ServerConfig {
     /// 被测应用的包名 / 启动 Activity；没配置时 `launch_app` / `restart_app` 明确报错
     pub package: Option<String>,
     pub activity: Option<String>,
+    /// 手机浏览器里的网页执行：`launch_app` / `restart_app` 改为用 `package` 打开这个网址
+    pub url: Option<String>,
     /// `need_human` 最多等多久
     pub human_timeout: Duration,
     /// 动作后等页面稳定的时间
@@ -77,6 +79,7 @@ impl ServerConfig {
             stuck_keep: num("HAFA_STUCK_KEEP", guard::DEFAULT_KEEP as u64) as usize,
             package: get("HAFA_APP_PACKAGE"),
             activity: get("HAFA_APP_ACTIVITY"),
+            url: get("HAFA_APP_URL"),
             human_timeout: Duration::from_secs(num("HAFA_HUMAN_TIMEOUT", 1800)),
             settle: Duration::from_millis(600),
             secrets,
@@ -765,8 +768,11 @@ impl DeviceServer {
         if let Err(r) = st.guard.begin() {
             return st.refuse(r);
         }
-        let (Some(pkg), Some(act)) = (me.cfg.package.clone(), me.cfg.activity.clone()) else {
-            return text("没有配置被测应用的包名 / Activity（HAFA_APP_PACKAGE / HAFA_APP_ACTIVITY），无法启动应用。");
+        // 启动方式：有网址就是用浏览器打开它，否则启动被测应用的 Activity
+        let (pkg, start) = match (me.cfg.package.clone(), me.cfg.url.clone(), me.cfg.activity.clone()) {
+            (Some(pkg), Some(url), _) => (pkg, Err(url)),
+            (Some(pkg), None, Some(act)) => (pkg, Ok(act)),
+            _ => return text("没有配置被测应用的包名 / Activity（HAFA_APP_PACKAGE / HAFA_APP_ACTIVITY），无法启动应用。"),
         };
         let before = st.last_elements.clone();
         let at_ms = now_ms();
@@ -774,7 +780,12 @@ impl DeviceServer {
         if stop_first {
             me.dev.stop_app(&pkg).await.map_err(|e| st.device_err(e))?;
         }
-        me.dev.launch_app(&pkg, &act).await.map_err(|e| st.device_err(e))?;
+        match start {
+            Ok(act) => me.dev.launch_app(&pkg, &act).await.map_err(|e| st.device_err(e))?,
+            Err(url) => {
+                me.dev.shell(&device::open_url_command(&pkg, &url)).await.map_err(|e| st.device_err(e))?;
+            }
+        }
         let name = if stop_first { "restart_app" } else { "launch_app" };
         // 冷启动要几秒：多等一会儿再取页面
         tokio::time::sleep(me.cfg.settle * 8).await;

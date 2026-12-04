@@ -1,3 +1,4 @@
+import type { Target } from "./targets";
 // 与平台 API 的公开字段对应。
 
 import { cleanName, forgetUserName, forgetUserToken, readUserName, readUserToken, rememberUserName, rememberUserToken } from "./identity";
@@ -67,10 +68,17 @@ export interface RunView {
   started_at: string | null;
   finished_at: string | null;
   device_serial: string | null;
+  /** 这次执行跑的端 */
+  target?: Target;
+  web_url?: string | null;
 }
 
 export interface TaskDetail extends TaskInfo {
   runs: RunView[];
+  targets?: Target[];
+  /** 本次用的 web 测试链接、测试包链接（都去掉了查询串） */
+  web_url?: string | null;
+  package_url?: string | null;
 }
 
 interface Expected {
@@ -216,9 +224,16 @@ export interface ModuleCase {
   account_identity?: string | null;
   code: string;
   title: string;
-  /** 运行环境：app / h5 / browser（和 CSV 里的「运行环境」一致） */
-  run_env: "app" | "h5" | "browser";
+  /** 用例勾选的端 */
+  targets: Target[];
+  /** 网页端入口：App 内嵌网页，或手机浏览器打开链接 */
+  web_entry?: "in_app" | "url" | null;
+  web_url?: string | null;
+  /** 每个端最近一次执行；没跑过的端不在里面 */
+  latest_runs?: (LatestRun & { target: Target })[];
   level: string;
+  /** 生成时依据的需求条目编号 */
+  req_codes?: string[];
   preconditions: string[];
   origin: "imported" | "generated";
   review_status: ReviewStatus;
@@ -249,6 +264,8 @@ export interface CasegenInput {
   node_id: string;
   writer_role?: string;
   reviewer_role?: string;
+  /** 要覆盖的端 */
+  targets?: Target[];
 }
 
 /** 一个角色 = 某个岗位（执行员 / 判定员）可选的一个来源和它的模型。新增角色或模型只改服务端配置。 */
@@ -372,6 +389,10 @@ export interface NewTask {
   judge: { role: string; model: string };
   /** 其他判定员：和 judge 同时评审同一份证据、各自出结论；不能和 judge 或彼此重复 */
   more_judges?: { role: string; model: string }[];
+  targets?: Target[];
+  web_url?: string;
+  /** 安卓测试包（APK 直链）：开跑前先卸载再安装 */
+  package_url?: string;
 }
 
 async function request(path: string, options: RequestInit): Promise<Response> {
@@ -404,6 +425,14 @@ function post(path: string, body: object, token: string, extraHeaders: Record<st
     headers: { "Content-Type": "application/json", "X-Requested-With": "ai-test-platform", "x-review-token": token, ...extraHeaders },
     body: JSON.stringify(body),
   });
+}
+
+export interface ProjectSettings {
+  web_url: string | null;
+}
+export const fetchProjectSettings = (project: string, signal?: AbortSignal) => get<ProjectSettings>(`/api/projects/${encodeURIComponent(project)}/settings`, signal);
+export async function saveProjectSettings(project: string, settings: ProjectSettings, token: string, userName: string): Promise<void> {
+  await post(`/api/projects/${encodeURIComponent(project)}/settings`, settings, token, userHeaders(userName));
 }
 
 export const fetchNodes = (signal?: AbortSignal) => get<NodeView[]>("/api/nodes", signal);
@@ -961,7 +990,9 @@ export async function importModuleCases(moduleId: string, csv: string, token: st
 export interface ModuleCaseInput {
   code: string;
   title: string;
-  run_env: "app" | "h5" | "browser";
+  targets: Target[];
+  web_entry?: "in_app" | "url" | null;
+  web_url?: string | null;
   level: string;
   preconditions: string[];
   steps: string[];

@@ -1,4 +1,4 @@
-import { Alert, AutoComplete, Button, Input, Modal, Select } from "antd";
+import { Checkbox, Alert, AutoComplete, Button, Input, Modal, Select } from "antd";
 import type { ChangeEvent, DragEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -24,6 +24,7 @@ import IdentityHint from "./IdentityHint";
 import { fetchFlowTemplates, type FlowTemplate } from "./api";
 import { NEED_LOGIN_MESSAGE, useRememberedUserName } from "./identity";
 import { clearDraft, loadDraft, saveDraft } from "./draftStore";
+import { TARGETS, TARGET_META, type Target } from "./targets";
 import { useUnsavedWarning } from "./unsavedWarning";
 import "./modules.css";
 
@@ -227,6 +228,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
   const [dragOver, setDragOver] = useState(false);
 
   const [nodeId, setNodeId] = useState("");
+  const [targets, setTargets] = useState<Target[]>(["android_app", "ios_app"]);
 
   // 草稿暂存（浏览器里，文字和截图都存）：刷新、热更新、误关页面后还在；提交成功才清掉
   const [draftReady, setDraftReady] = useState(false);
@@ -836,6 +838,10 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     const { valid, nextErrors, cleanedLinks } = validateAll();
     setErrors(nextErrors);
     if (!valid) return;
+    if (!targets.length) {
+      setSubmitError("请至少选一个要覆盖的端");
+      return;
+    }
 
     const payload: CasegenInput = {
       module: moduleName.trim(),
@@ -843,6 +849,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
       ui_links: cleanedLinks,
       screenshots: screenshots.map((item) => ({ data_b64: item.data_b64 })),
       node_id: nodeId,
+      targets,
       writer_role: writerRole,
       reviewer_role: reviewerRole,
     };
@@ -977,6 +984,14 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
             </div>
           )}
           {!docOverLimit && errors.doc && <div className="mod-field-error">{errors.doc}</div>}
+        </div>
+
+        <div className="mod-field">
+          <div className="mod-field-head">
+            <span className="mod-field-label">要覆盖的端</span>
+          </div>
+          <Checkbox.Group disabled={busy} value={targets} onChange={(v) => setTargets(v as Target[])} options={TARGETS.map((t) => ({ value: t, label: TARGET_META[t].text }))} />
+          <div className="mod-field-hint">用例只会勾这里选了的端。网页链接只用文档里写明的网址，不会编造。</div>
         </div>
 
         {/* 3. UI 图链接 */}

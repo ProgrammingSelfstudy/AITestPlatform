@@ -1,4 +1,4 @@
-import { Alert, Button, Input, Modal, Popconfirm, Select, Space, Table, Tag, Upload } from "antd";
+import { Alert, Button, Input, Modal, Popconfirm, Select, Space, Table, Upload } from "antd";
 import type { TableColumnsType } from "antd";
 import { useEffect, useState } from "react";
 import {
@@ -13,14 +13,9 @@ import {
   type ModuleCase,
   type ReviewStatus,
 } from "./api";
+import { isWeb, targetOptions, targetText, TargetTags, TARGET_META, TARGETS, type Target } from "./targets";
 import { useGuardedWrite } from "./useGuardedWrite";
 import { useUnsavedWarning } from "./unsavedWarning";
-
-export const RUN_ENV_META: Record<ModuleCase["run_env"], { text: string; color: string }> = {
-  app: { text: "App", color: "blue" },
-  h5: { text: "H5", color: "purple" },
-  browser: { text: "浏览器", color: "geekblue" },
-};
 
 export const REVIEW_TEXT: Record<ReviewStatus, string> = {
   draft: "草稿",
@@ -36,6 +31,11 @@ export const RESULT_TEXT: Record<NonNullable<LatestRun["final_result"]>, string>
   uncertain: "待人工确认",
   blocked: "受阻",
 };
+
+/** 用例勾的每个端和它最近一次执行（没跑过是 null） */
+export function targetRuns(c: ModuleCase): { target: Target; run: LatestRun | null }[] {
+  return c.targets.map((target) => ({ target, run: c.latest_runs?.find((r) => r.target === target) ?? null }));
+}
 
 export function resultText(run: LatestRun | null): string {
   if (!run) return "未执行";
@@ -95,14 +95,14 @@ function ImportDialog({ moduleId, userName, open, onClose, onDone }: { moduleId:
       ) : (
         <div className="mod-import">
           <p className="mod-field-meta">
-            表头：编号、标题、运行环境（app / h5 / browser，留空按 app）、级别、前置条件、步骤、预期。步骤、预期里一行一条（单元格里换行）。
+            表头：编号、标题、端（安卓 App、iOS App、安卓网页、iOS 网页，多个用顿号分开，留空按安卓 App）、网页入口（勾了网页端时填：App 内，或链接 / 网址 / 以 / 开头的路径）、级别、前置条件、步骤、预期。步骤、预期里一行一条（单元格里换行）。
             「复核状态」「最近结果」两列只用于导出，导入时忽略。先点「导出 CSV」可以拿到模板。导入的用例是人给的，直接算「已批准」。
             文件里任何一行不合格，整个文件都不会导入。
           </p>
           <Upload accept=".csv,text/csv" showUploadList={false} beforeUpload={(file) => { void file.text().then(setText); return false; }}>
             <Button>选择 CSV 文件</Button>
           </Upload>
-          <Input.TextArea rows={10} value={text} onChange={(e) => setText(e.target.value)} aria-label="CSV 内容" className="mono" placeholder="编号,标题,运行环境,级别,前置条件,步骤,预期" />
+          <Input.TextArea rows={10} value={text} onChange={(e) => setText(e.target.value)} aria-label="CSV 内容" className="mono" placeholder="编号,标题,端,网页入口,级别,前置条件,步骤,预期" />
           {write.error && <Alert type="error" showIcon title={write.error} />}
         </div>
       )}
@@ -115,7 +115,7 @@ function splitLines(text: string): string[] {
   return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").map((s) => s.trim()).filter(Boolean);
 }
 
-/** 单条用例新增 / 编辑弹窗：支持在线调整标题、运行环境、级别、前置条件、步骤和预期；离开前有未保存提醒 */
+/** 单条用例新增 / 编辑弹窗：支持在线调整标题、端、级别、前置条件、步骤和预期；离开前有未保存提醒 */
 function CaseEditorDialog({
   moduleId,
   editing,
@@ -134,7 +134,9 @@ function CaseEditorDialog({
   const isEdit = editing !== null;
   const [code, setCode] = useState("");
   const [title, setTitle] = useState("");
-  const [runEnv, setRunEnv] = useState<ModuleCase["run_env"]>("app");
+  const [targets, setTargets] = useState<Target[]>(["android_app"]);
+  const [webEntry, setWebEntry] = useState<"in_app" | "url">("in_app");
+  const [webUrl, setWebUrl] = useState("");
   const [level, setLevel] = useState("");
   const [identity, setIdentity] = useState<string | undefined>(undefined);
   const [identities, setIdentities] = useState<AccountIdentityOption[]>([]);
@@ -148,7 +150,9 @@ function CaseEditorDialog({
     if (!open) return;
     setCode(editing?.code ?? "");
     setTitle(editing?.title ?? "");
-    setRunEnv(editing?.run_env ?? "app");
+    setTargets(editing?.targets ?? ["android_app"]);
+    setWebEntry(editing?.web_entry ?? "in_app");
+    setWebUrl(editing?.web_url ?? "");
     setLevel(editing?.level ?? "");
     setIdentity(editing?.account_identity ?? undefined);
     setPreconditions((editing?.preconditions ?? []).join("\n"));
@@ -173,7 +177,9 @@ function CaseEditorDialog({
   async function submit() {
     const payload = {
       title: title.trim(),
-      run_env: runEnv,
+      targets,
+      web_entry: targets.some(isWeb) ? webEntry : null,
+      web_url: targets.some(isWeb) && webEntry === "url" ? webUrl.trim() : null,
       level: level.trim(),
       account_identity: identity ?? null,
       preconditions: splitLines(preconditions),
@@ -232,18 +238,15 @@ function CaseEditorDialog({
         </label>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
           <label>
-            <div className="mod-field-meta">运行环境</div>
-            <Select<ModuleCase["run_env"]>
-              aria-label="运行环境"
+            <div className="mod-field-meta">在哪些端跑（可多选）</div>
+            <Select<Target[]>
+              aria-label="在哪些端跑"
+              mode="multiple"
               style={{ width: "100%" }}
-              value={runEnv}
+              value={targets}
               disabled={write.busy}
-              onChange={(v) => { setRunEnv(v); setDirty(true); }}
-              options={[
-                { value: "app", label: "App" },
-                { value: "h5", label: "H5" },
-                { value: "browser", label: "浏览器" },
-              ]}
+              onChange={(v) => { setTargets(v); setDirty(true); }}
+              options={targetOptions}
             />
           </label>
           <label>
@@ -258,6 +261,27 @@ function CaseEditorDialog({
             />
           </label>
         </div>
+        {targets.some(isWeb) && (
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr", gap: 12 }}>
+            <label>
+              <div className="mod-field-meta">网页入口</div>
+              <Select<"in_app" | "url">
+                aria-label="网页入口"
+                style={{ width: "100%" }}
+                value={webEntry}
+                disabled={write.busy}
+                onChange={(v) => { setWebEntry(v); setDirty(true); }}
+                options={[{ value: "in_app", label: "App 内嵌网页" }, { value: "url", label: "手机浏览器打开链接" }]}
+              />
+            </label>
+            {webEntry === "url" && (
+              <label>
+                <div className="mod-field-meta">网址或路径（选填；留空用项目测试链接，写 /路径 就接在测试链接域名后面）</div>
+                <Input aria-label="网页地址" value={webUrl} disabled={write.busy} placeholder="/activity/1" maxLength={2000} onChange={(e) => { setWebUrl(e.target.value); setDirty(true); }} />
+              </label>
+            )}
+          </div>
+        )}
         <label>
           <div className="mod-field-meta">用户类型（可选；选了就只用带有该用户类型的测试账号，选项在参数配置「用户类型」里维护）</div>
           <Select<string>
@@ -336,14 +360,44 @@ export default function ModuleCases({ moduleId, cases, userName, onChanged }: { 
 
   const columns: TableColumnsType<ModuleCase> = [
     { title: "编号", dataIndex: "code", width: 150, fixed: "left", render: (v: string) => <span className="mono" style={{ whiteSpace: "nowrap" }}>{v}</span> },
-    { title: "标题", dataIndex: "title", width: 200 },
-    { title: "运行环境", dataIndex: "run_env", width: 90, render: (env: ModuleCase["run_env"]) => <Tag color={RUN_ENV_META[env].color}>{RUN_ENV_META[env].text}</Tag> },
+    {
+      title: "标题",
+      dataIndex: "title",
+      width: 200,
+      render: (v: string, row) => (
+        <>
+          {v}
+          {!!row.req_codes?.length && <div className="mod-field-meta">依据 {row.req_codes.join("、")}</div>}
+        </>
+      ),
+    },
+    {
+      title: "端",
+      dataIndex: "targets",
+      width: 130,
+      filters: TARGETS.map((t) => ({ text: TARGET_META[t].text, value: t })),
+      onFilter: (value, row) => row.targets.includes(value as Target),
+      render: (v: Target[], row) => (
+        <>
+          <TargetTags targets={v} />
+          {v.some(isWeb) && <div className="mod-field-meta">{row.web_entry === "url" ? row.web_url || "项目测试链接" : "App 内网页"}</div>}
+        </>
+      ),
+    },
     { title: "级别", dataIndex: "level", width: 80, render: (v: string) => v || "—" },
     { title: "前置条件", dataIndex: "preconditions", width: 180, render: (v: string[]) => <Lines items={v} /> },
     { title: "步骤", dataIndex: "steps", width: 280, render: (v: string[]) => <Lines items={v} /> },
     { title: "预期", dataIndex: "expected", width: 240, render: (v: string[]) => <Lines items={v} /> },
     { title: "复核状态", dataIndex: "review_status", width: 150, render: (v: ReviewStatus) => REVIEW_TEXT[v] },
-    { title: "最近结果", key: "result", width: 100, render: (_: unknown, row) => resultText(row.latest_run) },
+    {
+      title: "最近结果",
+      key: "result",
+      width: 150,
+      render: (_: unknown, row) => {
+        const runs = targetRuns(row);
+        return runs.length === 1 ? resultText(runs[0].run) : <>{runs.map((r) => <div key={r.target}>{targetText(r.target)}：{resultText(r.run)}</div>)}</>;
+      },
+    },
     {
       title: "操作",
       key: "actions",

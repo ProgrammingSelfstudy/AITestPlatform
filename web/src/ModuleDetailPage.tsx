@@ -24,6 +24,7 @@ import { formatDate, formatTime, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
 import IdentityHint from "./IdentityHint";
 import { useRememberedUserName } from "./identity";
+import type { Target } from "./targets";
 import "./modules.css";
 
 const project = "hafa";
@@ -32,6 +33,7 @@ const project = "hafa";
 const TaskDialogWithCases: ComponentType<{
   onClose: () => void;
   initialCases?: string[];
+  initialTargets?: Target[];
 }> = NewTaskDialog;
 
 type BadgeTone = "pass" | "fail" | "unc" | "blk" | "run" | "que" | "can" | "lost" | "reviewed";
@@ -555,6 +557,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
   const [reviewPanelExpanded, setReviewPanelExpanded] = useState(false);
   const [taskDialogOpen, setTaskDialogOpen] = useState(false);
   const [taskInitialCases, setTaskInitialCases] = useState<string[] | null>(null);
+  const [taskTargets, setTaskTargets] = useState<Target[] | undefined>(undefined);
 
   // 批准（needs_human 必填备注）/ 拒绝（可选备注）弹窗
   const [decisionModal, setDecisionModal] = useState<DecisionModalState | null>(null);
@@ -1151,8 +1154,9 @@ export default function ModuleDetailPage({ id }: { id: string }) {
       {tab === "results" && (
         <ModuleResults
           cases={cases}
-          onRerun={(codes) => {
+          onRerun={(codes, targets) => {
             setTaskInitialCases(codes);
+            setTaskTargets(targets);
             setTaskDialogOpen(true);
           }}
         />
@@ -1685,7 +1689,9 @@ export default function ModuleDetailPage({ id }: { id: string }) {
       {taskDialogOpen && (
         <TaskDialogWithCases
           initialCases={taskInitialCases ?? approvedCodes}
+          initialTargets={taskTargets}
           onClose={() => {
+            setTaskTargets(undefined);
             setTaskDialogOpen(false);
             setTaskInitialCases(null);
             reloadAll();

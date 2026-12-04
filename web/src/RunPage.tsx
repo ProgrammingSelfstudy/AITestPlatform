@@ -1,3 +1,4 @@
+import { targetText } from "./targets";
 import { Alert, Button, Descriptions, Empty, Modal, Skeleton, Space, Tag, Typography } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { evidenceUrl, fetchRun, ROLE_SOURCES, type JudgeItem, type JudgeOpinion, type RunDetail, type RunStep } from "./api";
@@ -226,6 +227,7 @@ function RunContent({ run }: { run: RunDetail }) {
           <Descriptions size="small" column={{ xs: 1, sm: 2, lg: 3 }} items={[
             { key: "model", label: "实际执行员模型", children: run.cost?.model || "尚无记录" },
             { key: "effort", label: "实际推理强度", children: run.cost?.effort || "尚无记录" },
+            { key: "target", label: "端", children: `${targetText(run.target)}${run.web_url ? `（${run.web_url}）` : ""}` },
             { key: "device", label: "设备序列号", children: run.device_serial ? <code>{run.device_serial}</code> : "尚未分配" },
             { key: "queued", label: "排队时间", children: formatDate(run.queued_at) },
             { key: "started", label: "开始时间", children: run.started_at ? formatDate(run.started_at) : "—" },

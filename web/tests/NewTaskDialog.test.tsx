@@ -148,3 +148,30 @@ test("模块页预选的用例里有受阻或没批准的：只预选能执行�
   await waitFor(() => expect(posts()).toHaveLength(1));
   expect(JSON.parse(String(posts()[0][1]?.body)).case_codes).toEqual(["TC-1"]);
 });
+
+test("发任务选端：默认安卓两端，项目测试链接带进来可改；填测试包链接时先提醒会卸载清数据", async () => {
+  serve({ nodeRoles: [nodeRole("e1", "executor", "牛马测试"), nodeRole("j1", "judge", "找茬", "ok", "opus")] });
+  const base = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input, init) =>
+    String(input) === "/api/projects/hafa/settings" ? Response.json({ web_url: "https://test.example.com" }) : base(input, init));
+  const user = userEvent.setup();
+  render(<NewTaskDialog onClose={() => {}} initialCases={["TC-1"]} />);
+  expect(await screen.findByRole("checkbox", { name: "安卓 App" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "安卓网页" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /iOS App（暂不能执行）/ })).not.toBeChecked();
+  const web = await screen.findByLabelText("web 测试链接");
+  await waitFor(() => expect(web).toHaveValue("https://test.example.com"));
+  await user.clear(web);
+  await user.type(web, "https://pre.example.com");
+  expect(screen.queryByText(/会先卸载手机上的被测 App/)).not.toBeInTheDocument();
+  await user.type(screen.getByLabelText("安卓测试包链接（选填）"), "https://cdn.example.com/a.apk");
+  expect(screen.getByText(/会先卸载手机上的被测 App/)).toBeInTheDocument();
+  await chooseNode(user);
+  await user.click(await screen.findByRole("combobox", { name: /执行员/ }));
+  await user.click(await screen.findByTitle(/牛马测试/));
+  await user.click(screen.getByRole("combobox", { name: /主判定员|判定员/ }));
+  await user.click(await screen.findByTitle(/找茬/));
+  await user.click(screen.getByRole("button", { name: /发起任务/ }));
+  await waitFor(() => expect(posts()).toHaveLength(1));
+  expect(JSON.parse(String(posts()[0][1]?.body))).toMatchObject({ targets: ["android_app", "android_web"], web_url: "https://pre.example.com", package_url: "https://cdn.example.com/a.apk" });
+}, 20000);

@@ -17,7 +17,7 @@ const TEST_FILE: &str = "test_tc04.py";
 const PAGE_FILE: &str = "pages/tc04_pages.py";
 
 fn nc(code: &str, step: &str) -> NewCase {
-    NewCase {
+    NewCase { web_entry: None, web_url: None,
         code: code.into(),
         title: format!("{code} 标题"),
         level: String::new(),
