@@ -135,9 +135,9 @@ pub(crate) async fn api_list_types(State(state): State<ApiState>, headers: Heade
         .await
         .map_err(|e| internal("查询配置类型失败", e))?;
     let mut rows: Vec<ConfigType> = rows.iter().map(type_from_row).collect();
-    // 钉钉机器人不进库，「配置项数」按本机配置文件里配了几个机器人算
-    if let Some(row) = rows.iter_mut().find(|r| r.code == DINGTALK) {
-        row.item_count = crate::dingtalk::robot_count(&state.app.dingtalk_file());
+    // 飞书机器人不进库，「配置项数」按本机配置文件里配了几个机器人算
+    if let Some(row) = rows.iter_mut().find(|r| r.code == FEISHU) {
+        row.item_count = crate::feishu::robot_count(&state.app.feishu_file());
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(Page { total, page, page_size: size, rows, can_write })))
 }
@@ -746,7 +746,7 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
         ("group_roster", code) => return check_roster(code, value),
-        (DINGTALK, _) => return builtin_entry(DINGTALK),
+        (FEISHU, _) => return builtin_entry(FEISHU),
         _ => return Ok(()),
     };
     match value.trim().parse::<u32>() {
@@ -755,12 +755,12 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
     }
 }
 
-/// 「钉钉推送」只是进钉钉设置页的入口：不能改、不能删，也没有配置项。
-const DINGTALK: &str = "dingtalk";
+/// 「飞书推送」只是进飞书设置页的入口：不能改、不能删，也没有配置项。
+const FEISHU: &str = "feishu";
 
 fn builtin_entry(code: &str) -> Result<(), ApiError> {
-    if code == DINGTALK {
-        return Err((StatusCode::CONFLICT, "「钉钉推送」是内置入口，点编码进去配置机器人".to_string()));
+    if code == FEISHU {
+        return Err((StatusCode::CONFLICT, "「飞书推送」是内置入口，点编码进去配置机器人".to_string()));
     }
     Ok(())
 }

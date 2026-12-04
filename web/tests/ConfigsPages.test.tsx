@@ -151,10 +151,10 @@ test("导入：服务端整体校验失败时原样显示是哪一条", async ()
   expect(await within(dialog).findByText(/key_a/)).toBeInTheDocument();
 });
 
-test("一级列表：钉钉推送是内置入口，编码进单独页面，不能改删", async () => {
-  fetchMock.mockImplementation(async () => Response.json(page([type({ id: 9, name: "钉钉推送", code: "dingtalk", item_count: 0 })], true)));
+test("一级列表：飞书推送是内置入口，编码进单独页面，不能改删", async () => {
+  fetchMock.mockImplementation(async () => Response.json(page([type({ id: 9, name: "飞书推送", code: "feishu", item_count: 0 })], true)));
   render(<ConfigsPage />);
-  expect(await screen.findByRole("link", { name: "dingtalk" })).toHaveAttribute("href", "#/configs/dingtalk");
-  expect(screen.getByRole("link", { name: "进入配置" })).toHaveAttribute("href", "#/configs/dingtalk");
+  expect(await screen.findByRole("link", { name: "feishu" })).toHaveAttribute("href", "#/configs/feishu");
+  expect(screen.getByRole("link", { name: "进入配置" })).toHaveAttribute("href", "#/configs/feishu");
   expect(screen.queryByRole("button", { name: /删\s?除/ })).not.toBeInTheDocument();
 });

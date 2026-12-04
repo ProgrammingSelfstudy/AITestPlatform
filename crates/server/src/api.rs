@@ -63,12 +63,12 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         // 模块群聊：查看公开；组建、绑角色、开停、发言只有建群人能做（群里 AI 用的是他的节点和额度）
         .route("/api/groups", get(crate::groups::api::api_list).post(crate::groups::api::api_create).route_layer(authorize_write.clone()))
         .route("/api/decisions", get(crate::groups::api::api_decisions))
-        .route("/api/dingtalk", get(crate::dingtalk::api_status))
-        // 钉钉机器人：只给管理员写；地址和密钥只进本机文件，任何接口都不返回
-        .route("/api/dingtalk/robots/{key}", post(crate::dingtalk::api_set_robot).route_layer(authorize_write.clone()))
-        .route("/api/dingtalk/robots/{key}/delete", post(crate::dingtalk::api_delete_robot).route_layer(authorize_write.clone()))
-        .route("/api/dingtalk/robots/{key}/test", post(crate::dingtalk::api_test_robot).route_layer(authorize_write.clone()))
-        .route("/api/dingtalk/mirror", post(crate::dingtalk::api_set_mirror).route_layer(authorize_write.clone()))
+        .route("/api/feishu", get(crate::feishu::api_status))
+        // 飞书机器人：只给管理员写；地址和密钥只进本机文件，任何接口都不返回
+        .route("/api/feishu/robots/{key}", post(crate::feishu::api_set_robot).route_layer(authorize_write.clone()))
+        .route("/api/feishu/robots/{key}/delete", post(crate::feishu::api_delete_robot).route_layer(authorize_write.clone()))
+        .route("/api/feishu/robots/{key}/test", post(crate::feishu::api_test_robot).route_layer(authorize_write.clone()))
+        .route("/api/feishu/mirror", post(crate::feishu::api_set_mirror).route_layer(authorize_write.clone()))
         .route("/api/groups/{id}", get(crate::groups::api::api_view))
         .route("/api/groups/{id}/members/{member}/bind", post(crate::groups::api::api_bind).route_layer(authorize_write.clone()))
         .route("/api/groups/{id}/control", post(crate::groups::api::api_control).route_layer(authorize_write.clone()))
@@ -1410,7 +1410,7 @@ mod evidence_tests {
                 admin_asks: Default::default(),
                 group_turns: Default::default(),
                 openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
-                dingtalk_file: std::sync::RwLock::new(crate::dingtalk::config_file()),
+                feishu_file: std::sync::RwLock::new(crate::feishu::config_file()),
             })),
             Paths {
                 models: PathBuf::new(),

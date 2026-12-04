@@ -1249,23 +1249,27 @@ export async function answerGroupAction(group: string, action: string, text: str
   await post(`${groupPath(group)}/actions/${encodeURIComponent(action)}/answer`, { text }, "", userHeaders(userName));
 }
 
-export interface DingtalkStatus {
+export interface FeishuStatus {
   configured: boolean;
   problem: string | null;
   mirror_all: boolean;
-  /** 已配机器人的键：default 或岗位 */
+  /** 公用机器人已配的键：default 或岗位 */
   robots: string[];
+  /** 模块单独配了的键，按模块标识 */
+  module_robots: Record<string, string[]>;
+  modules: { id: string; project: string; name: string }[];
   recent_error: string | null;
   can_write: boolean;
 }
-/** 钉钉同步开没开。任何接口都不返回地址和密钥 */
-export const fetchDingtalk = (signal?: AbortSignal) => get<DingtalkStatus>("/api/dingtalk", signal);
-export const fetchDingtalkSettings = (userName: string, signal?: AbortSignal) => getWith<DingtalkStatus>("/api/dingtalk", userName, signal);
-const robotPath = (key: string) => `/api/dingtalk/robots/${encodeURIComponent(key)}`;
-export const saveDingtalkRobot = async (key: string, webhook: string, secret: string, userName: string) => { await adminPost(robotPath(key), { webhook, secret }, userName); };
-export const deleteDingtalkRobot = async (key: string, userName: string) => { await adminPost(`${robotPath(key)}/delete`, {}, userName); };
-export const setDingtalkMirror = async (mirrorAll: boolean, userName: string) => { await adminPost("/api/dingtalk/mirror", { mirror_all: mirrorAll }, userName); };
-export async function testDingtalkRobot(key: string, userName: string): Promise<{ ok: boolean; detail: string }> {
-  const response = await adminPost(`${robotPath(key)}/test`, {}, userName);
+/** 飞书同步开没开。任何接口都不返回地址和密钥 */
+export const fetchFeishu = (signal?: AbortSignal) => get<FeishuStatus>("/api/feishu", signal);
+export const fetchFeishuSettings = (userName: string, signal?: AbortSignal) => getWith<FeishuStatus>("/api/feishu", userName, signal);
+/** `module` 为空 = 公用机器人 */
+const robotPath = (key: string, module: string, tail = "") => `/api/feishu/robots/${encodeURIComponent(key)}${tail}${module ? `?module=${encodeURIComponent(module)}` : ""}`;
+export const saveFeishuRobot = async (key: string, module: string, webhook: string, secret: string, userName: string) => { await adminPost(robotPath(key, module), { webhook, secret }, userName); };
+export const deleteFeishuRobot = async (key: string, module: string, userName: string) => { await adminPost(robotPath(key, module, "/delete"), {}, userName); };
+export const setFeishuMirror = async (mirrorAll: boolean, userName: string) => { await adminPost("/api/feishu/mirror", { mirror_all: mirrorAll }, userName); };
+export async function testFeishuRobot(key: string, module: string, userName: string): Promise<{ ok: boolean; detail: string }> {
+  const response = await adminPost(robotPath(key, module, "/test"), {}, userName);
   return response.json();
 }

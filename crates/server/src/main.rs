@@ -248,8 +248,8 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("无法监听 {bind}"))?;
     tracing::info!("平台服务端已启动：http://{bind}");
     state.spawn_housekeeping(Duration::from_secs(30));
-    // 钉钉同步：本机没有配置文件就什么都不发
-    server::dingtalk::spawn(state.clone(), Duration::from_secs(5));
+    // 飞书同步：本机没有配置文件就什么都不发
+    server::feishu::spawn(state.clone(), Duration::from_secs(5));
     axum::serve(listener, if allow_lan { server::app_lan(state) } else { app(state) }).await?;
     Ok(())
 }

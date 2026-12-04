@@ -1,7 +1,7 @@
 import { Alert, Button, Input, InputNumber, Select, Tag } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  answerGroupAction, bindGroupMember, controlGroup, createGroup, evidenceUrl, fetchDingtalk, fetchGroup, fetchGroups, fetchNodeRoles, fetchNodes, fetchRun, fetchServerRoles, postGroupMessage,
+  answerGroupAction, bindGroupMember, controlGroup, createGroup, evidenceUrl, fetchFeishu, fetchGroup, fetchGroups, fetchNodeRoles, fetchNodes, fetchRun, fetchServerRoles, postGroupMessage,
   type GroupAction, type GroupControl, type GroupEvidence, type GroupMember, type GroupMessage, type GroupView,
 } from "./api";
 import IdentityHint from "./IdentityHint";
@@ -98,7 +98,7 @@ export default function GroupChat({ moduleId }: { moduleId?: string }) {
       {view && (
         <>
           <Status view={view} />
-          <Dingtalk />
+          <Feishu />
           {!mine && <Alert type="info" showIcon title={`这个群是 ${view.creator} 建的`} description="你能看，但只有建群人能发言、开停和绑模型（用的是建群人的节点和额度）。" />}
           <Controls view={view} mine={mine} busy={busy} onControl={(c) => act(() => controlGroup(view.id, c, me))} />
           <div className="grp-layout">
@@ -137,15 +137,15 @@ function Status({ view }: { view: GroupView }) {
   );
 }
 
-/** 钉钉同步状态：没配置就不占地方；读不到也不打扰 */
-function Dingtalk() {
-  const { data } = usePolling(fetchDingtalk, 15000);
+/** 飞书同步状态：没配置就不占地方；读不到也不打扰 */
+function Feishu() {
+  const { data } = usePolling(fetchFeishu, 15000);
   if (!data) return null;
-  if (data.problem) return <Alert type="warning" showIcon title="钉钉同步没开起来" description={data.problem} />;
+  if (data.problem) return <Alert type="warning" showIcon title="飞书同步没开起来" description={data.problem} />;
   if (!data.configured) return null;
   return (
     <div className="grp-muted grp-wrap">
-      钉钉同步已开（{data.mirror_all ? "全部发言" : "只发要你处理的事和汇报"}）{data.recent_error ? `；最近一次失败：${data.recent_error}` : ""}
+      飞书同步已开（{data.mirror_all ? "全部发言" : "只发要你处理的事和汇报"}）{data.recent_error ? `；最近一次失败：${data.recent_error}` : ""}
     </div>
   );
 }

@@ -138,7 +138,7 @@ export default function ConfigsPage() {
     {
       title: "操作",
       width: 150,
-      render: (_: unknown, row) => row.code === "dingtalk" ? <a href="#/configs/dingtalk">进入配置</a> : (
+      render: (_: unknown, row) => row.code === "feishu" ? <a href="#/configs/feishu">进入配置</a> : (
         <Tooltip title={canWrite ? undefined : NEED_ADMIN_HINT}>
           <span>
             <Button type="link" size="small" disabled={!canWrite} onClick={() => setDrawer({ open: true, editing: row })}>修改</Button>

@@ -7,7 +7,7 @@ pub mod accounts;
 mod admin;
 mod api;
 pub mod cases;
-pub mod dingtalk;
+pub mod feishu;
 pub mod groups;
 mod configs;
 mod evidence_sign;
@@ -100,8 +100,8 @@ struct Inner {
     group_turns: groups::engine::Turns,
     /// OpenAI 接口地址和 Key 文件位置（不含 Key 本身）
     openai: std::sync::RwLock<openai::OpenAiSettings>,
-    /// 钉钉配置文件位置（不含内容）
-    dingtalk_file: std::sync::RwLock<std::path::PathBuf>,
+    /// 飞书配置文件位置（不含内容）
+    feishu_file: std::sync::RwLock<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -167,7 +167,7 @@ impl AppState {
             admin_asks: Default::default(),
             group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
-            dingtalk_file: std::sync::RwLock::new(dingtalk::config_file()),
+            feishu_file: std::sync::RwLock::new(feishu::config_file()),
         })))
     }
 
@@ -175,14 +175,14 @@ impl AppState {
         self.0.openai.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub(crate) fn dingtalk_file(&self) -> std::path::PathBuf {
-        self.0.dingtalk_file.read().unwrap_or_else(|e| e.into_inner()).clone()
+    pub(crate) fn feishu_file(&self) -> std::path::PathBuf {
+        self.0.feishu_file.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 测试里指向临时配置文件，不碰本机真的那份。
     #[cfg(test)]
-    pub(crate) fn set_dingtalk_file(&self, file: std::path::PathBuf) {
-        *self.0.dingtalk_file.write().unwrap_or_else(|e| e.into_inner()) = file;
+    pub(crate) fn set_feishu_file(&self, file: std::path::PathBuf) {
+        *self.0.feishu_file.write().unwrap_or_else(|e| e.into_inner()) = file;
     }
 
     /// 测试里指向假的接口和临时 Key 文件。
@@ -941,7 +941,7 @@ mod credential_auth_tests {
             admin_asks: Default::default(),
             group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
-            dingtalk_file: std::sync::RwLock::new(dingtalk::config_file()),
+            feishu_file: std::sync::RwLock::new(feishu::config_file()),
         }));
         let lease = Uuid::new_v4().to_string();
         for (authorization, status) in [
