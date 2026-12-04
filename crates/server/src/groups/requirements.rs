@@ -120,9 +120,13 @@ pub async fn ensure(conn: &mut PgConnection, doc: Uuid) -> Result<(), sqlx::Erro
     Ok(())
 }
 
-/// 项目最新一版需求文档（没提交过为空），顺手补建条目（老数据）。
-pub async fn latest_doc(pool: &PgPool, project: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
-    let doc: Option<Uuid> = sqlx::query_scalar("select id from project_docs where project_id = $1 order by created_at desc, id limit 1").bind(project).fetch_optional(pool).await?;
+/// 这个群该看的需求文档（没提交过为空），顺手补建条目（老数据）。
+/// 模块群只认本模块最近一次提交用例生成时带的那份，不借别的模块的；总监群（`module` 为空）看项目最新一版。
+pub async fn group_doc(pool: &PgPool, project: Uuid, module: Option<Uuid>) -> Result<Option<Uuid>, sqlx::Error> {
+    let doc: Option<Uuid> = match module {
+        Some(module) => sqlx::query_scalar("select doc_id from casegen_requests where module_id = $1 order by requested_at desc, id limit 1").bind(module).fetch_optional(pool).await?,
+        None => sqlx::query_scalar("select id from project_docs where project_id = $1 order by created_at desc, id limit 1").bind(project).fetch_optional(pool).await?,
+    };
     if let Some(doc) = doc {
         let mut tx = pool.begin().await?;
         ensure(&mut tx, doc).await?;

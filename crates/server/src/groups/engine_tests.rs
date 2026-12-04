@@ -254,12 +254,52 @@ async fn 服务端角色没设上限不调用_如实停住() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 提交一版需求文档，挂在「语聊房」模块名下（和页面发起生成时一样）。
 async fn doc(pool: &PgPool, content: &str) -> Uuid {
     let id: Uuid = sqlx::query_scalar("insert into project_docs (project_id, sha256, content, created_at) select id, md5($1), $1, clock_timestamp() from projects limit 1 returning id").bind(content).fetch_one(pool).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     super::requirements::ensure(&mut tx, id).await.unwrap();
     tx.commit().await.unwrap();
+    submitted(pool, "语聊房", id).await;
     id
+}
+
+async fn submitted(pool: &PgPool, module: &str, doc: Uuid) {
+    let node: Uuid = sqlx::query_scalar("insert into nodes (id, caps, online, last_seen) values (gen_random_uuid(), '{}', false, now()) returning id").fetch_one(pool).await.unwrap();
+    sqlx::query(
+        "insert into casegen_requests (project_id, module_id, doc_id, node_id, requested_by, ui_links, status)
+         select m.project_id, m.id, $2, $3, (select id from users order by created_at limit 1), '[]', 'finished' from modules m where m.name = $1",
+    )
+    .bind(module)
+    .bind(doc)
+    .bind(node)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn 模块群只看本模块提交过的需求文档_不借别的模块的() {
+    let w = world().await;
+    let pool = w.state.pool();
+    let (n, mut rx) = node(&w).await;
+    sqlx::query("insert into modules (project_id, name) select project_id, '签到' from groups where id = $1").bind(w.group).execute(pool).await.unwrap();
+    let other: Uuid = sqlx::query_scalar("insert into project_docs (project_id, sha256, content) select project_id, 'x', $2 from groups where id = $1 returning id").bind(w.group).bind("## 签到规则\n每天一次").fetch_one(pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    super::requirements::ensure(&mut tx, other).await.unwrap();
+    tx.commit().await.unwrap();
+    submitted(pool, "签到", other).await;
+
+    let t = ask(&w, &mut rx, w.lead, "看需求").await;
+    assert!(t.packet.contains("本模块没有需求文档") && !t.packet.contains("签到规则"), "{}", t.packet);
+    engine::on_node_done(&w.state, n, reply(&t, "查一下", &[], vec![("read_req", json!({"codes": ["REQ-01"]}))])).await.unwrap();
+    let accepted: i64 = sqlx::query_scalar("select count(*) from group_actions where kind = 'read_req' and status = 'pending'").fetch_one(pool).await.unwrap();
+    assert_eq!(accepted, 0, "别的模块的编号读不到");
+
+    // 本模块提交过之后只看自己的，哪怕别的模块的文档更新
+    let own = doc(pool, "## 开房条件\n要等级").await;
+    sqlx::query("update project_docs set created_at = clock_timestamp() + interval '1 hour' where id = $1").bind(other).execute(pool).await.unwrap();
+    assert_eq!(super::requirements::group_doc(pool, sqlx::query_scalar("select project_id from groups where id = $1").bind(w.group).fetch_one(pool).await.unwrap(), sqlx::query_scalar("select module_id from groups where id = $1").bind(w.group).fetch_one(pool).await.unwrap()).await.unwrap(), Some(own));
 }
 
 async fn codes(pool: &PgPool, doc: Uuid) -> Vec<(String, String)> {
@@ -594,7 +634,7 @@ async fn 生成没做完整就停住告诉主席_一般事项由接活的人交�
     assert_eq!(tasks_of(pool, w.group).await[0].2, "failed");
     let (status, reason, _) = group_row(pool, w.group).await;
     assert!(status == "paused" && reason.contains("额度用完"), "{reason}");
-    let requests: i64 = sqlx::query_scalar("select count(*) from casegen_requests").fetch_one(pool).await.unwrap();
+    let requests: i64 = sqlx::query_scalar("select count(*) from casegen_requests where focus <> ''").fetch_one(pool).await.unwrap();
     assert_eq!(requests, 1, "不自动重试");
 
     engine::node_gone(&w.state, n).await.unwrap();

@@ -104,10 +104,11 @@ pub fn trim_recent(lines: Vec<GroupLine>, budget: usize) -> Vec<GroupLine> {
     kept
 }
 
-async fn req_index(pool: &PgPool, doc: Option<Uuid>) -> Result<String, sqlx::Error> {
+async fn req_index(pool: &PgPool, doc: Option<Uuid>, module: bool) -> Result<String, sqlx::Error> {
     let items = sqlx::query("select code, title from requirement_items where doc_id = $1 order by seq").bind(doc).fetch_all(pool).await?;
     if items.is_empty() {
-        return Ok("【需求条目】\n（还没有提交需求文档）\n\n".into());
+        let why = if module { "（本模块没有需求文档。不要拿别的模块的资料代替，群里以前引用过的别的模块内容作废；需要的话请主席在本模块提交需求文档）" } else { "（还没有提交需求文档）" };
+        return Ok(format!("【需求条目】\n{why}\n\n"));
     }
     let mut out = String::from("【需求条目（只有标题，正文用 read_req 按编号取）】\n");
     let mut used = 0;
@@ -371,8 +372,9 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
     }
 
     // 5. 需求条目索引（只有编号和标题）
-    let doc = requirements::latest_doc(pool, g.get("project_id")).await?;
-    text.push_str(&req_index(pool, doc).await?);
+    let module: Option<Uuid> = g.get("module_id");
+    let doc = requirements::group_doc(pool, g.get("project_id"), module).await?;
+    text.push_str(&req_index(pool, doc, module.is_some()).await?);
 
     // 6. 上一轮要查的内容
     text.push_str(&lookups(pool, group, member.id, doc, &name_of).await?);

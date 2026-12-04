@@ -334,8 +334,8 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         mentions.extend(find_members(&members, name).into_iter().filter(|id| *id != me.id));
     }
 
-    let project: Uuid = sqlx::query_scalar("select project_id from groups where id = $1").bind(group).fetch_one(pool).await?;
-    let doc = requirements::latest_doc(pool, project).await?;
+    let (project, module): (Uuid, Option<Uuid>) = sqlx::query_as("select project_id, module_id from groups where id = $1").bind(group).fetch_one(pool).await?;
+    let doc = requirements::group_doc(pool, project, module).await?;
 
     // 走查要看节点在不在线，得在开事务之前查
     let host = if done.actions.iter().any(|a| a.kind == "request_walkthrough") {
@@ -642,7 +642,7 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
             let codes: Vec<String> = action.args.get("codes").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
             let known: i64 = sqlx::query_scalar("select count(*) from requirement_items where doc_id = $1 and code = any($2)").bind(turn.doc).bind(&codes).fetch_one(conn).await?;
             if known == 0 && arg(action, "query").is_empty() {
-                return Ok(Err("读需求：给的编号在最新需求文档里都不存在".into()));
+                return Ok(Err("读需求：给的编号在本群能看的需求文档里都不存在".into()));
             }
         }
         "search_chat" => applied.status = "pending",

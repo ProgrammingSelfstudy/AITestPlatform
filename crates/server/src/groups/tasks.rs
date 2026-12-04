@@ -138,7 +138,7 @@ async fn start(app: &AppState, group: Uuid) -> Result<Option<String>, sqlx::Erro
         return Ok(Some(if budget == 0 { "有出用例的任务在等，但还没给出用例次数预算".into() } else { format!("出用例次数到上限（{used}/{budget}），需要主席决定是否追加") }));
     }
     let Some(writer) = writer else { return Ok(Some("建群人没有在线且「测试用例」角色检测通过的节点，出不了用例".into())) };
-    let Some(doc) = requirements::latest_doc(pool, project).await? else { return Ok(Some("缺需求文档：请先给这个项目提交需求文档，再继续".into())) };
+    let Some(doc) = requirements::group_doc(pool, project, Some(module)).await? else { return Ok(Some("本模块没有需求文档：请先在这个模块提交需求文档（生成用例时带上），再继续".into())) };
     let shots = sqlx::query("select count(*) as n, coalesce(sum(octet_length(bytes)), 0)::bigint as total from module_screenshots where module_id = $1").bind(module).fetch_one(&mut *tx).await?;
     let (n, total): (i64, i64) = (shots.get("n"), shots.get("total"));
     if n == 0 {
@@ -147,7 +147,7 @@ async fn start(app: &AppState, group: Uuid) -> Result<Option<String>, sqlx::Erro
     if n as usize > MAX_SHOTS || total as usize > MAX_TOTAL_SHOT_BYTES {
         return Ok(Some(format!("模块截图太多（{n} 张，{} MB），超过一次生成的上限，请删掉不用的再继续", total / 1024 / 1024)));
     }
-    let focus = focus(&mut tx, group, task.get("title"), task.get("req_codes")).await?;
+    let focus = focus(&mut tx, group, doc, task.get("title"), task.get("req_codes")).await?;
     let inserted: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
         "insert into casegen_requests (project_id, module_id, doc_id, node_id, requested_by, ui_links, writer_role, reviewer_role, focus)
          values ($1,$2,$3,$4,$5,'[]',$6,$7,$8) returning id",
@@ -181,17 +181,14 @@ async fn start(app: &AppState, group: Uuid) -> Result<Option<String>, sqlx::Erro
 }
 
 /// 交给生成端的范围说明：分工内容、对应需求条目、档案里没有争议的事实。
-async fn focus(conn: &mut PgConnection, group: Uuid, title: String, codes: Vec<String>) -> Result<String, sqlx::Error> {
+async fn focus(conn: &mut PgConnection, group: Uuid, doc: Uuid, title: String, codes: Vec<String>) -> Result<String, sqlx::Error> {
     let mut text = format!("分工范围：{title}\n");
     if !codes.is_empty() {
-        let items: Vec<(String, String)> = sqlx::query_as(
-            "select distinct on (i.code) i.code, i.title from requirement_items i join groups g on g.project_id = i.project_id join project_docs d on d.id = i.doc_id
-             where g.id = $1 and i.code = any($2) order by i.code, d.created_at desc",
-        )
-        .bind(group)
-        .bind(&codes)
-        .fetch_all(&mut *conn)
-        .await?;
+        let items: Vec<(String, String)> = sqlx::query_as("select code, title from requirement_items where doc_id = $1 and code = any($2) order by code")
+            .bind(doc)
+            .bind(&codes)
+            .fetch_all(&mut *conn)
+            .await?;
         let list: Vec<String> = items.iter().map(|(c, t)| format!("{c} {t}")).collect();
         text.push_str(&format!("对应的需求条目：{}\n", list.join("；")));
     }
