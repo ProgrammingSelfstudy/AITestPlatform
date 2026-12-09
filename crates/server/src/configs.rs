@@ -135,9 +135,8 @@ pub(crate) async fn api_list_types(State(state): State<ApiState>, headers: Heade
         .await
         .map_err(|e| internal("查询配置类型失败", e))?;
     let mut rows: Vec<ConfigType> = rows.iter().map(type_from_row).collect();
-    // 飞书机器人不进库，「配置项数」按本机配置文件里配了几个机器人算
-    if let Some(row) = rows.iter_mut().find(|r| r.code == FEISHU) {
-        row.item_count = crate::feishu::robot_count(&state.app.feishu_file());
+    if let Some(row) = rows.iter_mut().find(|r| r.code == PROJECTS) {
+        row.item_count = sqlx::query_scalar("select count(*) from projects").fetch_one(pool).await.map_err(|e| internal("查询项目失败", e))?;
     }
     if let Some(row) = rows.iter_mut().find(|r| r.code == OPENAI) {
         row.item_count = sqlx::query_scalar("select count(*) from server_roles where deleted_at is null").fetch_one(pool).await.map_err(|e| internal("查询服务端角色失败", e))?;
@@ -749,7 +748,7 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
         ("group_roster", code) => return check_roster(code, value),
-        (code @ (FEISHU | ROLES | OPENAI), _) => return builtin_entry(code),
+        (code @ (ROLES | OPENAI | PROJECTS), _) => return builtin_entry(code),
         _ => return Ok(()),
     };
     match value.trim().parse::<u32>() {
@@ -759,15 +758,15 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
 }
 
 /// 内置入口：只是进单独设置页的链接，不能改、不能删，也没有配置项。
-const FEISHU: &str = "feishu";
 const ROLES: &str = "roles";
 const OPENAI: &str = "openai";
+const PROJECTS: &str = "projects";
 
 fn builtin_entry(code: &str) -> Result<(), ApiError> {
     let name = match code {
-        FEISHU => "飞书推送",
         ROLES => "角色与模型",
         OPENAI => "OpenAI 服务端角色",
+        PROJECTS => "项目",
         _ => return Ok(()),
     };
     Err((StatusCode::CONFLICT, format!("「{name}」是内置入口，点编码进去配置")))
@@ -776,7 +775,7 @@ fn builtin_entry(code: &str) -> Result<(), ApiError> {
 /// 群编制模板：编码是岗位（同岗位第二个加 `_数字`），值是职责。
 fn check_roster(code: &str, duty: &str) -> Result<(), ApiError> {
     if crate::groups::roster_post(code).is_none() {
-        return Err(bad("群编制模板的编码要是岗位：director、lead、login_tester、biz_tester、reviewer（同岗位第二个写成 biz_tester_2）"));
+        return Err(bad("群编制模板的编码要是岗位：lead、login_tester、biz_tester、reviewer、analyst（同岗位第二个写成 biz_tester_2）"));
     }
     if duty.trim().is_empty() || duty.chars().count() > 2000 {
         return Err(bad("群编制模板的值是这个成员的职责，不能为空，也不超过 2000 个字"));

@@ -8,6 +8,7 @@
 //! - content-desc 里的换行统一当作 " / " 比较。
 
 pub mod api;
+pub mod ios_sim;
 
 use std::process::Stdio;
 use std::time::Duration;

@@ -28,7 +28,7 @@ const deviceColumns: ColumnsType<Device> = [
     render: (v: string | null | undefined, d) => (
       <span className="device-model-cell">
         <span className="device-model-name">{v ?? "—"}</span>
-        <span className="device-model-sub mono">{d.os_version ? `Android ${d.os_version}` : "—"}</span>
+        <span className="device-model-sub mono">{d.os_version ? `${d.platform?.toLowerCase() === "ios" ? "iOS" : "Android"} ${d.os_version}` : "—"}</span>
       </span>
     ),
   },

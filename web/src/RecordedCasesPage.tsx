@@ -1,18 +1,17 @@
 import { Alert, Button, Empty, Input, Modal, Popconfirm, Radio, Select, Space, Table, Tag, Typography } from "antd";
+import { currentProject } from "./project";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import IdentityHint from "./IdentityHint";
 import {
   cancelTrial, createTrial, deleteRecordedCase, fetchAccountIdentities, fetchNodes, fetchRecordedCase, fetchRecordedCases, fetchTrialAccounts,
   fetchRecordedVersions, restoreRecordedVersion, saveRecordedCase, setRecordedStartState,
 } from "./api";
 import { appendAssertion, appendExpected } from "./recorderLogic";
 import type { AccountIdentityOption, NodeView, RecordedCase, RecordedVersion, StartState, TrialAccount, TrialRun, TrialStatus } from "./api";
-import { forgetUserName, readUserName, rememberUserName, userNameExpiry } from "./identity";
+import { readUserName } from "./identity";
 import { usePolling } from "./usePolling";
 import { useGuardedWrite } from "./useGuardedWrite";
 import "./recorder.css";
 
-const PROJECT = "hafa";
 
 export const START_LABEL: Record<StartState, string> = { logged_in: "已登录（setup 先用试跑账号登录）", logged_out: "未登录（setup 先退出到欢迎页）", any: "不处理登录（从手机当前状态开始）" };
 const START_SHORT: Record<StartState, string> = { logged_in: "已登录", logged_out: "未登录", any: "不处理" };
@@ -32,27 +31,17 @@ function accountText(t: TrialRun): string {
 }
 
 export default function RecordedCasesPage() {
-  const [userName, setUserName] = useState(readUserName);
-  const [expiresAt, setExpiresAt] = useState(() => userNameExpiry());
-  const load = useCallback((signal: AbortSignal) => fetchRecordedCases(PROJECT, signal), []);
+  const [userName] = useState(readUserName);
+  const load = useCallback((signal: AbortSignal) => fetchRecordedCases(currentProject(), signal), []);
   const { data: cases, error: loadError, reload } = usePolling(load, 3000);
   const [viewing, setViewing] = useState<string | null>(null);
   const [trialFor, setTrialFor] = useState<RecordedCase | null>(null);
   const write = useGuardedWrite(userName);
 
-  function changeName(value: string) {
-    setUserName(value);
-    if (rememberUserName(value)) setExpiresAt(userNameExpiry());
-  }
-
   return (
     <div className="recorder-page">
       <h1 className="page-title">录制用例</h1>
       <p className="page-subtitle">在「录制测试」里录好并保存到平台的用例。可以指定自己节点上的手机、选账号试跑；账号密码只在执行节点运行时注入，页面只看到昵称。</p>
-      <Space style={{ marginBottom: 12 }} wrap>
-        <Input aria-label="我是谁" style={{ width: 260 }} maxLength={40} placeholder="我是谁（登录账号名）" value={userName} onChange={(e) => changeName(e.target.value)} />
-        <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={write.error} onForget={() => { forgetUserName(); setUserName(""); setExpiresAt(null); }} onLogin={() => write.setError(null)} />
-      </Space>
       {loadError && <Alert type="error" showIcon message={loadError} style={{ marginBottom: 12 }} />}
       {write.error && <Alert type="error" showIcon closable onClose={() => write.setError(null)} message={write.error} style={{ marginBottom: 12 }} />}
       <Table<RecordedCase>
@@ -104,7 +93,7 @@ function CaseDetail({ id, userName, onClose, onTrial }: { id: string; userName: 
   function saveScript(script: string, expected: RecordedCase["expected"], what: string) {
     if (!c) return;
     write.run(async (token) => {
-      const r = await saveRecordedCase(PROJECT, { code: c.code, title: c.title, preconditions: c.preconditions, steps: c.steps, expected, script, start_state: c.start_state, overwrite: true }, token, userName);
+      const r = await saveRecordedCase(currentProject(), { code: c.code, title: c.title, preconditions: c.preconditions, steps: c.steps, expected, script, start_state: c.start_state, overwrite: true }, token, userName);
       setSaved(`${what}，已存为版本 ${r.version}`);
       setEditing(null);
       setAssertText("");
@@ -248,7 +237,7 @@ function TrialDialog({ recorded, userName, onClose, onCreated }: { recorded: Rec
 
   useEffect(() => {
     const ac = new AbortController();
-    Promise.all([fetchNodes(ac.signal), fetchAccountIdentities(userName, ac.signal), fetchTrialAccounts(PROJECT, ac.signal)])
+    Promise.all([fetchNodes(ac.signal), fetchAccountIdentities(userName, ac.signal), fetchTrialAccounts(currentProject(), ac.signal)])
       .then(([n, ids, accs]) => {
         setNodes(n);
         setIdentities(ids.options);

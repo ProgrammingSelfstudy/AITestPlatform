@@ -198,14 +198,20 @@ def go_home() -> None:
     step("回到首页", has("Message / Message") or has("Welcome to Hafa"))
 
 
+def tab(name: str) -> str:
+    """底部标签的无障碍文字：App 里是「Mine / Mine」，网页（Flutter Web）里是「Mine Mine」。"""
+    return f"{name} {name}" if ui.APP_URL else f"{name} / {name}"
+
+
 def logout() -> None:
+    """退出登录：Mine → Settings → Log out → Confirm，回到欢迎页。App 和网页共用这一份。"""
     # 不能把「Wallet」当 Mine 页的标志：Wallet 页（充值页）本身就有这个词，会误判。
     # 点偏了、或误进了别的页，就返回重来；设备命令失败重试不超过 3 次（规则 7）。
     for attempt in range(3):
         if has("Top-Up") or has("Gold Coin Balance"):   # 误停在 Wallet 页：先退出来
             dev.back()
             time.sleep(1.5)
-        tap_text("Mine / Mine", exact=True, wait=2)
+        tap_text(tab("Mine"), exact=True, wait=2)
         if not wait_for_any(MINE_PAGE_MARKERS, 8):
             continue
         # Settings 节点是整行宽，齿轮在最右侧。Mine 页上下布局因账号不同会偏移，不能用写死的坐标
@@ -219,15 +225,17 @@ def logout() -> None:
         if row is None:
             continue         # 滑到顶也没有 Settings：不盲点写死的坐标（会点到别的页面），重来或最终报失败
         left, top, right, bottom = row.bounds
-        # 整行能点但只有齿轮小图标响应：图标中心在行最右侧往里 48px（OPPO、Infinix 实测）
-        tap_xy(right - 48, (top + bottom) // 2, 2)
+        # 整行能点但只有齿轮小图标响应：图标中心在行最右侧往里 48px（OPPO、Infinix 实测）；
+        # iOS 模拟器网页按截图像素算，往里 60px（iPhone 16 Pro 实测）
+        tap_xy(right - (60 if ui.APP_URL else 48), (top + bottom) // 2, 2)
         if wait_for("Log out", 5):
             break
         dev.back()   # 没进设置页：退回再试
         time.sleep(1.5)
     step("进入 Settings", has("Log out"))
     tap_text("Log out", wait=1.5)
-    step("出现退出确认", wait_for("log out of this account"))
+    # 网页的确认框只露出 Cancel / Confirm 两个按钮，没有提示文字
+    step("出现退出确认", wait_for("Confirm" if ui.APP_URL else "log out of this account"))
     tap_text("Confirm", exact=True, wait=4)
     step("已退出，回到登录页", wait_for("Welcome to Hafa"))
 
@@ -506,6 +514,26 @@ def main(argv: list[str] | None = None) -> int:
             emit("error", msg="stdin 里的凭证不是合法 JSON", code="usage")
             return EXIT_USAGE
     try:
+        if ui.APP_URL:
+            # 网页用例：打开链接、清登录状态、切测试环境；给了账号（起始状态是已登录）就用公共登录流程登录好
+            from . import web_setup
+
+            if args.teardown:
+                web_setup.teardown(step)
+                emit("done", phase="teardown")
+                return 0
+            web_setup.setup(step)
+            if args.logout or args.skip_login:
+                emit("done", phase="setup", case=args.case, web=True, logged_out=True)
+                return 0
+            if not args.account_id:
+                emit("error", msg="需要 --account-id（或 --skip-login / --logout）", code="usage")
+                return EXIT_USAGE
+            # 先用脚本库里已获准的公共登录脚本；还没有就用手写的登录流程兜底
+            if not web_setup.run_shared("login", step, _creds(), args.account_id):
+                web_setup.login(step, _creds())
+            emit("done", phase="setup", case=args.case, web=True, logged_out=False)
+            return 0
         ensure_awake()
         if args.teardown:
             if args.generic:

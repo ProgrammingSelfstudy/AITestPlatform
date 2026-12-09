@@ -71,7 +71,7 @@ test("UI 图：没填名字不发请求并提示", async () => {
   render(<ModuleShots moduleId={MOD} userName="" />);
   expect(await screen.findByText(/还没有 UI 图/)).toBeInTheDocument();
   await user.upload(screen.getByLabelText("选择 UI 图"), new File([new Uint8Array([137, 80, 78, 71])], "a.png", { type: "image/png" }));
-  expect(await screen.findByText("请先填「我是谁」")).toBeInTheDocument();
+  expect(await screen.findByText("请先在右上角登录")).toBeInTheDocument();
   expect(posts()).toHaveLength(0);
 });
 
@@ -157,7 +157,7 @@ test("测试用例：支持在线新增、编辑和删除（有历史执行返�
   await user.click(createDialog.getByRole("button", { name: /保存用例/ }));
   expect(await screen.findByText(/已新增用例 PROF-01/)).toBeInTheDocument();
   const createdBody = JSON.parse(String(posts()[0][1]?.body));
-  expect(createdBody).toMatchObject({ code: "PROF-01", title: "修改昵称", targets: ["android_app"], web_entry: null, steps: ["进入编辑页", "输入昵称"], expected: ["提示保存成功"] });
+  expect(createdBody).toMatchObject({ code: "PROF-01", title: "修改昵称", targets: ["android_app"], web_entry: null, start_state: null, steps: ["进入编辑页", "输入昵称"], expected: ["提示保存成功"] });
 
   // 2. 编辑已有用例（编号只读）
   await user.click(screen.getByRole("button", { name: /编\s*辑/ }));
@@ -165,8 +165,13 @@ test("测试用例：支持在线新增、编辑和删除（有历史执行返�
   expect(editDialog.getByLabelText("用例编号")).toBeDisabled();
   await user.clear(editDialog.getByLabelText("用例标题"));
   await user.type(editDialog.getByLabelText("用例标题"), "修改后的标题");
+  // 标成登录类用例：从未登录开始
+  await user.click(editDialog.getByRole("checkbox", { name: /登录类用例/ }));
+  expect(editDialog.getByRole("combobox", { name: "公共流程" })).toBeInTheDocument();
+  expect(editDialog.getByText(/从未登录的登录页开始，前置准备不登录/)).toBeInTheDocument();
   await user.click(editDialog.getByRole("button", { name: /保存修改/ }));
   expect(await screen.findByText(/已更新用例 T-1（版本 v2）/)).toBeInTheDocument();
+  expect(JSON.parse(String(posts()[1][1]?.body))).toMatchObject({ title: "修改后的标题", start_state: "logged_out", shared_flow: null });
 
   // 3. 删除已有用例 → 后端返回 archived=true 时展示归档提示
   await user.click(screen.getByRole("button", { name: /删\s*除/ }));

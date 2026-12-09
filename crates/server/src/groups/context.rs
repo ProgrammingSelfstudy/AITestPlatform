@@ -7,7 +7,7 @@ use protocol::GroupLine;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use super::{LOOKUPS, allowed_actions, post_label, reporting, requirements, stage_label, tasks};
+use super::{LOOKUPS, allowed_actions, post_label, requirements, stage_label, tasks};
 
 /// 最近消息条数上限
 pub const RECENT_N: i64 = 20;
@@ -104,29 +104,78 @@ pub fn trim_recent(lines: Vec<GroupLine>, budget: usize) -> Vec<GroupLine> {
     kept
 }
 
-async fn req_index(pool: &PgPool, doc: Option<Uuid>, module: bool) -> Result<String, sqlx::Error> {
-    let items = sqlx::query("select code, title from requirement_items where doc_id = $1 order by seq").bind(doc).fetch_all(pool).await?;
-    if items.is_empty() {
-        let why = if module { "（本模块没有需求文档。不要拿别的模块的资料代替，群里以前引用过的别的模块内容作废；需要的话请主席在本模块提交需求文档）" } else { "（还没有提交需求文档）" };
-        return Ok(format!("【需求条目】\n{why}\n\n"));
+async fn req_index(pool: &PgPool, docs: &[Uuid]) -> Result<String, sqlx::Error> {
+    let Some(&doc) = docs.first() else {
+        return Ok("【需求条目】\n（本模块没有需求文档。不要拿别的模块的资料代替，群里以前引用过的别的模块内容作废；需要的话请主席在本模块提交需求文档）\n\n".into());
+    };
+    let (_, title, summary, _) = requirements::doc_brief(pool, doc).await?;
+    let mut out = format!("【需求文档】《{title}》\n");
+    if !summary.is_empty() {
+        out.push_str(&format!("摘要：{summary}\n"));
     }
+    out.push_str(&item_index(pool, doc, REQ_INDEX_CHARS, "用 read_req 的 query 按关键词找").await?);
+    out.push('\n');
+    Ok(out)
+}
+
+/// 一份文档的条目目录（编号 标题），超过 `max` 字截断。
+async fn item_index(pool: &PgPool, doc: Uuid, max: usize, more: &str) -> Result<String, sqlx::Error> {
+    let items = sqlx::query("select code, title from requirement_items where doc_id = $1 order by seq").bind(doc).fetch_all(pool).await?;
     let mut out = String::from("【需求条目（只有标题，正文用 read_req 按编号取）】\n");
     let mut used = 0;
     for (i, r) in items.iter().enumerate() {
         let line = format!("{} {}\n", r.get::<String, _>("code"), r.get::<String, _>("title"));
         used += line.chars().count();
-        if used > REQ_INDEX_CHARS {
-            out.push_str(&format!("…还有 {} 条没列出，用 read_req 的 query 按关键词找\n", items.len() - i));
+        if used > max {
+            out.push_str(&format!("…还有 {} 条没列出，{more}\n", items.len() - i));
             break;
         }
         out.push_str(&line);
     }
-    out.push('\n');
     Ok(out)
 }
 
+/// 用例搜索最多列几条
+const CASE_HITS: i64 = 15;
+
+/// 在全项目没归档的用例里按关键词找（空格分开的词都要出现在标题、前置条件、步骤、账号类型或模块名里），按出现次数排。
+pub async fn search_cases(pool: &PgPool, group: Uuid, query: &str) -> Result<Vec<String>, sqlx::Error> {
+    let words: Vec<String> = query.split_whitespace().take(5).map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows = sqlx::query(
+        "select c.code, c.title, c.preconditions, c.account_identity, c.review_status, m.name as module
+         from test_cases c join groups g on g.project_id = c.project_id left join modules m on m.id = c.module_id
+         cross join lateral (select lower(c.title || ' ' || c.preconditions::text || ' ' || c.steps::text || ' ' || coalesce(c.account_identity, '') || ' ' || coalesce(m.name, '')) as hay) h
+         where g.id = $1 and c.status <> 'archived' and (select bool_and(strpos(h.hay, w) > 0) from unnest($2::text[]) w)
+         order by (select sum(strpos(lower(c.title), w)) from unnest($2::text[]) w) desc, c.code
+         limit $3",
+    )
+    .bind(group)
+    .bind(&words)
+    .bind(CASE_HITS)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|c| {
+            let pre: Vec<String> = c.get::<serde_json::Value, _>("preconditions").as_array().map(|a| a.iter().filter_map(|x| x.as_str().or_else(|| x.get("text").and_then(|t| t.as_str())).map(String::from)).collect()).unwrap_or_default();
+            let identity = c.get::<Option<String>, _>("account_identity").map(|i| format!("；账号类型 {i}")).unwrap_or_default();
+            format!(
+                "{} [{}] {}（{}{identity}）前置：{}",
+                c.get::<String, _>("code"),
+                c.get::<Option<String>, _>("module").unwrap_or_else(|| "未归模块".into()),
+                c.get::<String, _>("title"),
+                c.get::<String, _>("review_status"),
+                if pre.is_empty() { "无".into() } else { clip(&pre.join("；"), 120) }
+            )
+        })
+        .collect())
+}
+
 /// 这个成员上一轮申请要查的东西，查出来放进包里。总字数固定，平分给每一项。
-async fn lookups(pool: &PgPool, group: Uuid, member: Uuid, doc: Option<Uuid>, name_of: &impl Fn(Uuid) -> Option<String>) -> Result<String, sqlx::Error> {
+async fn lookups(pool: &PgPool, group: Uuid, member: Uuid, docs: &[Uuid], name_of: &impl Fn(Uuid) -> Option<String>) -> Result<String, sqlx::Error> {
     let asked = sqlx::query("select kind, args from group_actions where group_id = $1 and member_id = $2 and kind = any($3) and status = 'pending' order by created_at, id")
         .bind(group)
         .bind(member)
@@ -140,13 +189,31 @@ async fn lookups(pool: &PgPool, group: Uuid, member: Uuid, doc: Option<Uuid>, na
         let str_of = |key: &str| args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
         if r.get::<String, _>("kind") == "read_req" {
             let codes: Vec<String> = args.get("codes").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
-            for item in sqlx::query("select code, title, body from requirement_items where doc_id = $1 and code = any($2) order by seq").bind(doc).bind(&codes).fetch_all(pool).await? {
+            for item in sqlx::query("select code, title, body from requirement_items where doc_id = any($1) and code = any($2) order by code").bind(docs).bind(&codes).fetch_all(pool).await? {
                 found.push((format!("{} {}", item.get::<String, _>("code"), item.get::<String, _>("title")), item.get("body")));
             }
+            if let Some(module) = str_of("doc") {
+                let body = match requirements::doc_by_module(pool, docs, module).await? {
+                    Some(doc) => {
+                        let (_, title, summary, _) = requirements::doc_brief(pool, doc).await?;
+                        let summary = if summary.is_empty() { "（还没有摘要）".into() } else { summary };
+                        format!("《{title}》\n摘要：{summary}\n{}", item_index(pool, doc, LOOKUP_CHARS / 2, "用 query 按关键词找").await?)
+                    }
+                    None => "（本群能看的需求里没有这个模块）".into(),
+                };
+                found.push((format!("模块「{module}」的需求"), body));
+            }
             if let Some(query) = str_of("query") {
-                let hits = sqlx::query("select code, title from requirement_items where doc_id = $1 and strpos(lower(title || ' ' || body), lower($2)) > 0 order by seq limit 30").bind(doc).bind(query).fetch_all(pool).await?;
-                let list: Vec<String> = hits.iter().map(|h| format!("{} {}", h.get::<String, _>("code"), h.get::<String, _>("title"))).collect();
-                found.push((format!("需求里含「{query}」的条目"), if list.is_empty() { "（没有）".into() } else { list.join("\n") }));
+                let mut list: Vec<String> = vec![];
+                if docs.len() > 1 {
+                    for (module, title) in requirements::search_docs(pool, docs, query).await? {
+                        list.push(format!("文档 {module}：《{title}》"));
+                    }
+                }
+                for (code, module, title) in requirements::search(pool, docs, query).await? {
+                    list.push(if docs.len() > 1 { format!("{code} [{module}] {title}") } else { format!("{code} {title}") });
+                }
+                found.push((format!("需求里含「{query}」的（每个词都要有）"), if list.is_empty() { "（没有，换个说法或少写几个词再试）".into() } else { list.join("\n") }));
             }
         } else if r.get::<String, _>("kind") == "read_case" {
             let codes: Vec<String> = args.get("codes").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
@@ -173,6 +240,10 @@ async fn lookups(pool: &PgPool, group: Uuid, member: Uuid, doc: Option<Uuid>, na
                     numbered(texts("expected"))
                 );
                 found.push((format!("用例 {} {}", c.get::<String, _>("code"), c.get::<String, _>("title")), body));
+            }
+            if let Some(query) = str_of("query") {
+                let hits = search_cases(pool, group, query).await?;
+                found.push((format!("全项目用例里含「{query}」的（每个词都要有）"), if hits.is_empty() { "（没有。平台上没有现成用例能当这个前置步骤，要明确提出来）".into() } else { hits.join("\n") }));
             }
         } else {
             let id = str_of("message_id").and_then(|s| s.parse::<Uuid>().ok());
@@ -237,7 +308,7 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
         text.push_str(&format!("职责：{}\n", member.duty.trim()));
     }
     text.push_str(&format!("上级：{}\n", member.superior_id.and_then(name_of).unwrap_or_else(|| "主席".into())));
-    text.push_str(&format!("群：{}；当前阶段：{}\n", module_name.map(|n| format!("模块「{n}」")).unwrap_or_else(|| "项目总监群".into()), stage_label(&stage)));
+    text.push_str(&format!("群：{}；当前阶段：{}\n", format!("模块「{}」", module_name.unwrap_or_default()), stage_label(&stage)));
     text.push_str(&format!("你能用的动作：{}\n\n", allowed_actions(&member.post).join("、")));
     text.push_str("【成员】\n");
     for m in &all {
@@ -290,23 +361,16 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
         text.push('\n');
     }
 
+    let identities: Vec<String> = sqlx::query_scalar("select distinct unnest(a.identities) from test_accounts a join groups g on g.project_id = a.project_id where g.id = $1 order by 1").bind(group).fetch_all(pool).await?;
+    let identities = if identities.is_empty() { "（没有）".to_string() } else { identities.join("、") };
     if allowed_actions(&member.post).contains(&"request_walkthrough") {
         let w: (i32, i32) = sqlx::query_as("select used_walkthroughs, budget_walkthroughs from groups where id = $1").bind(group).fetch_one(pool).await?;
-        let identities: Vec<String> = sqlx::query_scalar("select distinct unnest(a.identities) from test_accounts a join groups g on g.project_id = a.project_id where g.id = $1 order by 1").bind(group).fetch_all(pool).await?;
-        text.push_str(&format!(
-            "【手机走查】已用 {}/{} 次；账号池里的用户类型：{}\n\n",
-            w.0,
-            w.1,
-            if identities.is_empty() { "（没有）".to_string() } else { identities.join("、") }
-        ));
+        text.push_str(&format!("【手机走查】已用 {}/{} 次；账号池里的用户类型：{identities}\n\n", w.0, w.1));
+    } else {
+        text.push_str(&format!("【账号池里的用户类型】{identities}\n\n"));
     }
 
-    if g.get::<Option<Uuid>, _>("module_id").is_none() {
-        let overview = reporting::overview(&mut *pool.acquire().await?, g.get("project_id")).await?;
-        text.push_str(&format!("【各模块群现状（平台统计）】\n{}\n\n", overview.trim_end()));
-    }
-
-    // 任务单：自己没做完的；组长和总监看全群
+    // 任务单：自己没做完的；组长看全群
     let leads = allowed_actions(&member.post).contains(&"assign");
     let list = sqlx::query("select no, kind, title, status, result, assignee from group_tasks where group_id = $1 and ($2 or (assignee = $3 and status in ('open','running'))) order by no desc limit $4")
         .bind(group)
@@ -372,12 +436,11 @@ pub async fn build(pool: &PgPool, group: Uuid, member: &Member) -> Result<Packet
     }
 
     // 5. 需求条目索引（只有编号和标题）
-    let module: Option<Uuid> = g.get("module_id");
-    let doc = requirements::group_doc(pool, g.get("project_id"), module).await?;
-    text.push_str(&req_index(pool, doc, module.is_some()).await?);
+    let docs = requirements::group_docs(pool, g.get("module_id")).await?;
+    text.push_str(&req_index(pool, &docs).await?);
 
     // 6. 上一轮要查的内容
-    text.push_str(&lookups(pool, group, member.id, doc, &name_of).await?);
+    text.push_str(&lookups(pool, group, member.id, &docs, &name_of).await?);
 
     // 7. 最近 N 条群消息（预算不够先裁这一项）
     let rows = sqlx::query(

@@ -168,21 +168,32 @@ pub(crate) fn chosen_targets(case: &[Target], wanted: &[Target]) -> Vec<Target> 
     if android.is_empty() { case.to_vec() } else { android }
 }
 
+/// 这一端要用哪种设备跑：iOS 两端用节点登记的 iOS 模拟器（`ios`），其余用 Android 设备（`android`）。
+pub(crate) fn device_platform(target: Target) -> &'static str {
+    if target.is_ios() { "ios" } else { "android" }
+}
+
 /// 条件不足就不跑：返回跳过的原因（中文，直接给人看）。
 /// `url` 是这条网页执行实际要打开的地址（只有链接入口才有），`node_platforms` 是这个节点上登记过的设备平台。
 pub(crate) fn skip_reason(target: Target, entry: Option<&str>, url: Option<&str>, needs_account: bool, node_platforms: &[String]) -> Option<String> {
-    if target.is_ios() {
-        return Some("iOS 执行还没接入，已跳过".into());
+    if target == Target::IosApp {
+        return Some("iOS App 还没接入，目前只支持 iOS 网页（在 iOS 模拟器的 Safari 里跑），已跳过".into());
     }
-    if !node_platforms.iter().any(|n| n.eq_ignore_ascii_case("android")) {
-        return Some("这条用例要在 Android 设备上跑，这个节点上还没有登记过这样的设备，已跳过".into());
+    let platform = device_platform(target);
+    if !node_platforms.iter().any(|n| n.eq_ignore_ascii_case(platform)) {
+        return Some(if target.is_ios() {
+            "这条用例要在 iOS 模拟器上跑，这个节点上还没有登记过已启动的模拟器，已跳过".into()
+        } else {
+            "这条用例要在 Android 设备上跑，这个节点上还没有登记过这样的设备，已跳过".into()
+        });
     }
     if target.is_web() && entry == Some(protocol::targets::WEB_URL) {
         if url.is_none() {
             return Some("这条网页用例要打开链接，但项目没配测试链接、发任务时也没填，已跳过".into());
         }
-        if needs_account {
-            return Some("手机浏览器里的网页用例暂不支持需要账号的（浏览器里的登录态没法自动清理），已跳过".into());
+        // iOS 模拟器的 Safari 每条用例前会清掉登录状态，可以用平台账号池里的账号；安卓浏览器还不行
+        if needs_account && !target.is_ios() {
+            return Some("安卓手机浏览器里的网页用例暂不支持需要账号的（浏览器里的登录态没法自动清理），已跳过".into());
         }
     }
     None
@@ -381,7 +392,9 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
         let mut tx = pool.begin().await?;
         let run = sqlx::query(
             "select r.id, r.task_id, r.case_version, r.case_spec, r.seq, t.executor, t.judge, t.extra_judges, r.kind, r.target, r.web_url, t.package_url,
-                    coalesce((select w.self_login from walkthroughs w where w.run_id = r.id), false) as self_login,
+                    -- 走查自己摸登录；登录类用例（起始状态 logged_out）也从未登录开始，账号交给执行员自己输入
+                    coalesce((select w.self_login from walkthroughs w where w.run_id = r.id),
+                             (select c.start_state = 'logged_out' from test_cases c where c.id = r.case_id), false) as self_login,
                     (strpos(r.case_spec::text, '{{account.') > 0 or r.account_identity is not null) as needs_account
              from runs r join tasks t on t.id = r.task_id
              where r.node_id = $1 and r.status = 'queued' and r.seq > $2
@@ -392,6 +405,9 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
         let Some(run) = run else { return Ok(None) };
         let run_id: Uuid = run.get("id");
         let accounts = accounts.filter(|_| run.get("needs_account"));
+        // 只派给这一端对应平台的设备：iOS 端用 iOS 模拟器，其余用 Android 设备
+        let run_target = Target::parse(&run.get::<String, _>("target")).map_or(Target::AndroidApp, |t| t.0);
+        let platform = device_platform(run_target);
         let mut after_serial: Option<String> = None;
         let (device_id, device_serial, lease) = loop {
             // 每次只锁一台设备。借不到账号就回滚到保存点，并发领取可继续使用这台设备。
@@ -400,6 +416,7 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
                 "select d.id, d.serial from devices d join nodes n on n.id = d.node_id
                  where d.node_id = $1 and n.online and d.status = 'idle'
                    and ($2::text is null or d.serial > $2)
+                   and lower(d.platform) = $3
                    and not exists (select 1 from runs x where x.device_id = d.id and x.status in ('assigned','running','judging','node_lost'))
                    and not exists (select 1 from regression_requests q where q.node_id = d.node_id and q.serial = d.serial and q.status = 'running')
                    and not exists (select 1 from trial_runs t where t.node_id = d.node_id and t.serial = d.serial and t.status = 'running')
@@ -407,14 +424,13 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
             )
             .bind(node_id)
             .bind(after_serial.as_deref())
+            .bind(platform)
             .fetch_optional(&mut *attempt)
             .await?;
             let Some((device_id, serial)) = device else {
                 attempt.rollback().await?;
-                if after_serial.is_none() {
-                    return Ok(None);
-                }
-                // 这些设备都借不到账号，跳过这个 run 并继续检查队列。
+                // 这个平台的设备都忙（或都借不到账号）：跳过这个 run，继续看队列里后面的，
+                // 免得排在前面的 iOS 用例挡住空着的 Android 手机（反过来也一样）。
                 after_seq = run.get("seq");
                 tx.rollback().await?;
                 continue 'queued;
@@ -448,7 +464,7 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
         let claimed = Claimed {
             run_id,
             task_id: run.get("task_id"),
-            target: Target::parse(&run.get::<String, _>("target")).map_or(Target::AndroidApp, |t| t.0),
+            target: run_target,
             web_url: run.get("web_url"),
             package_url: run.get("package_url"),
             device_id,

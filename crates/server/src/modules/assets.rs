@@ -703,6 +703,12 @@ pub(crate) struct SingleCaseInput {
     /// 要用哪个用户类型的测试账号（参数配置「用户类型」里的编码）；空 = 不限身份
     #[serde(default)]
     account_identity: Option<String>,
+    /// 起始状态：空 = 按账号要求（要账号就由前置准备登录好）；`logged_out` = 登录类用例，从未登录开始
+    #[serde(default)]
+    start_state: Option<String>,
+    /// 公共流程：`login` / `logout` 表示这条用例的已获准脚本给其他用例的前置准备调用；空 = 普通用例
+    #[serde(default)]
+    shared_flow: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -723,6 +729,35 @@ pub(crate) struct UpdateCaseInput {
     expected: Vec<String>,
     #[serde(default)]
     account_identity: Option<String>,
+    /// 起始状态：空 = 按账号要求（要账号就由前置准备登录好）；`logged_out` = 登录类用例，从未登录开始
+    #[serde(default)]
+    start_state: Option<String>,
+    /// 公共流程：`login` / `logout` 表示这条用例的已获准脚本给其他用例的前置准备调用；空 = 普通用例
+    #[serde(default)]
+    shared_flow: Option<String>,
+}
+
+/// 校验起始状态：空白当作按账号要求，否则只能是 logged_out / logged_in。
+fn checked_start_state(raw: &Option<String>) -> Result<Option<String>, ApiError> {
+    match raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(state @ ("logged_out" | "logged_in")) => Ok(Some(state.to_string())),
+        Some(_) => Err(bad("起始状态只能是 logged_out（登录类用例）或 logged_in")),
+    }
+}
+
+/// 校验公共流程：空白当作普通用例，否则只能是 login / logout。
+fn checked_shared_flow(raw: &Option<String>) -> Result<Option<String>, ApiError> {
+    match raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(flow @ ("login" | "logout")) => Ok(Some(flow.to_string())),
+        Some(_) => Err(bad("公共流程只能是 login（登录）或 logout（退出登录）")),
+    }
+}
+
+/// 同一个项目里每种公共流程只能有一条用例
+fn shared_flow_taken(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.constraint() == Some("test_cases_shared_flow_unique"))
 }
 
 /// 校验账号身份：空白当作不限；非空必须是参数配置「用户类型」里启用的配置项。
@@ -771,10 +806,12 @@ pub(crate) async fn api_create_case(
         return Err((StatusCode::CONFLICT, msg));
     }
     let account_identity = checked_identity(&mut tx, &input.account_identity).await?;
+    let start_state = checked_start_state(&input.start_state)?;
+    let shared_flow = checked_shared_flow(&input.shared_flow)?;
     let expected: Vec<serde_json::Value> = case.expected.iter().enumerate().map(|(i, t)| serde_json::json!({ "idx": i + 1, "text": t })).collect();
     sqlx::query(
-        "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, should_fail, status, module_id, origin, review_status, account_identity, web_entry, web_url)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,'imported','approved',$11,$12,$13)",
+        "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, should_fail, status, module_id, origin, review_status, account_identity, web_entry, web_url, start_state, shared_flow)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,'imported','approved',$11,$12,$13,$14,$15)",
     )
     .bind(project_id)
     .bind(&case.code)
@@ -789,9 +826,11 @@ pub(crate) async fn api_create_case(
     .bind(&account_identity)
     .bind(case.web_entry)
     .bind(&case.web_url)
+    .bind(&start_state)
+    .bind(&shared_flow)
     .execute(&mut *tx)
     .await
-    .map_err(|e| internal("新增用例失败", e))?;
+    .map_err(|e| if shared_flow_taken(&e) { (StatusCode::CONFLICT, "这个项目里已经有一条用例是这种公共流程，先把那条改回普通用例".to_string()) } else { internal("新增用例失败", e) })?;
     tx.commit().await.map_err(|e| internal("新增用例失败", e))?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "code": case.code }))))
 }
@@ -822,14 +861,16 @@ pub(crate) async fn api_update_case(
         return Err((StatusCode::NOT_FOUND, "这个模块里没有这条用例".to_string()));
     };
     let account_identity = checked_identity(&mut tx, &input.account_identity).await?;
+    let start_state = checked_start_state(&input.start_state)?;
+    let shared_flow = checked_shared_flow(&input.shared_flow)?;
     let expected: Vec<serde_json::Value> = case.expected.iter().enumerate().map(|(i, t)| serde_json::json!({ "idx": i + 1, "text": t })).collect();
     let new_version: Option<i32> = sqlx::query_scalar(
         "update test_cases set
-           title = $2, level = $3, platforms = $4, preconditions = $5, steps = $6, expected = $7, should_fail = $8, account_identity = $9, web_entry = $10, web_url = $11,
+           title = $2, level = $3, platforms = $4, preconditions = $5, steps = $6, expected = $7, should_fail = $8, account_identity = $9, web_entry = $10, web_url = $11, start_state = $12, shared_flow = $13,
            version = version + 1, updated_at = now()
          where id = $1
-           and (title, level, platforms, preconditions, steps, expected, should_fail, account_identity, web_entry, web_url)
-               is distinct from ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           and (title, level, platforms, preconditions, steps, expected, should_fail, account_identity, web_entry, web_url, start_state, shared_flow)
+               is distinct from ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          returning version",
     )
     .bind(case_id)
@@ -843,9 +884,11 @@ pub(crate) async fn api_update_case(
     .bind(&account_identity)
     .bind(case.web_entry)
     .bind(&case.web_url)
+    .bind(&start_state)
+    .bind(&shared_flow)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| internal("修改用例失败", e))?;
+    .map_err(|e| if shared_flow_taken(&e) { (StatusCode::CONFLICT, "这个项目里已经有一条用例是这种公共流程，先把那条改回普通用例".to_string()) } else { internal("修改用例失败", e) })?;
     tx.commit().await.map_err(|e| internal("修改用例失败", e))?;
     Ok(Json(serde_json::json!({
         "updated": new_version.is_some(),

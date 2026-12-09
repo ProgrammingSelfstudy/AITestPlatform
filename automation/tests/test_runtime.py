@@ -208,3 +208,33 @@ def test_关闭弹窗按调试面板活动签到顺序且不签到(install):
     assert device.cur == "首页"
     assert not driver.debug_overlay_up() and not driver.dismiss_debug_overlay()
     assert device.taps == [(668, 1005), (360, 1265), sign_in.center]
+
+
+def test_占位符锚点有凭证时换成真实值_没有凭证原样():
+    from hafa_automation import runtime
+
+    runtime.use_credentials({"username": "someone@example.invalid", "password": "pw"})
+    try:
+        assert runtime._resolve_anchor("{{account.username}}") == "someone@example.invalid"
+        assert runtime._resolve_anchor("Email Login") == "Email Login"
+    finally:
+        runtime.use_credentials(None)
+    assert runtime._resolve_anchor("{{account.username}}") == "{{account.username}}"
+
+
+def test_占位符锚点在iOS上按输入框的值找(install):
+    """iOS 填好的邮箱框描述为空、邮箱在 value 里：账号占位符锚点要能按值找到它后面的密码框。"""
+    from hafa_automation import runtime
+
+    email = el("", (100, 200, 300, 260))
+    email.text = "u@example.com"
+    email.class_name = "TextField"
+    password = el("", (100, 300, 300, 360))
+    device = install(ScriptDevice({"页面": [email, password]}, "页面"))
+    runtime.use_credentials({"username": "u@example.com", "password": "pw-123"})
+    try:
+        Ui().type_after("{{account.username}}", "{{account.password}}")
+    finally:
+        runtime.use_credentials(None)
+    assert device.taps == [password.input_point]
+    assert device.typed == ["pw-123"]

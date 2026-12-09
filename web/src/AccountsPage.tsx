@@ -1,4 +1,5 @@
 import { Alert, Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, Tooltip } from "antd";
+import { currentProject } from "./project";
 import type { TableColumnsType } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import { NEED_ADMIN_HINT } from "./ConfigsPage";
@@ -34,7 +35,8 @@ function useAccountData() {
     const controller = new AbortController();
     Promise.all([fetchPoolAccounts(controller.signal), fetchAccountIdentities(userName.trim(), controller.signal), fetchAccountSources(userName.trim(), controller.signal)])
       .then(([accounts, ids, sources]) => {
-        setData({ accounts, identities: ids.options, sources: sources.options, canWrite: ids.canWrite });
+        // 账号池按项目分开：只看当前项目（右上角切换）的账号
+        setData({ accounts: accounts.filter((a) => a.project === currentProject()), identities: ids.options, sources: sources.options, canWrite: ids.canWrite });
         setError(null);
       })
       .catch((e: unknown) => { if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "加载失败"); });
@@ -137,7 +139,7 @@ function IdentityAccounts({ identity, userName, data, error, reload }: PageState
   async function submitAdd() {
     const values = await addForm.validateFields().catch(() => null);
     if (!values) return; // 校验没过，表单里已经标出哪项没填
-    const ok = await run("add", () => createPoolAccount({ username: values.username.trim(), password: values.password.trim(), identities: values.identities ?? [], source: values.source ?? null }, userName));
+    const ok = await run("add", () => createPoolAccount({ username: values.username.trim(), password: values.password.trim(), identities: values.identities ?? [], source: values.source ?? null, project: currentProject() }, userName));
     if (ok) { setAdding(false); addForm.resetFields(); }
   }
 

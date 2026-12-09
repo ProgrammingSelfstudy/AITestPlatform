@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::context::{self, Member};
 use super::scheduler::{self, Decision};
-use super::{LOOKUPS, allowed_actions, post_label, reporting, requirements, stage_label, tasks, walkthrough};
+use super::{LOOKUPS, allowed_actions, post_label, proposals, reporting, requirements, stage_label, tasks, walkthrough};
 use crate::reviews::Redactor;
 use crate::{AppState, openai};
 
@@ -295,29 +295,24 @@ pub(crate) async fn expire_stale(app: &AppState, timeout: Duration) -> Result<()
 async fn close(app: AppState, group: Uuid, pending: Pending, done: GroupTurnDone) -> Result<(), sqlx::Error> {
     let recorded = record(&app, group, &pending, &done).await;
     app.0.group_turns.map().remove(&group);
-    let wake = match recorded {
-        Ok(wake) => wake,
-        Err(e) => {
+    if let Err(e) = recorded {
+        {
             pause(&app, group, "这一轮发言没能存下来").await?;
             return Err(e);
         }
-    };
+    }
     if done.ok {
         tasks::progress(&app).await?;
         advance(app.clone(), group).await?;
-    }
-    // 汇报、上交、裁决带回：别的群也该动了
-    for other in wake {
-        advance(app.clone(), other).await?;
     }
     Ok(())
 }
 
 /// 落库。返回除本群外还要推进的群。
-async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurnDone) -> Result<Vec<Uuid>, sqlx::Error> {
+async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurnDone) -> Result<(), sqlx::Error> {
     let pool = app.pool();
     let members = context::members(pool, group).await?;
-    let Some(me) = members.iter().find(|m| m.id == pending.member) else { return Ok(vec![]) };
+    let Some(me) = members.iter().find(|m| m.id == pending.member) else { return Ok(()) };
     let mut conn = pool.acquire().await?;
     let redactor = Redactor::load(app, &mut conn).await.map_err(|(_, why)| sqlx::Error::Protocol(why.into()))?;
     drop(conn);
@@ -327,7 +322,7 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         let text = format!("{}没有发言成功：{reason}", me.label());
         sqlx::query("insert into group_messages (group_id, author_kind, author_id, text, is_error) values ($1,'ai',$2,$3,true)").bind(group).bind(me.id).bind(&text).execute(pool).await?;
         pause(app, group, &text).await?;
-        return Ok(vec![]);
+        return Ok(());
     }
 
     let mut text = clip(clean_with(&redactor, done.text.trim()).trim(), MAX_TEXT - 2000);
@@ -339,8 +334,8 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         mentions.extend(find_members(&members, name).into_iter().filter(|id| *id != me.id));
     }
 
-    let (project, module): (Uuid, Option<Uuid>) = sqlx::query_as("select project_id, module_id from groups where id = $1").bind(group).fetch_one(pool).await?;
-    let doc = requirements::group_doc(pool, project, module).await?;
+    let module: Uuid = sqlx::query_scalar("select module_id from groups where id = $1").bind(group).fetch_one(pool).await?;
+    let docs = requirements::group_docs(pool, module).await?;
 
     // 走查要看节点在不在线，得在开事务之前查
     let host = if done.actions.iter().any(|a| a.kind == "request_walkthrough") {
@@ -366,12 +361,11 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         .bind(pending.seen)
         .fetch_one(&mut *tx)
         .await?;
-    let turn = Turn { group, message, me, members: &members, doc, host, has_accounts };
+    let turn = Turn { group, message, me, members: &members, docs, host, has_accounts };
     let mut notes = vec![];
     let mut evidence: Vec<Value> = vec![];
     let mut blocking = false;
     let mut stop = None;
-    let mut wake = vec![];
     for (i, action) in done.actions.iter().enumerate() {
         let mut action = action.clone();
         clean_value(&redactor, &mut action.args);
@@ -393,7 +387,6 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
                 evidence.extend(applied.evidence);
                 blocking |= applied.blocking;
                 stop = stop.or(applied.stop);
-                wake.extend(applied.wake);
                 if let Some(args) = applied.args {
                     action.args = args;
                 }
@@ -454,7 +447,7 @@ async fn record(app: &AppState, group: Uuid, pending: &Pending, done: &GroupTurn
         }
     }
     tx.commit().await?;
-    Ok(wake)
+    Ok(())
 }
 
 /// 模型按名字点人：认名字、「名字（岗位）」和岗位名（「主席」= 所有真人主席）。
@@ -472,7 +465,7 @@ struct Turn<'a> {
     me: &'a Member,
     members: &'a [Member],
     /// 项目最新一版需求文档
-    doc: Option<Uuid>,
+    docs: Vec<Uuid>,
     /// 能跑走查的节点；本次没人申请走查时是空的错误
     host: Result<walkthrough::Host, String>,
     has_accounts: bool,
@@ -490,14 +483,13 @@ struct Applied {
     /// 新派的任务
     task: Option<NewTask>,
     /// 另一个要推进的群
-    wake: Option<Uuid>,
     /// 平台改写过的动作参数
     args: Option<Value>,
 }
 
 impl Applied {
     fn done() -> Self {
-        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, stop: None, walk: None, task: None, wake: None, args: None }
+        Self { status: "confirmed", mention: vec![], evidence: vec![], blocking: false, stop: None, walk: None, task: None, args: None }
     }
 }
 
@@ -574,6 +566,15 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
     let others = |author: Option<Uuid>| author.filter(|a| *a != turn.me.id && turn.members.iter().any(|m| m.id == *a)).into_iter().collect::<Vec<_>>();
     let mut applied = Applied::done();
     match action.kind.as_str() {
+        kind if proposals::is_proposal(kind) => match proposals::check(conn, turn.group, kind, &action.args).await? {
+            Err(why) => return Ok(Err(why)),
+            Ok(args) => {
+                // 只是提议：等主席确认，不卡住群
+                applied.status = "pending";
+                applied.mention = turn.members.iter().filter(|m| m.post == "chair").map(|m| m.id).collect();
+                applied.args = Some(args);
+            }
+        },
         "ask_chairman" => {
             applied.status = "pending";
             applied.blocking = action.args.get("blocking").and_then(Value::as_bool).unwrap_or(false);
@@ -612,8 +613,6 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
         "rule" => {
             let Some((target, author)) = target_message(conn, turn.group, arg(action, "target")).await? else { return Ok(Err("裁决：找不到要裁决的那条消息".into())) };
             applied.mention = others(author);
-            // 这条是下级上交来的：结论带回去
-            applied.wake = reporting::resolve(&mut *conn, turn.group, &target.to_string(), &format!("{}裁决", turn.me.label()), arg(action, "decision")).await?;
             // 裁决的是对用例提异议的那条消息：裁决记到用例上，状态仍等人确认
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "update test_cases set review_note = left(concat_ws('；', nullif(review_note, ''), $3::text), 600) where review_status <> 'approved' and id in (
@@ -644,50 +643,38 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
         "read_req" => {
             applied.status = "pending";
             let codes: Vec<String> = action.args.get("codes").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).collect()).unwrap_or_default();
-            let known: i64 = sqlx::query_scalar("select count(*) from requirement_items where doc_id = $1 and code = any($2)").bind(turn.doc).bind(&codes).fetch_one(conn).await?;
-            if known == 0 && arg(action, "query").is_empty() {
+            let known: i64 = sqlx::query_scalar("select count(*) from requirement_items where doc_id = any($1) and code = any($2)").bind(&turn.docs).bind(&codes).fetch_one(&mut *conn).await?;
+            let doc = arg(action, "doc");
+            if !doc.is_empty() {
+                let found: bool = sqlx::query_scalar("select exists(select 1 from project_docs d join modules m on m.id = d.module_id where d.id = any($1) and m.name = $2)").bind(&turn.docs).bind(doc.trim()).fetch_one(&mut *conn).await?;
+                if !found {
+                    return Ok(Err(format!("读需求：本群能看的需求里没有模块「{}」", doc.trim())));
+                }
+            } else if known == 0 && arg(action, "query").is_empty() {
                 return Ok(Err("读需求：给的编号在本群能看的需求文档里都不存在".into()));
             }
         }
         "search_chat" => applied.status = "pending",
         "read_case" => {
             applied.status = "pending";
-            let mut known = false;
-            for code in list_arg(action, "codes") {
-                known |= group_case(&mut *conn, turn.group, &code).await?.is_some();
-            }
-            if !known {
-                return Ok(Err("读用例：给的编号在本群生成的用例里都没有".into()));
+            let codes = list_arg(action, "codes");
+            if !codes.is_empty() && arg(action, "query").trim().is_empty() {
+                let mut known = false;
+                for code in codes {
+                    known |= group_case(&mut *conn, turn.group, &code).await?.is_some();
+                }
+                if !known {
+                    return Ok(Err("读用例：给的编号在本群生成的用例里都没有".into()));
+                }
             }
         }
         "report" => {
             let summary = arg(action, "summary");
-            match reporting::module_name(&mut *conn, turn.group).await? {
-                // 组长 → 总监群
-                Some(module) => {
-                    let facts = reporting::facts(&mut *conn, turn.group).await?;
-                    let text = format!("【模块汇报】模块「{module}」{}：{summary}\n平台统计：{facts}", turn.me.label());
-                    match reporting::director_of(&mut *conn, turn.group).await? {
-                        Some(d) => {
-                            reporting::post(&mut *conn, d.group, &text, &[d.member]).await?;
-                            system_message(&mut *conn, turn.group, "汇报已发到总监群。", false).await?;
-                            applied.wake = Some(d.group);
-                        }
-                        // 没有叫得动的总监：直接给主席
-                        None => {
-                            let chairs = reporting::chairs(&mut *conn, turn.group).await?;
-                            reporting::post(conn, turn.group, &text, &chairs).await?;
-                        }
-                    }
-                }
-                // 总监 → 主席
-                None => {
-                    let project: Uuid = sqlx::query_scalar("select project_id from groups where id = $1").bind(turn.group).fetch_one(&mut *conn).await?;
-                    let overview = reporting::overview(&mut *conn, project).await?;
-                    let chairs = reporting::chairs(&mut *conn, turn.group).await?;
-                    reporting::post(conn, turn.group, &format!("【总监汇报】{summary}\n平台统计：\n{overview}"), &chairs).await?;
-                }
-            }
+            let module = reporting::module_name(&mut *conn, turn.group).await?.unwrap_or_default();
+            let facts = reporting::facts(&mut *conn, turn.group).await?;
+            let text = format!("【模块汇报】模块「{module}」{}：{summary}\n平台统计：{facts}", turn.me.label());
+            let chairs = reporting::chairs(&mut *conn, turn.group).await?;
+            reporting::post(conn, turn.group, &text, &chairs).await?;
         }
         "escalate" => {
             let Some((target, _)) = target_message(&mut *conn, turn.group, arg(action, "target")).await? else { return Ok(Err("上交：找不到那条消息".into())) };
@@ -695,25 +682,10 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
             if again {
                 return Ok(Err("上交：这件事已经交上去了，还在等结论".into()));
             }
-            let reason = arg(action, "reason");
-            // 参数由平台重写：带回结论靠 relay，不能听模型的
-            let mut args = json!({ "target": target, "reason": reason, "to": "chair" });
-            match reporting::director_of(&mut *conn, turn.group).await? {
-                Some(d) => {
-                    let module = reporting::module_name(&mut *conn, turn.group).await?.unwrap_or_default();
-                    let quote = reporting::quote(&mut *conn, turn.group, target).await?;
-                    let text = format!("【上交裁决】模块「{module}」{}：{reason}\n原消息——{quote}\n请用 rule 裁决这条消息；裁不了就 escalate 给主席。", turn.me.label());
-                    let relay = reporting::post(&mut *conn, d.group, &text, &[d.member]).await?;
-                    args["to"] = json!("director");
-                    args["relay"] = json!(relay);
-                    args["relay_group"] = json!(d.group);
-                    system_message(&mut *conn, turn.group, "已上交给总监裁决。", false).await?;
-                    applied.wake = Some(d.group);
-                }
-                None => applied.mention = reporting::chairs(conn, turn.group).await?,
-            }
+            // 参数由平台重写，不能听模型的
+            applied.args = Some(json!({ "target": target, "reason": arg(action, "reason"), "to": "chair" }));
+            applied.mention = reporting::chairs(conn, turn.group).await?;
             applied.status = "pending";
-            applied.args = Some(args);
         }
         "assign" => {
             let kind = if arg(action, "kind") == "other" { "other" } else { "cases" };
@@ -723,10 +695,7 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
             if kind == "cases" && !matches!(target.post.as_str(), "login_tester" | "biz_tester") {
                 return Ok(Err("分工：出用例只能派给测试员".into()));
             }
-            let g = sqlx::query("select module_id, (select count(*) from group_tasks where group_id = $1 and status in ('open','running')) as open from groups where id = $1 for update").bind(turn.group).fetch_one(&mut *conn).await?;
-            if kind == "cases" && g.get::<Option<Uuid>, _>("module_id").is_none() {
-                return Ok(Err("分工：总监群没有模块，不能出用例".into()));
-            }
+            let g = sqlx::query("select (select count(*) from group_tasks where group_id = $1 and status in ('open','running')) as open from groups where id = $1 for update").bind(turn.group).fetch_one(&mut *conn).await?;
             if g.get::<i64, _>("open") >= tasks::MAX_OPEN {
                 return Ok(Err("分工：没做完的任务太多了，先收尾".into()));
             }
@@ -736,7 +705,7 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
                 return Ok(Err("分工：这件事已经派过了，还没做完".into()));
             }
             let codes = list_arg(action, "codes");
-            let known: i64 = sqlx::query_scalar("select count(*) from requirement_items where doc_id = $1 and code = any($2)").bind(turn.doc).bind(&codes).fetch_one(conn).await?;
+            let known: i64 = sqlx::query_scalar("select count(*) from requirement_items where doc_id = any($1) and code = any($2)").bind(&turn.docs).bind(&codes).fetch_one(conn).await?;
             if known as usize != codes.len() {
                 return Ok(Err("分工：给的需求编号有不存在的（或写重了）".into()));
             }
@@ -755,7 +724,7 @@ async fn apply(conn: &mut PgConnection, turn: &Turn<'_>, action: &GroupAction) -
                 .fetch_optional(&mut *conn)
                 .await?;
             let Some(row) = row else { return Ok(Err("交差：没有这个待办事项（出用例的任务由平台收尾）".into())) };
-            if row.get::<Option<Uuid>, _>("assignee") != Some(turn.me.id) && !matches!(turn.me.post.as_str(), "lead" | "director") {
+            if row.get::<Option<Uuid>, _>("assignee") != Some(turn.me.id) && turn.me.post != "lead" {
                 return Ok(Err("交差：这不是派给你的事".into()));
             }
             let result = arg(action, "result");

@@ -1,19 +1,18 @@
 import { Alert, Checkbox, Form, Input, Modal, Select, Skeleton } from "antd";
+import { currentProject } from "./project";
 import { useEffect, useRef, useState } from "react";
 import { createTask, fetchCases, fetchFlowTemplates, fetchModels, fetchNodeRoles, fetchNodes, fetchProjectSettings, fetchRoleLimits, ROLE_SLOT_LIMIT, type FlowTemplate, type ModelRole, type ReviewStatus, type RoleView } from "./api";
 import { readReviewToken, rememberReviewToken, writeTokenAction } from "./reviewLogic";
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { LoadError } from "./runUi";
-import IdentityHint from "./IdentityHint";
 import { isWeb, targetOptions, type Target } from "./targets";
-import { forgetUserName, NEED_LOGIN_MESSAGE, readUserName, rememberUserName, userNameExpiry } from "./identity";
+import { LOGIN_FIRST_MESSAGE, readUserName } from "./identity";
 import { REFRESH_MS, usePolling } from "./usePolling";
 
-const project = "hafa";
 const onceLoaded = () => false;
 
 async function loadChoices(signal: AbortSignal) {
-  const [cases, models] = await Promise.all([fetchCases(project, signal), fetchModels(signal)]);
+  const [cases, models] = await Promise.all([fetchCases(currentProject(), signal), fetchModels(signal)]);
   return { cases, models };
 }
 
@@ -52,7 +51,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode, init
   // 项目里配的测试链接带进来，本次可以改；读不到就留空
   useEffect(() => {
     const controller = new AbortController();
-    fetchProjectSettings(project, controller.signal)
+    fetchProjectSettings(currentProject(), controller.signal)
       .then((s) => { if (!controller.signal.aborted && s?.web_url && !form.getFieldValue("webUrl")) form.setFieldValue("webUrl", s.web_url); })
       .catch(() => {});
     return () => controller.abort();
@@ -66,7 +65,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode, init
   const busy = submitting || pendingFields !== null;
   const model = Form.useWatch("executor", form);
   const node = Form.useWatch("node", form);
-  const userName = Form.useWatch("userName", form) ?? "";
+  const [userName] = useState(readUserName);
   const hasOnlineNodes = nodes?.some((candidate) => candidate.online);
   const nodeUnavailable = Boolean(node && nodes && !nodes.some((candidate) => candidate.node_id === node && candidate.online));
   // 从任务详情一键重跑时，若原执行节点仍在线则默认选中（只填一次，不覆盖用户手动切换）
@@ -196,6 +195,10 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode, init
 
   async function submit(fields: Fields, enteredToken?: string) {
     if (submitLock.current || (pendingFields && enteredToken === undefined)) return;
+    if (!userName.trim()) {
+      setSubmitError(LOGIN_FIRST_MESSAGE);
+      return;
+    }
     const token = enteredToken ?? readReviewToken();
     const ready = Boolean(nodes?.some((candidate) => candidate.node_id === fields.node && candidate.online));
     const action = writeTokenAction(ready, token);
@@ -214,7 +217,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode, init
     setSubmitting(true);
     try {
       const task = await createTask({
-        project,
+        project: currentProject(),
         node_id: fields.node,
         case_codes: fields.cases,
         executor: { role: fields.executorRole, model: fields.executor, ...(fields.effort ? { effort: fields.effort } : {}) },
@@ -225,8 +228,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode, init
         ...(fields.moreJudges?.length
           ? { more_judges: fields.moreJudges.map((id) => ({ role: id, model: judgeRoles.find((r) => r.id === id)?.default.model ?? "" })) }
           : {}),
-      }, token, fields.userName.trim());
-      rememberUserName(fields.userName);
+      }, token, userName.trim());
       window.location.hash = `/tasks/${task.task_id}`;
       onClose();
     } catch (err) {
@@ -245,7 +247,7 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode, init
       cancelButtonProps={{ disabled: busy }}
       okButtonProps={{ disabled: busy || !data || !hasOnlineNodes || nodeUnavailable }}
     >
-      <Form form={form} layout="vertical" disabled={busy} onFinish={(fields) => submit(fields)} className="new-task-form" initialValues={{ userName: readUserName(), targets: initialTargets?.length ? initialTargets : DEFAULT_TARGETS }}>
+      <Form form={form} layout="vertical" disabled={busy} onFinish={(fields) => submit(fields)} className="new-task-form" initialValues={{ targets: initialTargets?.length ? initialTargets : DEFAULT_TARGETS }}>
         <Alert
           type="info" title="执行规则" showIcon
           description="任务在服务器这台电脑的节点上、用它登录的模型来源执行；额度用完会暂停并通知，不会自动换计费方式。"
@@ -349,17 +351,6 @@ export default function NewTaskDialog({ onClose, initialCases, initialNode, init
                 />
               </Form.Item>
             )}
-            <Form.Item
-              name="userName" label="我是谁" extra={<span>填你登录账号的名字，任务记在你名下。<IdentityHint
-                userName={userName} expiresAt={userNameExpiry()} nameProblem={submitError}
-                onForget={() => { forgetUserName(); form.setFieldValue("userName", ""); setSubmitError(null); }}
-                onLogin={() => setSubmitError(null)} /></span>}
-              rules={[{ required: true, whitespace: true, message: "请填「我是谁」（你的名字）" }]}
-            >
-              <Input autoComplete="off" maxLength={40} onChange={() => {
-                if (submitError === NEED_LOGIN_MESSAGE) setSubmitError(null);
-              }} />
-            </Form.Item>
           </>
         )}
       </Form>

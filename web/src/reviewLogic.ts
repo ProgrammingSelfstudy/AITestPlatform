@@ -78,7 +78,7 @@ export function rememberReviewToken(token: string): void {
   sessionToken = token;
 }
 
-// 审核口令已取消：写操作只要「我是谁」就绪就直接提交，不再弹口令框。
+// 审核口令已取消：写操作只要登录着就直接提交，不再弹口令框。
 export function writeTokenAction(ready: boolean, _token: string): "blocked" | "prompt" | "submit" {
   return ready ? "submit" : "blocked";
 }

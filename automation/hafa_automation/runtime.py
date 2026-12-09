@@ -30,6 +30,14 @@ def resolve_input(text: str) -> str:
     return _credentials[match.group(1)]
 
 
+def _resolve_anchor(label: str) -> str:
+    """锚点文字是 {{account.xxx}} 占位符时换成真实值（有凭证才换）；不是占位符原样返回。"""
+    match = _PLACEHOLDER.match(label.strip())
+    if match is None or not _credentials:
+        return label
+    return _credentials.get(match.group(1)) or label
+
+
 class Ui:
     """Page Object 共用的设备操作和断言等待。"""
 
@@ -39,7 +47,7 @@ class Ui:
 
         self.serial = serial or ui._env("HAFA_SERIAL")
         self.pkg, self.act = ui.PKG, ui.ACT
-        self.dev = ui.dev if self.serial == ui.SERIAL else ui.AndroidDevice(self.serial)
+        self.dev = ui.dev if self.serial == ui.SERIAL else ui.make_device(self.serial)
         self._ui = ui
 
     def elements(self, retry: int = 4):
@@ -58,11 +66,11 @@ class Ui:
 
     def find(self, text: str, *, exact: bool = True, clickable: bool | None = None):
         """按 content-desc 找元素，优先返回可点元素；没有匹配则返回 None。"""
-        return self._find(text, exact, self.elements(), clickable)
+        return self._find(_resolve_anchor(text), exact, self.elements(), clickable)
 
     def has(self, text: str, *, exact: bool = False) -> bool:
         """检查页面文字，不等待。"""
-        text = self._ui.normalize_label(text).strip()
+        text = self._ui.normalize_label(_resolve_anchor(text)).strip()
         return any((label == text if exact else text in label) for label in self.labels() if label)
 
     def read(self, pattern: str) -> str | None:
@@ -220,10 +228,12 @@ class Ui:
             target = self._find(text, exact, elements)
             if target is not None:
                 _, top, _, bottom = target.bounds
-                if bottom - top >= 100:
-                    visible = top >= LIST_TOP and bottom <= LIST_BOTTOM
+                # 可见区是在 1600 高的主测试机上量的，按当前屏幕高度等比换算（iOS 模拟器是 2622 高）
+                k = self._screen()[1] / 1600
+                if bottom - top >= 100 * k:
+                    visible = top >= LIST_TOP * k and bottom <= LIST_BOTTOM * k
                 else:
-                    visible = top >= 100 and bottom <= 1480
+                    visible = top >= 100 * k and bottom <= 1480 * k
                 if visible:
                     return target
             if swipes == max_swipes:
@@ -238,9 +248,16 @@ class Ui:
     def type_after(self, prev_label: str, text: str, *, xy: tuple[int, int] | None = None) -> None:
         """在控件树中指定描述后的第一个可点输入框输入；清空旧值并收起键盘。"""
         elements = self.elements()
-        anchor = self._ui.normalize_label(prev_label).strip()
+        # 轨迹里输过账号的输入框，标签被脱敏成了占位符；回放时页面上是真实值，要换回来才对得上
+        anchor = self._ui.normalize_label(_resolve_anchor(prev_label)).strip()
         index = next((index for index, element in enumerate(elements)
                       if anchor and self._ui.label(element, description_only=True).strip() == anchor), None)
+        if index is None and anchor and _PLACEHOLDER.match(prev_label.strip()):
+            # 锚点是填过账号的输入框：iOS 上内容在 value（Element.text）里，描述是空的或提示文字。
+            # 只在占位符锚点、且命中的确实是输入框时按内容找，普通文字仍只认描述
+            index = next((index for index, element in enumerate(elements)
+                          if "Field" in (element.class_name or "")
+                          and self._ui.normalize_label(element.text or "").strip() == anchor), None)
         target = None
         if index is not None:
             target = next((element for element in elements[index + 1:] if element.clickable), None)
@@ -269,9 +286,12 @@ class Ui:
         self.wait(wait)
 
     def restart_app(self, wait: float = 6) -> None:
-        """强行停止后冷启动应用。"""
+        """强行停止后冷启动应用；网页用例是关掉浏览器后重新打开链接（登录状态保留）。"""
         self.dev.stop_app(self.pkg)
         self.wait(1.5)
+        if self._ui.APP_URL and hasattr(self.dev, "open_url"):
+            self.dev.open_url(self._ui.APP_URL, wait=wait)
+            return
         self.dev.launch_app(self.pkg, self.act)
         self.wait(wait)
 

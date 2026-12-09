@@ -98,8 +98,7 @@ pub async fn next(pool: &PgPool, group: Uuid) -> Result<Decision, sqlx::Error> {
 
     // ② 当前阶段负责的岗位：有别人的新消息才说，免得自己和自己聊
     let stage: String = g.get("stage");
-    // 总监群只有总监主持
-    let post = if g.get::<Option<Uuid>, _>("module_id").is_some() { stage_post(&stage) } else { "director" };
+    let post = stage_post(&stage);
     let owner: Option<Uuid> = sqlx::query_scalar("select id from group_members where group_id = $1 and kind = 'ai' and post = $2 and (node_role_id is not null or server_role_id is not null) order by created_at, id limit 1")
         .bind(group)
         .bind(post)

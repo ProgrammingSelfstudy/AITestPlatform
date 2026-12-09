@@ -1,9 +1,9 @@
 import { Alert, Button, Card, Empty, Input, Modal, Segmented, Select, Space, Tag, Typography } from "antd";
+import { currentProject } from "./project";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchNodes, fetchRecordedCases, saveRecordedCase } from "./api";
 import type { StartState } from "./api";
-import IdentityHint from "./IdentityHint";
-import { forgetUserName, readUserName, rememberUserName, userNameExpiry } from "./identity";
+import { readUserName } from "./identity";
 import { useGuardedWrite } from "./useGuardedWrite";
 import { START_LABEL } from "./RecordedCasesPage";
 import { ACTIVITY_LABEL, DEFAULT_SERVICE, DRAG_MIN, LEVEL_TAG, nextRecordingCode, deviceState, elapsed, pickElement, platformStatusMap, serviceBase, toPhone } from "./recorderLogic";
@@ -174,8 +174,7 @@ function Recorder({ conn, device, adbState, platform, onChangePhone }: { conn: C
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({ code: "TC-REC-01", title: "", preconditions: "" });
   const [startState, setStartState] = useState<StartState>("logged_in");
-  const [userName, setUserName] = useState(readUserName);
-  const [nameExpires, setNameExpires] = useState(() => userNameExpiry());
+  const [userName] = useState(readUserName);
   const platformWrite = useGuardedWrite(userName);
   const [platformCodes, setPlatformCodes] = useState<{ code: string; title: string }[]>([]);
   const [conflict, setConflict] = useState<SaveConflict | null>(null);
@@ -223,7 +222,7 @@ function Recorder({ conn, device, adbState, platform, onChangePhone }: { conn: C
       setRecordings(r.recordings);
       // 平台和本机都已有的编号；默认编号取下一个空着的，免得新录的用例顶掉旧的
       let onPlatform: { code: string; title: string }[] = [];
-      try { onPlatform = (await fetchRecordedCases("hafa")).map((x) => ({ code: x.code, title: x.title })); } catch { /* 平台没开不影响本机录制 */ }
+      try { onPlatform = (await fetchRecordedCases(currentProject())).map((x) => ({ code: x.code, title: x.title })); } catch { /* 平台没开不影响本机录制 */ }
       setPlatformCodes(onPlatform);
       if (!codeTouched.current) setForm((f) => ({ ...f, code: nextRecordingCode([...r.recordings, ...onPlatform.map((x) => x.code)]) }));
     } catch (e) {
@@ -346,7 +345,7 @@ function Recorder({ conn, device, adbState, platform, onChangePhone }: { conn: C
     const rec = await guard(() => call<Saved>(conn, `/api/recording?code=${encodeURIComponent(code)}`));
     if (!rec?.case) return;
     platformWrite.run(async (token) => {
-      const res = await saveRecordedCase("hafa", {
+      const res = await saveRecordedCase(currentProject(), {
         code, title: rec.case!.title, preconditions: rec.case!.preconditions, steps: rec.case!.steps,
         expected: rec.case!.expected, script: rec.script, start_state: startState, overwrite: confirmed?.platform ?? false,
       }, token, userName);
@@ -441,10 +440,6 @@ function Recorder({ conn, device, adbState, platform, onChangePhone }: { conn: C
                 <Select<StartState> aria-label="起始状态" style={{ width: "100%" }} value={startState} onChange={setStartState}
                   options={(Object.keys(START_LABEL) as StartState[]).map((v) => ({ value: v, label: START_LABEL[v] }))} />
               </div>
-              <Input aria-label="我是谁" maxLength={40} placeholder="我是谁（保存到平台要用）" value={userName}
-                onChange={(e) => { setUserName(e.target.value); if (rememberUserName(e.target.value)) setNameExpires(userNameExpiry()); }} />
-              <IdentityHint userName={userName} expiresAt={nameExpires} nameProblem={platformWrite.error}
-                onForget={() => { forgetUserName(); setUserName(""); setNameExpires(null); }} onLogin={() => platformWrite.setError(null)} />
               <Space wrap>
                 <Button type="primary" disabled={!steps.length || busy} loading={platformWrite.busy} onClick={() => void save("platform")}>保存到平台</Button>
                 <Button disabled={!steps.length || busy} onClick={() => void save("local")}>只存本机</Button>

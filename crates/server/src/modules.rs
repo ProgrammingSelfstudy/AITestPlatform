@@ -320,12 +320,15 @@ pub async fn create_request(pool: &PgPool, project: &str, user: Uuid, input: &Ca
     let module_id = upsert_module(&mut tx, project_id, &v.module).await?;
     let sha = hex::encode(Sha256::digest(v.doc.as_bytes()));
     let doc_id: Uuid = sqlx::query_scalar(
-        "insert into project_docs (project_id, sha256, content) values ($1, $2, $3)
-         on conflict (project_id, sha256) do update set sha256 = excluded.sha256 returning id",
+        "insert into project_docs (project_id, sha256, content, module_id, title, uploaded_by, summary_status) values ($1, $2, $3, $4, $5, $6, 'pending')
+         on conflict (project_id, sha256) do update set module_id = coalesce(project_docs.module_id, excluded.module_id) returning id",
     )
     .bind(project_id)
     .bind(&sha)
     .bind(&v.doc)
+    .bind(module_id)
+    .bind(crate::project_docs::title_of(&v.doc))
+    .bind(user)
     .fetch_one(&mut *tx)
     .await?;
     crate::groups::requirements::ensure(&mut tx, doc_id).await?;
@@ -1212,6 +1215,10 @@ pub struct ModuleCase {
     pub expected: Vec<String>,
     /// 要用哪个身份的测试账号（null = 不限）
     pub account_identity: Option<String>,
+    /// 起始状态：null = 按账号要求；logged_out = 登录类用例，从未登录开始
+    pub start_state: Option<String>,
+    /// 公共流程：login / logout；null = 普通用例
+    pub shared_flow: Option<String>,
     /// 这条用例最近一次执行（还没执行过为 null）
     pub latest_run: Option<LatestRun>,
 }
@@ -1270,7 +1277,7 @@ pub async fn module_cases(pool: &PgPool, module_id: Uuid) -> Res<Vec<ModuleCase>
         return Err(ModuleError::NotFound("没有这个模块".into()));
     }
     let rows = sqlx::query(
-        "select c.id as case_id, c.code, c.title, c.level, c.platforms, c.web_entry, c.web_url, c.req_codes, c.preconditions, c.origin, c.review_status, c.review_note, c.steps, c.expected, c.account_identity,
+        "select c.id as case_id, c.code, c.title, c.level, c.platforms, c.web_entry, c.web_url, c.req_codes, c.preconditions, c.origin, c.review_status, c.review_note, c.steps, c.expected, c.account_identity, c.start_state, c.shared_flow,
                 r.id as run_id, r.task_id, r.status as run_status, r.final_result, r.blocked_reason, r.executor_reason, r.queued_at
          from test_cases c
          left join lateral (select * from runs x where x.case_id = c.id order by x.seq desc limit 1) r on true
@@ -1299,6 +1306,8 @@ pub async fn module_cases(pool: &PgPool, module_id: Uuid) -> Res<Vec<ModuleCase>
             steps: strings(r.get("steps")),
             expected: r.get::<serde_json::Value, _>("expected").as_array().map(|a| a.iter().filter_map(|e| e["text"].as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             account_identity: r.get("account_identity"),
+            start_state: r.get("start_state"),
+            shared_flow: r.get("shared_flow"),
             latest_run: r.get::<Option<Uuid>, _>("run_id").map(|_| latest_run_of(r)),
         })
         .collect())

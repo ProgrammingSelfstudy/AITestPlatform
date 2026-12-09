@@ -206,9 +206,11 @@ async fn 组群成员按编制模板_停用的不建_模块群一定有组长且
     sqlx::query("insert into config_items (type_id, name, code, value, sort) select id, '业务测试员乙', 'biz_tester_2', '负责异常流程', 0 from config_types where code = 'group_roster'").execute(pool).await.unwrap();
     sqlx::query("update config_items set status = 'disabled' where code in ('lead', 'reviewer')").execute(pool).await.unwrap();
     let mut conn = pool.acquire().await.unwrap();
-    let module: Vec<(&str, String)> = super::api::roster(&mut conn, true).await.unwrap().into_iter().map(|(p, n, _)| (p, n)).collect();
+    let module: Vec<(&str, String)> = super::api::roster(&mut conn).await.unwrap().into_iter().map(|(p, n, _)| (p, n)).collect();
     assert_eq!(module[0], ("lead", "组长".to_string()));
-    assert_eq!(module.iter().map(|(p, _)| *p).collect::<Vec<_>>(), ["lead", "biz_tester", "login_tester", "biz_tester"]);
-    let director = super::api::roster(&mut conn, false).await.unwrap();
-    assert_eq!(director.iter().map(|(p, _, _)| *p).collect::<Vec<_>>(), ["director"]);
+    assert_eq!(module.iter().map(|(p, _)| *p).collect::<Vec<_>>(), ["lead", "biz_tester", "login_tester", "biz_tester", "analyst", "analyst", "analyst"]);
+    assert_eq!(module[4..].iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["前置条件分析员", "需求拆解员", "反向思维员"]);
+    assert_eq!(super::roster_post("analyst_3"), Some("analyst"));
+    assert_eq!(super::roster_post("director"), None, "没有总监岗位了");
+    assert!(!super::allowed_actions("analyst").contains(&"ask_chairman"), "分析员的问题交组长汇总");
 }

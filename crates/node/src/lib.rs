@@ -117,7 +117,7 @@ impl<D: Devices> Devices for Only<D> {
     }
 }
 
-/// 经 adb 发现的 Android 设备。设备信息（型号、系统、分辨率）按序列号缓存，避免每次心跳都跑一遍 adb。
+/// 经 adb 发现的 Android 设备，加上本机已启动的 iOS 模拟器。设备信息（型号、系统、分辨率）按序列号缓存，避免每次心跳都跑一遍 adb。
 #[derive(Default)]
 pub struct AdbDevices {
     cache: Mutex<HashMap<String, Info>>,
@@ -128,9 +128,9 @@ impl Devices for AdbDevices {
         let entries = match device::list_devices().await {
             Ok(e) => e,
             Err(e) => {
-                // 设备命令失败：原始错误写日志，本轮当作没有设备，下一次心跳再试
+                // 设备命令失败：原始错误写日志，本轮当作没有安卓设备（模拟器照样登记），下一次心跳再试
                 tracing::warn!("列设备失败：{e}");
-                return vec![];
+                vec![]
             }
         };
         let mut out = Vec::new();
@@ -160,6 +160,18 @@ impl Devices for AdbDevices {
                 screen_h: info.as_ref().and_then(|i| i.screen_h),
                 // unauthorized / offline 等都算离线；P1 起再区分忙闲
                 status: if online { DeviceStatus::Idle } else { DeviceStatus::Offline },
+            });
+        }
+        // 已启动的 iOS 模拟器（平台 ios，序列号是 udid）：经 Appium 跑 iOS 网页。屏幕尺寸要建了 Appium 会话才知道，这里不填
+        for sim in device::ios_sim::list_booted().await {
+            out.push(DeviceInfo {
+                serial: sim.udid,
+                platform: "ios".into(),
+                model: Some(format!("{}（模拟器）", sim.name)),
+                os_version: sim.os_version,
+                screen_w: None,
+                screen_h: None,
+                status: DeviceStatus::Idle,
             });
         }
         out
@@ -536,14 +548,6 @@ async fn session<D: Devices, E: RunExecutor>(cfg: &NodeConfig, devices: &D, runn
                                 let _ = tx.send(NodeMsg::AppsReport(protocol::AppsReport { apps: vec![scan] }));
                             });
                         }
-                        ServerMsg::AdminAsk(ask) => {
-                            // 在后台回答，不堵住这条连接。用本机的管理员角色、本机的模型和额度（规则 9）；没有这个角色就如实说没有
-                            let (roles, tx) = (roles.clone(), role_tx.clone());
-                            let gateway = ask.openai_grant.and_then(|g| platform_base(&cfg.url).map(|base| openai_gateway(&base, &cfg.token, authenticated_node, g)));
-                            tokio::spawn(async move {
-                                let _ = tx.send(NodeMsg::AdminAnswer(admin_answer(&roles, gateway, ask).await));
-                            });
-                        }
                         ServerMsg::GroupTurn(turn) => {
                             // 群成员发言：后台跑，用成员绑定的本机角色、本机模型和额度（规则 9）
                             let (roles, tx) = (roles.clone(), role_tx.clone());
@@ -561,33 +565,6 @@ async fn session<D: Devices, E: RunExecutor>(cfg: &NodeConfig, devices: &D, runn
                 },
                 Some(Ok(_)) => {}
             }
-        }
-    }
-}
-
-/// 管理员回答一句话：找本机的管理员角色（请求指定了就用它，没有就用第一个；一个都没有就如实说没有，不换别的角色）。
-/// 只是说话：没有任何工具，提议由服务端核对、人确认后才会执行。
-async fn admin_answer(roles: &roles::RoleStore, gateway: Option<agent::openai_node::Gateway>, ask: protocol::AdminAsk) -> protocol::AdminAnswer {
-    let fail = |error: String| protocol::AdminAnswer { ask_id: ask.ask_id, ok: false, reply: String::new(), proposals: vec![], error };
-    let configs = roles.configs();
-    let Some(role) = configs.iter().find(|r| r.slot == protocol::RoleSlot::Planner && ask.role_id.as_deref().is_none_or(|id| r.id == id)) else {
-        return fail("这个节点没有配置「管理员」角色（或指定的角色不存在），请先在「角色与模型」页配置并检测".into());
-    };
-    let answered = match (role.source, gateway) {
-        (ModelSource::OpenAiApi, Some(gateway)) => agent::admin::answer_via(&gateway, &ask).await,
-        (ModelSource::OpenAiApi, None) => return fail(NO_GRANT.into()),
-        _ => agent::admin::answer(role.source, Some(role.default.model.clone()), role.default.effort.clone(), &ask).await,
-    };
-    match answered {
-        Ok((reply, proposals, dropped)) => {
-            let reply = if dropped > 0 { format!("{reply}\n\n（管理员有 {dropped} 条提议格式不对或不在允许的范围内，已忽略。）") } else { reply };
-            protocol::AdminAnswer { ask_id: ask.ask_id, ok: true, reply, proposals, error: String::new() }
-        }
-        Err((reason, quota)) => {
-            if quota {
-                tracing::warn!("管理员角色额度用完，已停止，不换计费方式");
-            }
-            fail(reason)
         }
     }
 }
@@ -691,32 +668,6 @@ mod tests {
         assert_eq!(load_node_id(&dir), Some(id));
         std::fs::write(node_id_path(&dir), "不是 uuid").unwrap();
         assert_eq!(load_node_id(&dir), None, "文件内容坏了要当作没有，而不是报错退出");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn 没有管理员角色时如实回答没有_不换别的角色() {
-        let dir = std::env::temp_dir().join(format!("node_admin_{}", Uuid::new_v4()));
-        let store = roles::RoleStore::open(&dir, roles::real_probe());
-        // 只配了一个判定员：不能拿来当管理员
-        store
-            .set(vec![protocol::RoleSet {
-                config: protocol::RoleConfig {
-                    id: "j".into(),
-                    slot: protocol::RoleSlot::Judge,
-                    name: "判定员".into(),
-                    source: ModelSource::ClaudeCli,
-                    default: protocol::RoleDefault { model: "m".into(), effort: None },
-                    models: vec![protocol::RoleModelOption { model: "m".into(), efforts: vec![] }],
-                },
-                api_key: None,
-            }])
-            .unwrap();
-        let ask = protocol::AdminAsk { openai_grant: None, ask_id: Uuid::new_v4(), role_id: None, context: "现状".into(), history: vec![], message: "你好".into() };
-        let answer = admin_answer(&store, None, ask.clone()).await;
-        assert!(!answer.ok && answer.proposals.is_empty());
-        assert!(answer.error.contains("没有配置「管理员」角色"), "{}", answer.error);
-        assert_eq!(answer.ask_id, ask.ask_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

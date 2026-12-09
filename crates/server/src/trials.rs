@@ -524,7 +524,7 @@ pub(crate) fn account_env() -> Option<String> {
 }
 
 /// 给试跑选一个账号：和主账号池同样的条件（同项目、同环境、空闲、冷却完、绑定的手机对得上、没被 AI 执行的租约占着）。
-async fn pick_account(conn: &mut PgConnection, project: Uuid, serial: &str, identity: Option<&str>, account: Option<Uuid>) -> Result<Option<Uuid>, sqlx::Error> {
+pub(crate) async fn pick_account(conn: &mut PgConnection, project: Uuid, serial: &str, identity: Option<&str>, account: Option<Uuid>) -> Result<Option<Uuid>, sqlx::Error> {
     let Some(env) = account_env() else { return Ok(None) };
     sqlx::query_scalar(
         "select id from test_accounts where project_id = $1 and env = $2

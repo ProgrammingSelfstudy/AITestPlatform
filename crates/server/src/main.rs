@@ -85,6 +85,8 @@ async fn import_accounts(args: &[String]) -> anyhow::Result<()> {
 async fn create_task(args: &[String]) -> anyhow::Result<()> {
     use protocol::{ModelSource, RoleModel};
     let (mut node, mut cases, mut project, mut model, mut effort, mut judge_model, mut user) = (None, None, "hafa".to_string(), None, None, None, None);
+    // 执行员来源（默认 agy）和要跑的端（默认按用例），用 JSON 里的写法：openai_api、ios_web
+    let (mut source, mut targets) = (ModelSource::Agy, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} 后面要跟一个值"));
@@ -96,7 +98,13 @@ async fn create_task(args: &[String]) -> anyhow::Result<()> {
             "--effort" => effort = Some(val("--effort")?),
             "--judge-model" => judge_model = Some(val("--judge-model")?),
             "--user" => user = Some(val("--user")?),
-            other => bail!("不认识的参数 {other}。用法：server create-task --user <用户名> --node <id> --cases TC-04,TC-05 [--project 名] [--executor-model 模型] [--effort 强度]"),
+            "--executor-source" => source = serde_json::from_value(serde_json::Value::String(val("--executor-source")?)).context("--executor-source 不认识")?,
+            "--targets" => {
+                for code in val("--targets")?.split(',') {
+                    targets.push(serde_json::from_value(serde_json::Value::String(code.trim().into())).with_context(|| format!("不认识的端 {code}"))?);
+                }
+            }
+            other => bail!("不认识的参数 {other}。用法：server create-task --user <用户名> --node <id> --cases TC-04,TC-05 [--project 名] [--executor-source openai_api] [--executor-model 模型] [--effort 强度] [--judge-model 模型] [--targets ios_web]"),
         }
     }
     let node_id: uuid::Uuid = node.context("缺少 --node")?.parse().context("--node 不是合法的 id")?;
@@ -105,18 +113,26 @@ async fn create_task(args: &[String]) -> anyhow::Result<()> {
     let pool = PgPoolOptions::new().max_connections(2).connect(&database_url).await.context("连接数据库失败")?;
     server::migrate(&pool).await.context("跑迁移失败")?;
     let user_name = user.context("缺少 --user <用户名>")?;
-    server::users::user_by_name(&pool, &user_name).await?.with_context(|| format!("没有这个用户：{user_name}（先用 server create-user 创建）"))?;
-    let t = server::runs::create_task(
+    let user_id = server::users::user_by_name(&pool, &user_name).await?.with_context(|| format!("没有这个用户：{user_name}（先用 server create-user 创建）"))?;
+    let mut t = server::runs::create_task_by(
         &pool,
         &server::runs::NewTask {
             project,
             node_id,
             case_codes,
-            executor: RoleModel { source: ModelSource::Agy, model, effort },
+            executor: RoleModel { source, model, effort },
             judge: RoleModel { source: ModelSource::ClaudeCli, model: judge_model, effort: None },
         },
+        &[],
+        // 记发起人：OpenAI 调用按发起人记账，页面上也显示是谁发起的
+        Some(user_id),
+        &server::runs::TaskOptions { targets, ..Default::default() },
     )
     .await?;
+    t.skipped.extend(server::runs::skip_account_runs(&pool, t.task_id).await?);
+    for s in &t.skipped {
+        println!("跳过：{s:?}");
+    }
     println!("任务 {} 已创建，{} 个 run：{:?}", t.task_id, t.run_ids.len(), t.run_ids);
     Ok(())
 }
@@ -291,8 +307,8 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("无法监听 {bind}"))?;
     tracing::info!("平台服务端已启动：http://{bind}");
     state.spawn_housekeeping(Duration::from_secs(30));
-    // 飞书同步：本机没有配置文件就什么都不发
-    server::feishu::spawn(state.clone(), Duration::from_secs(5));
+    // 需求文档摘要：没选摘要角色就只是空转
+    server::doc_summary::spawn(state.clone());
     let router = if allow_lan { server::app_lan(state) } else { app(state) };
     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())

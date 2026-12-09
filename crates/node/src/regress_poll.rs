@@ -23,6 +23,13 @@ struct Claimed {
     script_id: Uuid,
     project: String,
     case_code: String,
+    /// 脚本的端；老服务端不给就是安卓 App
+    #[serde(default = "default_target")]
+    target: String,
+}
+
+fn default_target() -> String {
+    "android_app".into()
 }
 
 fn url(cfg: &CheckConfig, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
@@ -62,7 +69,7 @@ pub async fn poll_once(cfg: &CheckConfig) -> anyhow::Result<bool> {
     // 但本地的录屏和收尾可能还没结束，没有这把锁两边会同时用 adb 操作同一台手机
     let (finished, detail) = {
         let _device = crate::recorder::lock_device(&cfg.serial).await;
-        match regress_script(cfg, &claimed.project, &claimed.case_code, Some(claimed.script_id)).await {
+        match regress_script(cfg, &claimed.project, &claimed.case_code, &claimed.target, Some(claimed.script_id)).await {
             Ok(outcome) => (true, if outcome.passed { format!("回归通过（版本 {}）", outcome.version) } else { format!("回归失败（版本 {}），原始输出见回归记录", outcome.version) }),
             Err(error) => (false, clip(&scrub(cfg, &format!("{error:#}")))),
         }

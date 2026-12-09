@@ -131,6 +131,7 @@ async fn 接口_项目列表和用例列表按自然顺序() {
     let a = serve(st).await;
     let (c, v) = get(a, "/api/projects").await;
     assert_eq!((c, v[0]["name"].as_str(), v[0]["cases"].as_i64()), (200, Some("hafa"), Some(4)));
+    assert!(v[0]["modules"].is_i64() && v[0]["created_at"].is_string() && v[0].get("web_url").is_some(), "项目管理页要的字段：{v}");
     let (_, cases) = get(a, "/api/projects/hafa/cases").await;
     let codes: Vec<&str> = cases.as_array().unwrap().iter().map(|c| c["code"].as_str().unwrap()).collect();
     assert_eq!(codes, ["TC-02", "TC-02-F", "TC-09", "TC-10"], "TC-10 要排在 TC-02 后面，不是按字符串排");

@@ -99,3 +99,36 @@ test("待你决定列出阻塞问题", async () => {
   expect(within(panel).getByText("问你（阻塞）")).toBeInTheDocument();
   expect(within(panel).getByText("模块「语聊房」")).toBeInTheDocument();
 });
+
+test("AI 的提议等建群人确认：确认执行、忽略，生成用例确认后打开预填表单", async () => {
+  const proposals = view({
+    actions: [
+      { id: "p1", message_id: "x1", member_id: "l", kind: "run_tests", args: { module: "语聊房", case_codes: ["GEN-aaaaaa-01"] }, why: "", status: "pending", result: "" },
+      { id: "p2", message_id: "x1", member_id: "l", kind: "generate_cases", args: { module: "语聊房" }, why: "", status: "pending", result: "" },
+    ],
+  });
+  serve(proposals);
+  const base = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    if (path === "/api/groups/g1/actions/p2/confirm") return Response.json({ result: "请在表单里补上「语聊房」的 UI 链接和区域截图后提交", next: { open_generate: { module: "语聊房" } } });
+    if (path === "/api/groups/g1/actions/p1/dismiss") return new Response(null, { status: 204 });
+    return base(input, init);
+  });
+  const user = userEvent.setup();
+  render(<GroupChat moduleId="m1" />);
+  expect(await screen.findAllByText("等主席确认")).toHaveLength(2);
+  const [runTests, generate] = screen.getAllByRole("listitem").filter((li) => within(li).queryByText("等主席确认"));
+  await user.click(within(runTests).getByRole("button", { name: /忽\s*略/ }));
+  await waitFor(() => expect(posts()).toContainEqual(["/api/groups/g1/actions/p1/dismiss", {}]));
+  await user.click(within(generate).getByRole("button", { name: "确认执行" }));
+  await waitFor(() => expect(posts()).toContainEqual(["/api/groups/g1/actions/p2/confirm", {}]));
+  expect(await screen.findByText("新建任务（生成用例）")).toBeInTheDocument();
+});
+
+test("别人建的群只显示等主席确认，看不到确认按钮", async () => {
+  serve(view({ creator: "别人", actions: [{ id: "p1", message_id: "x1", member_id: "l", kind: "generate_cases", args: { module: "语聊房" }, why: "", status: "pending", result: "" }] }));
+  render(<GroupChat moduleId="m1" />);
+  expect(await screen.findByText("等主席确认")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "确认执行" })).not.toBeInTheDocument();
+});

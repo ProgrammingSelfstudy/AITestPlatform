@@ -26,6 +26,8 @@ pub enum RequestError {
     NotFound,
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("{0}")]
+    BadDevice(String),
     #[error("这个回归请求不是你的节点领走的")]
     NotYours,
     #[error(transparent)]
@@ -40,6 +42,10 @@ pub struct RequestView {
     pub status: String,
     pub detail: String,
     pub requested_at: chrono::DateTime<chrono::Utc>,
+    /// 页面指定的设备；为空表示任意一台能跑的设备
+    pub wanted_serial: Option<String>,
+    /// 实际领走它的设备（运行中、已结束才有）
+    pub serial: Option<String>,
 }
 
 /// 节点领到的回归任务。
@@ -49,17 +55,30 @@ pub struct Claimed {
     pub script_id: Uuid,
     pub project: String,
     pub case_code: String,
+    /// 脚本是哪一端的：节点据此设 HAFA_PLATFORM、打开网页链接
+    pub target: String,
 }
 
 /// 排一个回归请求。脚本必须是已获准；同一脚本在同一节点上不能重复排。
-pub async fn create(pool: &PgPool, script_id: Uuid, node_id: Uuid) -> Result<Uuid, RequestError> {
+/// `serial` 指定设备：必须是这个节点上的设备，且平台和脚本的端一致（iOS 脚本只能在 iOS 设备上跑）。
+pub async fn create(pool: &PgPool, script_id: Uuid, node_id: Uuid, serial: Option<&str>) -> Result<Uuid, RequestError> {
     let mut tx = pool.begin().await?;
-    let status: Option<String> = sqlx::query_scalar("select status from scripts where id = $1 for share").bind(script_id).fetch_optional(&mut *tx).await?;
-    let status = status.ok_or(RequestError::ScriptNotFound)?;
+    let row: Option<(String, String)> = sqlx::query_as("select status, target from scripts where id = $1 for share").bind(script_id).fetch_optional(&mut *tx).await?;
+    let (status, target) = row.ok_or(RequestError::ScriptNotFound)?;
     if status != "approved" {
         return Err(RequestError::NotApproved(status));
     }
-    let inserted = sqlx::query_scalar("insert into regression_requests (script_id, node_id) values ($1, $2) returning id").bind(script_id).bind(node_id).fetch_one(&mut *tx).await;
+    let serial = serial.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(serial) = serial {
+        let platform: Option<String> = sqlx::query_scalar("select platform from devices where node_id = $1 and serial = $2").bind(node_id).bind(serial).fetch_optional(&mut *tx).await?;
+        let platform = platform.ok_or_else(|| RequestError::BadDevice("这个节点上没有指定的设备".into()))?;
+        let need = target.split('_').next().unwrap_or_default();
+        if platform != need {
+            let name = |p: &str| if p == "ios" { "iOS" } else { "安卓" };
+            return Err(RequestError::BadDevice(format!("这是{}的脚本，指定的设备是{}设备，跑不了", name(need), name(&platform))));
+        }
+    }
+    let inserted = sqlx::query_scalar("insert into regression_requests (script_id, node_id, wanted_serial) values ($1, $2, $3) returning id").bind(script_id).bind(node_id).bind(serial).fetch_one(&mut *tx).await;
     match inserted {
         Ok(id) => {
             tx.commit().await?;
@@ -148,8 +167,8 @@ pub async fn claim(pool: &PgPool, node_id: Uuid, serial: &str) -> Result<Option<
 
     // 先锁设备行：和派发 run 串行化。只排除离线设备；「是否被占用」按事实（活跃 run、运行中的回归）判断，
     // 不看 devices.status：这一列里的 busy 本身就可能是上一次没回报的回归留下的
-    let device: Option<(Uuid, String)> = sqlx::query_as("select id, status from devices where node_id = $1 and serial = $2 for update").bind(node_id).bind(serial).fetch_optional(&mut *tx).await?;
-    let Some((device_id, status)) = device else { return Ok(None) };
+    let device: Option<(Uuid, String, String)> = sqlx::query_as("select id, status, platform from devices where node_id = $1 and serial = $2 for update").bind(node_id).bind(serial).fetch_optional(&mut *tx).await?;
+    let Some((device_id, status, platform)) = device else { return Ok(None) };
     if status == "offline" {
         return Ok(None);
     }
@@ -169,15 +188,21 @@ pub async fn claim(pool: &PgPool, node_id: Uuid, serial: &str) -> Result<Option<
 
     loop {
         let row = sqlx::query(
-            "select q.id, q.script_id, s.status as script_status, p.name as project, c.code
+            "select q.id, q.script_id, s.status as script_status, s.target, p.name as project, c.code
              from regression_requests q
              join scripts s on s.id = q.script_id
              join test_cases c on c.id = s.case_id
              join projects p on p.id = c.project_id
              where q.node_id = $1 and q.status = 'queued'
+               -- 只领这台设备能跑的端：iOS 的脚本只在 iOS 设备上跑，安卓的只在安卓手机上跑
+               and split_part(s.target, '_', 1) = $2
+               -- 页面指定了设备的，只给那台设备
+               and (q.wanted_serial is null or q.wanted_serial = $3)
              order by q.requested_at, q.id for update of q skip locked limit 1",
         )
         .bind(node_id)
+        .bind(&platform)
+        .bind(serial)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
@@ -193,7 +218,7 @@ pub async fn claim(pool: &PgPool, node_id: Uuid, serial: &str) -> Result<Option<
         // 真正改一下设备行：只锁不改的话，并发里正在选设备的派发查询沿用旧快照，可能仍把这台设备选走
         sqlx::query("update devices set status = 'busy' where id = $1").bind(device_id).execute(&mut *tx).await?;
         tx.commit().await?;
-        return Ok(Some(Claimed { id, script_id: row.try_get("script_id")?, project: row.try_get("project")?, case_code: row.try_get("code")? }));
+        return Ok(Some(Claimed { id, script_id: row.try_get("script_id")?, project: row.try_get("project")?, case_code: row.try_get("code")?, target: row.try_get("target")? }));
     }
 }
 
@@ -219,13 +244,13 @@ pub async fn finish(pool: &PgPool, node_id: Uuid, id: Uuid, finished: bool, deta
 /// 每个脚本最近一次回归请求，按脚本编号。
 pub async fn latest(pool: &PgPool, script_ids: &[Uuid]) -> Result<std::collections::HashMap<Uuid, RequestView>, sqlx::Error> {
     let rows = sqlx::query(
-        "select distinct on (script_id) script_id, id, node_id, status, detail, requested_at
+        "select distinct on (script_id) script_id, id, node_id, status, detail, requested_at, wanted_serial, serial
          from regression_requests where script_id = any($1) order by script_id, requested_at desc, id",
     )
     .bind(script_ids)
     .fetch_all(pool)
     .await?;
     rows.iter()
-        .map(|row| Ok((row.try_get("script_id")?, RequestView { id: row.try_get("id")?, node_id: row.try_get("node_id")?, status: row.try_get("status")?, detail: row.try_get("detail")?, requested_at: row.try_get("requested_at")? })))
+        .map(|row| Ok((row.try_get("script_id")?, RequestView { id: row.try_get("id")?, node_id: row.try_get("node_id")?, status: row.try_get("status")?, detail: row.try_get("detail")?, requested_at: row.try_get("requested_at")?, wanted_serial: row.try_get("wanted_serial")?, serial: row.try_get("serial")? })))
         .collect()
 }

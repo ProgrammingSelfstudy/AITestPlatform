@@ -75,9 +75,10 @@ impl RealExecutor {
     }
 
     /// 执行后恢复环境：App 执行按原来的方式收尾；浏览器网页执行只关掉浏览器。
-    async fn finish_device(&self, serial: &str, browser: Option<&str>) -> SetupResult {
+    async fn finish_device(&self, serial: &str, browser: Option<&str>, ios: bool) -> SetupResult {
         let Some(browser) = browser else { return self.teardown(serial).await };
-        match device::Android::new(serial).stop_app(browser).await {
+        let stopped = if ios { device::ios_sim::IosSim::new(serial).stop_app(browser).await } else { device::Android::new(serial).stop_app(browser).await };
+        match stopped {
             Ok(()) => SetupResult::Ok,
             Err(e) => {
                 tracing::warn!("关闭手机浏览器失败：{e}");
@@ -87,21 +88,99 @@ impl RealExecutor {
     }
 
     /// 浏览器网页执行的前置：重新打开浏览器并进到测试链接。需要账号的用例服务端建任务时就跳过了。
-    async fn setup_web(&self, a: &RunAssign, rep: &Reporter, dev: &dyn DeviceApi, browser: &str, url: &str) -> Option<(i32, Vec<(String, String)>)> {
-        if a.lease_id.is_some() {
-            rep.blocked(BlockedReason::Setup, "手机浏览器里的网页用例暂不支持需要账号的".into());
+    async fn setup_web<F>(
+        &self, a: &RunAssign, rep: &Reporter, dev: &dyn DeviceApi, browser: &str, url: &str, ios: Option<&device::ios_sim::IosSim>,
+        send: impl FnOnce(reqwest::RequestBuilder) -> F + Send,
+    ) -> Option<(i32, Vec<(String, String)>)>
+    where
+        F: Future<Output = reqwest::Result<reqwest::Response>> + Send,
+    {
+        // 账号从平台的账号池里取；安卓浏览器的登录态还没法清理，暂时只有 iOS 模拟器支持
+        let mut secrets = Vec::new();
+        let mut account = None;
+        if let Some(lease_id) = a.lease_id {
+            if ios.is_none() {
+                rep.blocked(BlockedReason::Setup, "安卓手机浏览器里的网页用例暂不支持需要账号的".into());
+                return None;
+            }
+            match self.fetch_account(lease_id, rep.node_id(), send).await {
+                Ok(acc) => {
+                    secrets.push((acc.username.clone(), "{{account.username}}".into()));
+                    secrets.push((acc.password.clone(), "{{account.password}}".into()));
+                    account = Some(acc);
+                }
+                Err(detail) => {
+                    rep.blocked(BlockedReason::Setup, detail);
+                    return None;
+                }
+            }
+        }
+        // iOS 网页的前置整个交给自动化层的网页准备（和回归脚本同一份）：已登录就走公共退出登录流程、切测试环境；
+        // 要求账号又不是登录类用例的，再用公共登录流程登录好，执行员从已登录的首页开始，轨迹里没有登录步骤
+        let login_with = account.filter(|_| !a.self_login);
+        if ios.is_some() && self.0.python.is_empty() && login_with.is_some() {
+            rep.blocked(BlockedReason::Setup, "需要登录的网页用例要配置 HAFA_PYTHON：网页登录流程在自动化脚本里".into());
             return None;
+        }
+        if ios.is_some() && !self.0.python.is_empty() {
+            let mut s = SetupSpec::new(&self.0.python, &self.0.automation_dir, &a.device_serial, device::ios_sim::SAFARI, "");
+            s.state_dir = self.0.state_dir.clone();
+            s.case = Some(a.case.code.clone());
+            s.base_env.extend([("HAFA_PLATFORM".into(), "ios_sim".into()), ("HAFA_APP_URL".into(), url.to_string())]);
+            // setup_runner 只脱敏至少三个字符的值：更短的凭证只上报固定文字
+            let show_details = login_with.as_ref().is_none_or(|acc| acc.username.chars().count() >= 3 && acc.password.chars().count() >= 3);
+            rep.log("info", if login_with.is_some() { "[setup] 网页前置：退出已有登录、切测试环境，再用公共登录流程登录本次账号" } else { "[setup] 网页前置：退出已有登录、切测试环境" }.into());
+            s.account = login_with;
+            let shared_dir = self.0.runs_dir.join(".shared").join(a.run_id.to_string());
+            match crate::selfcheck_run::prepare_shared(&self.0.platform_http, &self.0.node_token, rep.node_id(), ("run_id", a.run_id), &shared_dir).await {
+                Ok(Some(dir)) => s.base_env.push(("HAFA_SHARED_DIR".into(), dir.to_string_lossy().into_owned())),
+                Ok(None) => {}
+                Err(e) => {
+                    rep.blocked(BlockedReason::Setup, format!("{e:#}"));
+                    return None;
+                }
+            }
+            let r = run_setup(&s, |e| if show_details { rep.log("info", format!("[setup] {}", e.msg)) }).await;
+            let _ = std::fs::remove_dir_all(&shared_dir);
+            if r != SetupResult::Ok {
+                let _ = dev.stop_app(browser).await;
+                let detail = if show_details { format!("网页前置准备或登录没有成功：{r:?}") } else { "网页前置准备或登录没有成功".into() };
+                rep.blocked(BlockedReason::Setup, detail);
+                return None;
+            }
+            return Some((0, secrets));
         }
         if let Err(e) = dev.stop_app(browser).await {
             rep.blocked(BlockedReason::Setup, format!("执行前关闭手机浏览器失败：{e}"));
             return None;
         }
-        if let Err(e) = dev.shell(&device::open_url_command(browser, url)).await {
+        if let Err(e) = dev.open_url(browser, url).await {
             rep.blocked(BlockedReason::Setup, format!("用手机浏览器打开测试链接失败：{}", e.to_string().replace(url, without_query(url))));
             return None;
         }
         rep.log("info", format!("[setup] 已用 {browser} 打开测试链接"));
-        Some((self.0.bottom_shift.get(&a.device_serial).copied().unwrap_or(0), vec![]))
+        if let Some(sim) = ios {
+            if let Err(e) = device::ios_sim::ensure_english_keyboard(&a.device_serial).await {
+                rep.blocked(BlockedReason::Setup, format!("把模拟器键盘切成英文失败（中文输入法会把「.」输成「。」）：{e}"));
+                return None;
+            }
+            // 每条用例都从「未登录」开始，并且只在测试环境里测（页面默认是正式环境）
+            let prepared = async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                sim.reset_web_state().await?;
+                sim.ensure_hafa_test_env().await
+            }
+            .await;
+            // 前置准备的 Appium 会话用完就关，执行员的设备服务会自己再建
+            sim.close_session().await;
+            if let Err(e) = prepared {
+                rep.blocked(BlockedReason::Setup, format!("没能切到测试环境，不执行（不能在正式环境里测）：{e}"));
+                return None;
+            }
+            rep.log("info", "[setup] 已清掉登录状态，并切到测试环境（页面显示 Switch to release environment）".into());
+            return Some((0, secrets));
+        }
+        Some((self.0.bottom_shift.get(&a.device_serial).copied().unwrap_or(0), secrets))
     }
 
     pub(crate) async fn teardown_generic(&self, dev: &dyn DeviceApi) -> SetupResult {
@@ -318,6 +397,16 @@ impl RealExecutor {
         let send = Arc::new(send);
         // 手机浏览器里的网页执行：不装包、不做 App 的登录准备
         let web = a.web_url.clone().filter(|_| a.target.is_web());
+        // iOS 端在 iOS 模拟器里跑（经 Appium），目前只支持打开链接的网页
+        let ios = a.target.is_ios();
+        if ios && web.is_none() {
+            return rep.blocked(BlockedReason::Setup, "iOS 目前只支持在模拟器 Safari 里打开链接的网页用例".into());
+        }
+        if ios {
+            if let Err(e) = device::ios_sim::ensure_appium().await {
+                return rep.blocked(BlockedReason::Setup, format!("iOS 模拟器要用 Appium：{e}"));
+            }
+        }
         if let Some(package) = a.package.as_ref().filter(|_| web.is_none()) {
             rep.log("info", "[setup] 准备本任务的测试包（先卸载再安装）".into());
             match crate::package::ensure_installed(&crate::package::Tools::from_env(), &c.state_dir, &c.runs_dir, &serial, package, &c.package).await {
@@ -325,12 +414,17 @@ impl RealExecutor {
                 Err(why) => return rep.blocked(BlockedReason::Setup, why),
             }
         }
-        let browser = browser_package();
+        let browser = if ios { device::ios_sim::SAFARI.to_string() } else { browser_package() };
         let prepared = match &web {
-            Some(url) => self.setup_web(&a, &rep, &device::Android::new(&serial), &browser, url).await,
+            Some(url) if ios => {
+                let sim = device::ios_sim::IosSim::new(&serial);
+                self.setup_web(&a, &rep, &sim, &browser, url, Some(&sim), &*send).await
+            }
+            Some(url) => self.setup_web(&a, &rep, &device::Android::new(&serial), &browser, url, None, &*send).await,
             None => self.setup(&a, &rep, &*send).await,
         };
         let Some((bottom_shift, secrets)) = prepared else { return };
+        rep.set_secrets(&secrets);
 
         // 通用模式的前置准备不处理登录：领到账号的用例，让执行员先退出手机上已有的登录，再用邮箱登录本次的账号
         let walkthrough = a.kind == RunKind::Walkthrough;
@@ -348,7 +442,7 @@ impl RealExecutor {
         let secrets_file = match write_secrets_file(&c.runs_dir, a.run_id, &secrets) {
             Ok(f) => f,
             Err(e) => {
-                self.finish_device(&serial, web.as_ref().map(|_| browser.as_str())).await;
+                self.finish_device(&serial, web.as_ref().map(|_| browser.as_str()), ios).await;
                 return rep.blocked(BlockedReason::Other, format!("写脱敏清单失败：{e}"));
             }
         };
@@ -367,7 +461,7 @@ impl RealExecutor {
                 ("HAFA_APP_PACKAGE".into(), if web.is_some() { browser.clone() } else { c.package.clone() }),
                 ("HAFA_APP_ACTIVITY".into(), if web.is_some() { String::new() } else { c.activity.clone() }),
                 ("HAFA_BOTTOM_SHIFT".into(), bottom_shift.to_string()),
-            ]).chain(web.iter().map(|url| ("HAFA_APP_URL".into(), url.clone()))).chain(crate::params::mcp_env()).collect(),
+            ]).chain(ios.then(|| ("HAFA_PLATFORM".to_string(), "ios_sim".to_string()))).chain(web.iter().map(|url| ("HAFA_APP_URL".into(), url.clone()))).chain(crate::params::mcp_env()).collect(),
         };
         // Gemini（agy）执行员用的设备服务参数和 Codex 完全一样，只是换一个执行循环
         let agy_exec = (a.executor.source == ModelSource::Agy).then(|| {
@@ -396,7 +490,11 @@ impl RealExecutor {
         o.reasoning_effort = a.executor.effort.clone();
         o.timeout = Duration::from_secs(u64::from(limits.timeout_s));
         let know = AppKnowledge { info: if web.is_some() { String::new() } else { c.app_info.clone() }, verified: vec![] };
-        let hints = if c.hafa_hints && web.is_none() {
+        let hints = if ios {
+            // 模拟器的屏幕尺寸和安卓测试机不同：不建 Appium 会话，用 simctl 截一张图读出来
+            let (w, h) = device::ios_sim::screen_pixels(&serial).await.unwrap_or((1206, 2622));
+            generic_device_hints(w, h, 0)
+        } else if c.hafa_hints && web.is_none() {
             device_hints(c.screen.0, c.screen.1, bottom_shift)
         } else {
             generic_device_hints(c.screen.0, c.screen.1, bottom_shift)
@@ -405,7 +503,9 @@ impl RealExecutor {
         if walkthrough {
             prompt.push_str(WALKTHROUGH_NOTE);
         }
-        if let Some(url) = &web {
+        if let (Some(url), true) = (&web, ios) {
+            prompt.push_str(&format!("\n\n本次在 iOS 模拟器的 Safari 里测网页，页面已经打开：{}\n只在这个网页里操作；launch_app / restart_app 会重新打开它。iOS 没有返回键，back 是从屏幕左边缘往右滑。", without_query(url)));
+        } else if let Some(url) = &web {
             prompt.push_str(&format!("\n\n本次在安卓手机浏览器里测网页，页面已经打开：{}\n只在这个网页里操作；launch_app / restart_app 会重新打开它。", without_query(url)));
         } else if a.target.is_web() {
             prompt.push_str("\n\n本次测的是被测 App 内嵌的网页：按步骤从 App 里进入，不要打开手机浏览器。");
@@ -415,7 +515,11 @@ impl RealExecutor {
             let (dir, rep, base, token, send) = (run_dir.clone(), rep.clone(), c.platform_http.clone(), c.node_token.clone(), send.clone());
             async move { upload_recordings(&dir, &rep, &base, &token, &*send).await }
         };
-        let mut recorder = Recorder::start(&serial, &run_dir, adb, device.clone(), move |msg| warnings.recording_warn(msg), upload).await;
+        let mut recorder = if ios {
+            Recorder::start_ios(&serial, &run_dir, device.clone(), move |msg| warnings.recording_warn(msg), upload).await
+        } else {
+            Recorder::start(&serial, &run_dir, adb, device.clone(), move |msg| warnings.recording_warn(msg), upload).await
+        };
         rep.log("info", "执行员开始".into());
         let execution_dir = run_dir.clone();
         let execution = track_execution(
@@ -436,7 +540,7 @@ impl RealExecutor {
         if let Some(f) = &secrets_file {
             let _ = std::fs::remove_file(f); // MCP 没来得及读也不留明文
         }
-        let teardown = self.finish_device(&serial, web.as_ref().map(|_| browser.as_str())).await;
+        let teardown = self.finish_device(&serial, web.as_ref().map(|_| browser.as_str()), ios).await;
         drop(device);
         recorder.wait_for_upload().await;
         if teardown != SetupResult::Ok {
@@ -524,6 +628,7 @@ impl RealExecutor {
         let cost = outcome.cost_usd.map_or_else(|| "未返回".to_owned(), |usd| format!("{usd:.6} 美元"));
         rep.log("info", format!("判定结束，用时 {:.1} 秒，折算费用 {cost}", outcome.wall_s));
         if outcome.status != JudgeStatus::Completed {
+            rep.save_judge_output(run_dir, 0, &outcome.reason, &outcome.raw);
             rep.log("warn", outcome.reason);
         }
         rep.judge_done(outcome.status, outcome.final_result, outcome.items);
@@ -581,6 +686,7 @@ impl RealExecutor {
             rep.log("info", format!("判定员 {} 评审结束：{:?}，用时 {:.1} 秒，折算费用 {cost}", seq + 1, outcome.final_result, outcome.wall_s));
             if outcome.status != JudgeStatus::Completed {
                 rep.log("warn", format!("判定员 {} 没有完成评审：{}", seq + 1, outcome.reason));
+                rep.save_judge_output(run_dir, seq, &outcome.reason, &outcome.raw);
             }
             opinions.push(JudgeOpinion {
                 seq: seq as u32,

@@ -63,20 +63,17 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         // 模块群聊：查看公开；组建、绑角色、开停、发言只有建群人能做（群里 AI 用的是他的节点和额度）
         .route("/api/groups", get(crate::groups::api::api_list).post(crate::groups::api::api_create).route_layer(authorize_write.clone()))
         .route("/api/decisions", get(crate::groups::api::api_decisions))
-        .route("/api/feishu", get(crate::feishu::api_status))
-        // 飞书机器人：只给管理员写；地址和密钥只进本机文件，任何接口都不返回
-        .route("/api/feishu/robots/{key}", post(crate::feishu::api_set_robot).route_layer(authorize_write.clone()))
-        .route("/api/feishu/robots/{key}/delete", post(crate::feishu::api_delete_robot).route_layer(authorize_write.clone()))
-        .route("/api/feishu/robots/{key}/test", post(crate::feishu::api_test_robot).route_layer(authorize_write.clone()))
-        .route("/api/feishu/mirror", post(crate::feishu::api_set_mirror).route_layer(authorize_write.clone()))
         .route("/api/groups/{id}", get(crate::groups::api::api_view))
         .route("/api/groups/{id}/members/{member}/bind", post(crate::groups::api::api_bind).route_layer(authorize_write.clone()))
         .route("/api/groups/{id}/control", post(crate::groups::api::api_control).route_layer(authorize_write.clone()))
         .route("/api/groups/{id}/messages", post(crate::groups::api::api_post).route_layer(authorize_write.clone()))
         .route("/api/groups/{id}/actions/{action}/answer", post(crate::groups::api::api_answer).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/actions/{action}/confirm", post(crate::groups::api::api_confirm).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/actions/{action}/dismiss", post(crate::groups::api::api_dismiss).route_layer(authorize_write.clone()))
         // OpenAI 服务端角色、每月上限、按人用量；任何接口都不返回 Key
         .route("/api/openai", get(crate::openai_routes::api_overview))
         .route("/api/openai/cap", post(crate::openai_routes::api_set_cap).route_layer(authorize_write.clone()))
+        .route("/api/openai/summary", post(crate::openai_routes::api_set_summary).route_layer(authorize_write.clone()))
         .route("/api/openai/roles", post(crate::openai_routes::api_create_role).route_layer(authorize_write.clone()))
         .route("/api/openai/roles/{id}/update", post(crate::openai_routes::api_update_role).route_layer(authorize_write.clone()))
         .route("/api/openai/roles/{id}/delete", post(crate::openai_routes::api_delete_role).route_layer(authorize_write.clone()))
@@ -88,7 +85,11 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/configs/{code}/items", post(crate::configs::api_create_item))
         .route("/api/configs/{code}/items/{id}/update", post(crate::configs::api_update_item))
         .route("/api/configs/{code}/items/{id}/delete", post(crate::configs::api_delete_item))
+        .route("/api/projects", post(crate::projects::api_create))
         .route("/api/projects/{project}/modules", post(crate::modules::api_create_module).route_layer(authorize_write.clone()).get(crate::modules::api_list))
+        // 需求文档：每份归一个模块；单份最多 20 万字，正文 JSON 给 2MB 余量
+        .route("/api/projects/{project}/docs", get(crate::project_docs::api_list).post(crate::project_docs::api_upload).route_layer(authorize_write.clone()).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
+        .route("/api/projects/{project}/docs/{id}/summarize", post(crate::project_docs::api_resummarize).route_layer(authorize_write.clone()))
         .route(
             "/api/projects/{project}/casegen-requests",
             post(crate::modules::api_create_request)
@@ -135,10 +136,6 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
-        .route("/api/admin/chat", get(crate::admin::api_chat))
-        .route("/api/admin/messages", post(crate::admin::api_send).route_layer(authorize_write.clone()))
-        .route("/api/admin/proposals/{id}/confirm", post(crate::admin::api_confirm).route_layer(authorize_write.clone()))
-        .route("/api/admin/proposals/{id}/dismiss", post(crate::admin::api_dismiss))
         .route("/api/nodes/{id}/apps", get(node_apps))
         .route("/api/nodes/{id}/apps/{source}/scan", post(scan_node_app))
         .route("/api/nodes/{id}/roles/init-template", post(init_node_roles).route_layer(authorize_write.clone()))
@@ -178,6 +175,10 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/regression-requests/{id}/cancel", post(crate::scripts_api::cancel_request).route_layer(authorize_write.clone()))
         .route("/api/regression-requests/{id}/result", put(crate::scripts_api::finish_request))
         .route("/api/node/regression-requests/claim", put(crate::scripts_api::claim_request))
+        .route("/api/node/scripts/{id}/account-hold", put(crate::script_accounts::hold_api))
+        .route("/api/node/shared-scripts", get(crate::scripts_api::shared_scripts))
+        .route("/api/node/account-holds/{id}/credentials", get(crate::script_accounts::credentials_api))
+        .route("/api/node/account-holds/{id}/release", put(crate::script_accounts::release_api))
         .route("/api/node/regression-requests/abandon", put(crate::scripts_api::abandon_requests))
         .route("/api/scripts/{id}/heal-source", get(crate::scripts_api::heal_source))
         .route("/api/scripts/{id}/triage", put(crate::scripts_api::submit_triage))
@@ -284,7 +285,7 @@ fn find_model<'a>(role: &'a RoleConfig, name: &str) -> Option<&'a protocol::Role
 }
 
 /// 目前节点真正能跑的来源组合；还没有运行器的来源不让进配置，免得页面上能选、实际跑不了。
-fn source_supported(role: &RoleConfig) -> bool {
+pub(crate) fn source_supported(role: &RoleConfig) -> bool {
     use ModelSource::{Agy, ClaudeCli, OpenAiApi};
     // GPT 只用 OpenAI API：本机 ChatGPT 登录（codex_exec）已停用，任何岗位都不能选
     match role.slot {
@@ -1402,10 +1403,8 @@ mod evidence_tests {
                 conns: Default::default(),
                 roles: Default::default(),
                 apps: Default::default(),
-                admin_asks: Default::default(),
                 group_turns: Default::default(),
                 openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
-                feishu_file: std::sync::RwLock::new(crate::feishu::config_file()),
             })),
             Paths {
                 models: PathBuf::new(),

@@ -1,15 +1,15 @@
-import IdentityHint from "./IdentityHint";
-import { NEED_LOGIN_MESSAGE, useRememberedUserName } from "./identity";
+import { currentProject } from "./project";
+import { useRememberedUserName } from "./identity";
 import { Button, Empty, Input, Modal, Segmented, Select, Skeleton, Space, Table, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useMemo, useState } from "react";
-import { cancelRegression, decideScript, fetchNodes, fetchScripts, requestRegression, type RegressionRequest, type ScriptRow, type ScriptStatus, type Triage } from "./api";
+import { cancelRegression, decideScript, fetchNodes, fetchScripts, requestRegression, type Device, type NodeView, type RegressionRequest, type ScriptRow, type ScriptStatus, type Triage } from "./api";
 import { readReviewToken, rememberReviewToken, writeTokenAction } from "./reviewLogic";
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { formatDate, LoadError, Pill, type PillKind } from "./runUi";
 import { usePolling } from "./usePolling";
+import { targetText } from "./targets";
 
-const PROJECT = "hafa";
 const REFRESH_MS = 5000;
 
 // 脚本状态不是用例结论：「已获准」只表示这个版本可以被平台选来回归，不是测试通过
@@ -47,6 +47,33 @@ const REQUEST: Record<RegressionRequest["status"], { kind: PillKind; text: strin
   cancelled: { kind: "cancelled", text: "已取消" },
 };
 
+/** 设备名：型号加平台，认不出来就用序列号的前 8 位 */
+function deviceName(device: Device | undefined, serial: string): string {
+  if (!device) return serial.slice(0, 8);
+  const platform = device.platform === "ios" ? "iOS" : "安卓";
+  return `${device.model ?? serial.slice(0, 8)}（${platform}）`;
+}
+
+/** 请求状态文字：带上指定的或正在用的设备 */
+function requestText(q: RegressionRequest, nodes: NodeView[] | null | undefined): string {
+  const devices = nodes?.find((candidate) => candidate.node_id === q.node_id)?.devices ?? [];
+  const name = (serial: string) => deviceName(devices.find((d) => d.serial === serial), serial);
+  if (q.status === "queued" && q.wanted_serial) return `排队，等 ${name(q.wanted_serial)} 领取`;
+  if (q.status === "queued") return "排队，等空闲设备领取";
+  if (q.status === "running" && q.serial) return `${name(q.serial)} 正在回归`;
+  return REQUEST[q.status].text;
+}
+
+/** 回归能用的设备：只列平台对得上的（iOS 脚本只能在 iOS 设备上跑），离线的不能选 */
+export function regressDeviceOptions(script: Pick<ScriptRow, "target">, devices: Device[]) {
+  const platform = (script.target ?? "android_app").startsWith("ios") ? "ios" : "android";
+  const usable = devices.filter((d) => d.platform === platform);
+  return [
+    { value: "", label: usable.length ? `任意一台空闲的${platform === "ios" ? " iOS " : "安卓"}设备` : `这个节点上没有${platform === "ios" ? " iOS " : "安卓"}设备` },
+    ...usable.map((d) => ({ value: d.serial, label: `${deviceName(d, d.serial)} · ${d.status === "offline" ? "离线" : d.status === "busy" ? "忙，排队等它空出来" : "空闲"}`, disabled: d.status === "offline" })),
+  ];
+}
+
 // 自愈分诊的结论。「定位失效」只产出候选，不代表已经修好；「业务行为错误」说明失败是对的
 const TRIAGE: Record<Triage["verdict"], { kind: PillKind; text: (t: Triage) => string }> = {
   locator_broken: { kind: "info", text: (t) => `定位失效，已产出修复候选 v${t.healed_version ?? "?"}` },
@@ -65,7 +92,7 @@ interface Pending {
   action: Action;
 }
 
-/** 发起回归或取消排队：先选节点（取消不用），再填「我是谁」（名字，记在本浏览器 1 年）。 */
+/** 发起回归或取消排队：先选节点（取消不用），以当前登录的账号发起。 */
 interface RegressPending {
   script: ScriptRow;
   cancel: boolean;
@@ -166,8 +193,11 @@ function matchesView(row: ScriptRow, view: ViewFilter): boolean {
   }
 }
 
+/** 模块筛选里「未分模块」的值（不会和模块 id 撞上） */
+const NO_MODULE = "__none__";
+
 export default function ScriptsPage() {
-  const load = useCallback((signal: AbortSignal) => fetchScripts(PROJECT, signal), []);
+  const load = useCallback((signal: AbortSignal) => fetchScripts(currentProject(), signal), []);
   const { data, error, reload } = usePolling(load, REFRESH_MS);
   const [pending, setPending] = useState<Pending | null>(null);
   const [reason, setReason] = useState("");
@@ -176,17 +206,41 @@ export default function ScriptsPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [regress, setRegress] = useState<RegressPending | null>(null);
   const [regressNode, setRegressNode] = useState<string | undefined>();
-  const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();
+  // 指定设备；"" 表示任意一台能跑这一端的空闲设备
+  const [regressSerial, setRegressSerial] = useState<string>("");
+  const { name: userName } = useRememberedUserName();
   const [regressToken, setRegressToken] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [viewFilter, setViewFilter] = useState<ViewFilter>("all");
+  // 脚本库按「项目 → 模块」看：项目是右上角选的，这里再选模块（"" 全部，NO_MODULE 未分模块）
+  const [moduleFilter, setModuleFilter] = useState<string>("");
   const loadNodes = useCallback((signal: AbortSignal) => fetchNodes(signal), []);
   const { data: nodes } = usePolling(loadNodes, REFRESH_MS);
 
   const scriptById = useMemo(() => new Map((data ?? []).map((s) => [s.id, s])), [data]);
 
+  const moduleOptions = useMemo(() => {
+    const byModule = new Map<string, { name: string; count: number }>();
+    let loose = 0;
+    for (const row of data ?? []) {
+      if (!row.module_id) { loose += 1; continue; }
+      const m = byModule.get(row.module_id) ?? { name: row.module_name ?? "（未命名模块）", count: 0 };
+      m.count += 1;
+      byModule.set(row.module_id, m);
+    }
+    const options = [...byModule].sort((a, b) => a[1].name.localeCompare(b[1].name, "zh")).map(([id, m]) => ({ value: id, label: `${m.name}（${m.count}）` }));
+    if (loose > 0) options.push({ value: NO_MODULE, label: `未分模块（${loose}）` });
+    return [{ value: "", label: `全部模块（${data?.length ?? 0}）` }, ...options];
+  }, [data]);
+  // 选的模块没有了（换项目、模块被删）就回到全部
+  const activeModule = moduleOptions.some((o) => o.value === moduleFilter) ? moduleFilter : "";
+  const inModule = useMemo(
+    () => (data ?? []).filter((row) => activeModule === "" || (activeModule === NO_MODULE ? !row.module_id : row.module_id === activeModule)),
+    [data, activeModule],
+  );
+
   const counts = useMemo(() => {
-    const list = data ?? [];
+    const list = inModule;
     let approved = 0;
     let selfCheckPassed = 0;
     let regFailed = 0;
@@ -203,14 +257,14 @@ export default function ScriptsPage() {
       if (needsAttention(row)) attention += 1;
     }
     return { approved, selfCheckPassed, regFailed, triageBug, triageUnsure, attention };
-  }, [data]);
+  }, [inModule]);
 
   // 先按状态与关注视图筛选，再按处理优先级稳定排序
   const filteredRows = useMemo(() => {
-    return [...(data ?? [])]
+    return [...inModule]
       .filter((row) => (statusFilter === "all" || row.status === statusFilter) && matchesView(row, viewFilter))
       .sort((a, b) => rowPriority(a) - rowPriority(b));
-  }, [data, statusFilter, viewFilter]);
+  }, [inModule, statusFilter, viewFilter]);
 
   function resetFilters() {
     setStatusFilter("all");
@@ -285,7 +339,10 @@ export default function ScriptsPage() {
 
   function openRegress(script: ScriptRow, cancel: boolean) {
     setActionError(null);
-    setRegressNode(undefined);
+    // 单机部署通常只有一个在线节点：直接选上
+    const online = nodes?.filter((candidate) => candidate.online) ?? [];
+    setRegressNode(online.length === 1 ? online[0].node_id : undefined);
+    setRegressSerial("");
     setRegressToken(false);
     setRegress({ script, cancel });
   }
@@ -303,7 +360,7 @@ export default function ScriptsPage() {
       return;
     }
     if (!personal) {
-      setActionError("请填「我是谁」（你的名字）");
+      setActionError("请先在右上角登录");
       return;
     }
     const token = enteredToken ?? readReviewToken();
@@ -321,7 +378,7 @@ export default function ScriptsPage() {
       if (regress.cancel) {
         await cancelRegression(regress.script.last_request!.id, token, personal);
       } else {
-        await requestRegression(regress.script.id, regressNode!, token, personal);
+        await requestRegression(regress.script.id, regressNode!, token, personal, regressSerial || null);
       }
       closeRegress();
     } catch (err) {
@@ -384,6 +441,11 @@ export default function ScriptsPage() {
             <div className="script-case-head">
               <span className="code-tag">{row.case_code}</span>
               <span className="mono script-version">v{row.version}</span>
+              {row.shared_flow && (
+                <span className="script-heal-tag" title="获准后被其他用例的前置准备调用；登录页改版只修这一个脚本">
+                  {row.shared_flow === "login" ? "公共登录" : "公共退出登录"}
+                </span>
+              )}
               {row.healed_from && (
                 <span className="script-heal-tag" title="自愈产出的候选，要重新自检、人工获准">
                   修自 v{parent?.version ?? "?"}
@@ -394,6 +456,18 @@ export default function ScriptsPage() {
           </div>
         );
       },
+    },
+    {
+      title: "模块",
+      key: "module",
+      width: 140,
+      render: (_, row) => <span title={row.module_name ?? undefined}>{row.module_name ?? "未分模块"}</span>,
+    },
+    {
+      title: "端",
+      key: "target",
+      width: 96,
+      render: (_, row) => targetText(row.target ?? undefined),
     },
     {
       title: "状态",
@@ -415,7 +489,7 @@ export default function ScriptsPage() {
         return (
           <div className="script-regression-cell">
             <div className="script-pill-stack">
-              {active && q && <Pill kind={REQUEST[q.status].kind}>{REQUEST[q.status].text}</Pill>}
+              {active && q && <Pill kind={REQUEST[q.status].kind}>{requestText(q, nodes)}</Pill>}
               {failedRequest && q && <Pill kind={REQUEST.failed.kind} title={q.detail}>{REQUEST.failed.text}</Pill>}
               {!active && r && <Pill kind={r.passed ? "passed" : "failed"}>{r.passed ? "回归通过" : "回归失败"}</Pill>}
               {triage && (
@@ -505,9 +579,9 @@ export default function ScriptsPage() {
     <div className="scripts-page">
       <div className="page-heading">
         <div className="page-title-block">
-          <Typography.Title level={3}>回归脚本</Typography.Title>
+          <Typography.Title level={3}>脚本库</Typography.Title>
           <p className="page-desc">
-            聚焦需要处理的回归失败、分诊结论与待获准版本；点击顶部摘要卡片或筛选条件可快速定位。
+            项目「{currentProject()}」的全部脚本，按模块查看；项目在右上角切换。聚焦需要处理的回归失败、分诊结论与待获准版本，点击摘要卡片或筛选条件可快速定位。
           </p>
           <details className="scripts-guide">
             <summary>查看流转规则与节点命令行说明</summary>
@@ -557,11 +631,11 @@ export default function ScriptsPage() {
             })}
           </section>
 
-          <section className="card table-card scripts-table-card" aria-label="回归脚本列表">
+          <section className="card table-card scripts-table-card" aria-label="脚本列表">
             <div className="card-header">
               <div className="scripts-card-title-group">
                 <h2 className="card-title">
-                  脚本列表（{filteredRows.length}{isFiltered ? ` / ${data.length}` : ""}）
+                  脚本列表（{filteredRows.length}{isFiltered || activeModule ? ` / ${data.length}` : ""}）
                 </h2>
                 {counts.attention > 0 && !isFiltered && (
                   <span className="scripts-attention-hint">
@@ -570,6 +644,13 @@ export default function ScriptsPage() {
                 )}
               </div>
               <div className="filter-controls">
+                <Select<string>
+                  aria-label="按模块筛选"
+                  value={activeModule}
+                  onChange={setModuleFilter}
+                  style={{ width: 200 }}
+                  options={moduleOptions}
+                />
                 <Select<StatusFilter>
                   aria-label="按脚本状态筛选"
                   value={statusFilter}
@@ -687,20 +768,18 @@ export default function ScriptsPage() {
           </p>
           {!regress.cancel && (
             <Select aria-label="节点" style={{ width: "100%", marginBottom: 12 }} placeholder="选择在线节点" value={regressNode}
-              onChange={setRegressNode} disabled={!nodes || busy}
+              onChange={(value) => { setRegressNode(value); setRegressSerial(""); }} disabled={!nodes || busy}
               options={nodes?.map((candidate) => ({
                 value: candidate.node_id,
                 label: `${candidate.node_id.slice(0, 8)} · ${candidate.online ? `在线，${candidate.devices.length} 台设备` : "离线，无法接收"}`,
                 disabled: !candidate.online,
               })) ?? []} />
           )}
-          <Input aria-label="我是谁" autoComplete="off" maxLength={40} placeholder="我是谁（登录账号名）"
-            value={userName} onChange={(event) => {
-              setUserName(event.target.value);
-              if (actionError === NEED_LOGIN_MESSAGE) setActionError(null);
-            }} />
-          <IdentityHint userName={userName} expiresAt={nameExpiresAt} nameProblem={actionError} onForget={forgetName}
-            onLogin={() => setActionError(null)} />
+          {!regress.cancel && regressNode && (
+            <Select aria-label="设备" style={{ width: "100%", marginBottom: 12 }} value={regressSerial}
+              onChange={setRegressSerial} disabled={busy}
+              options={regressDeviceOptions(regress.script, nodes?.find((candidate) => candidate.node_id === regressNode)?.devices ?? [])} />
+          )}
           {actionError && <div><Typography.Text type="danger">{actionError}</Typography.Text></div>}
         </Modal>
       )}

@@ -93,7 +93,7 @@ test("管理员新增账号：把账号、密码和当前身份提交给接口",
   await user.type(await screen.findByLabelText("账号"), "g2@x.invalid");
   await user.type(screen.getByLabelText("密码"), "pw-secret-1");
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
-  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "g2@x.invalid", password: "pw-secret-1", identities: ["voice_guild_leader"], source: null }));
+  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "g2@x.invalid", password: "pw-secret-1", identities: ["voice_guild_leader"], source: null, project: "hafa" }));
 });
 
 test("账号和密码都必填：空着不提交", async () => {
@@ -166,7 +166,7 @@ test("新增账号时可以一次选多个身份", async () => {
   await user.click(screen.getByRole("combobox", { name: "新账号的用户类型" }));
   await user.click(await screen.findByText("语聊公会长（voice_guild_leader）"));
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
-  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "hg@x.invalid", password: "pw-1", identities: ["voice_host", "voice_guild_leader"], source: null }));
+  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "hg@x.invalid", password: "pw-1", identities: ["voice_host", "voice_guild_leader"], source: null, project: "hafa" }));
 });
 
 test("用户名不能重复：已有同名账号时提示并且不提交", async () => {
@@ -203,7 +203,7 @@ test("新增账号时可以直接选用户来源", async () => {
   await user.click(screen.getByRole("combobox", { name: "新账号的用户来源" }));
   await user.click(await screen.findByText("投流用户"));
   await user.click(screen.getByRole("button", { name: /保\s*存/ }));
-  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "ad1@x.invalid", password: "pw-1", identities: ["normal_user"], source: "ad" }));
+  await waitFor(() => expect(lastBody("/api/account-pool")).toEqual({ username: "ad1@x.invalid", password: "pw-1", identities: ["normal_user"], source: "ad", project: "hafa" }));
 });
 
 test("总览显示每个用户类型下各来源的账号数", async () => {

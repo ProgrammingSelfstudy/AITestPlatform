@@ -21,12 +21,31 @@ def _env(name: str, default: str | None = None) -> str:
     return v
 
 
+# 设备平台：android（默认，adb 真机）/ ios_sim（本机 iOS 模拟器的 Safari，走 Appium）
+PLATFORM = os.environ.get("HAFA_PLATFORM", "android") or "android"
+if PLATFORM not in ("android", "ios_sim"):
+    print(f"HAFA_PLATFORM 只能是 android 或 ios_sim，现在是 {PLATFORM}", file=sys.stderr)
+    raise SystemExit(2)
 SERIAL = _env("HAFA_SERIAL")
-PKG = _env("HAFA_APP_PACKAGE")
-ACT = _env("HAFA_APP_ACTIVITY")
+PKG = _env("HAFA_APP_PACKAGE", "com.apple.mobilesafari" if PLATFORM == "ios_sim" else None)
+# iOS 没有 Activity 的概念
+ACT = _env("HAFA_APP_ACTIVITY") if PLATFORM == "android" else os.environ.get("HAFA_APP_ACTIVITY", "")
+# 网页用例的链接：有它就是网页模式（打开链接代替启动 App）
+APP_URL = os.environ.get("HAFA_APP_URL", "").strip()
 # 底部坐标的设备偏移：带三键导航栏的机型底部内容上移；主测试机为 0
 BOTTOM_SHIFT = int(os.environ.get("HAFA_BOTTOM_SHIFT", "0") or 0)
-dev = AndroidDevice(SERIAL)
+
+
+def make_device(serial: str) -> Device:
+    """按 HAFA_PLATFORM 建设备：Android 用 uiautomator2，iOS 模拟器用 Appium。"""
+    if PLATFORM == "ios_sim":
+        from .device.ios_sim import IosSimDevice
+
+        return IosSimDevice(serial)
+    return AndroidDevice(serial)
+
+
+dev = make_device(SERIAL)
 
 
 def normalize_label(text: str) -> str:

@@ -58,6 +58,9 @@ struct Overview {
     month_spent_usd: f64,
     by_user: Vec<UserSpend>,
     roles: Vec<RoleView>,
+    /// 写需求摘要用的角色（没选为空）和每份摘要的上限
+    summary_role_id: Option<Uuid>,
+    summary_cap_usd: f64,
     /// 当前请求者能不能改（管理员）
     can_write: bool,
 }
@@ -70,7 +73,7 @@ pub(crate) async fn api_overview(State(state): State<ApiState>, headers: HeaderM
     let can_write = require_admin(&state, &headers).await.is_ok();
     let pool = state.app.pool();
     let db = |e| internal("查询 OpenAI 配置失败", e);
-    let cap: i64 = sqlx::query_scalar("select monthly_cap_micro from openai_settings").fetch_one(pool).await.map_err(db)?;
+    let (cap, summary_role_id, summary_cap): (i64, Option<Uuid>, i64) = sqlx::query_as("select monthly_cap_micro, summary_role_id, summary_cap_micro from openai_settings").fetch_one(pool).await.map_err(db)?;
     let users = sqlx::query(
         "select u.name, count(*) as calls, coalesce(sum(coalesce(a.cost_micro, a.reserved_micro)), 0)::bigint as micro
          from api_usage a join users u on u.id = a.user_id
@@ -111,6 +114,8 @@ pub(crate) async fn api_overview(State(state): State<ApiState>, headers: HeaderM
         month_spent_usd: to_usd(spent),
         by_user,
         roles,
+        summary_role_id,
+        summary_cap_usd: to_usd(summary_cap),
         can_write,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)))
@@ -131,6 +136,33 @@ pub(crate) async fn api_set_cap(State(state): State<ApiState>, headers: HeaderMa
         .execute(state.app.pool())
         .await
         .map_err(|e| internal("保存上限失败", e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SummaryBody {
+    role_id: Option<Uuid>,
+    cap_usd: f64,
+}
+
+/// 写需求摘要用哪个角色、每份最多花多少（只给管理员）。
+pub(crate) async fn api_set_summary(State(state): State<ApiState>, headers: HeaderMap, Json(body): Json<SummaryBody>) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    if !(body.cap_usd > 0.0 && body.cap_usd <= 100.0) {
+        return Err(bad("每份摘要上限要大于 0、不超过 100 美元"));
+    }
+    if let Some(id) = body.role_id {
+        let exists: bool = sqlx::query_scalar("select exists(select 1 from server_roles where id = $1 and deleted_at is null)").bind(id).fetch_one(state.app.pool()).await.map_err(|e| internal("查询角色失败", e))?;
+        if !exists {
+            return Err((StatusCode::NOT_FOUND, "没有这个角色".into()));
+        }
+    }
+    sqlx::query("update openai_settings set summary_role_id = $1, summary_cap_micro = $2")
+        .bind(body.role_id)
+        .bind((body.cap_usd * 1e6).round() as i64)
+        .execute(state.app.pool())
+        .await
+        .map_err(|e| internal("保存摘要设置失败", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

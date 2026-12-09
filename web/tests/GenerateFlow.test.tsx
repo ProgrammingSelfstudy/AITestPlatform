@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { NodeView, RoleView } from "../src/api";
 import GenerateDialog from "../src/GenerateDialog";
 import { rememberReviewToken } from "../src/reviewLogic";
+import { rememberUserName } from "../src/identity";
 
 const fetchMock = vi.fn<typeof fetch>();
 const NODE = "aaaaaaaa-0000-0000-0000-000000000001";
@@ -30,8 +31,8 @@ afterEach(() => { vi.unstubAllGlobals(); fetchMock.mockReset(); localStorage.cle
 
 async function openAsOwner() {
   const user = userEvent.setup();
+  rememberUserName("小明");
   render(<GenerateDialog onClose={() => {}} />);
-  await user.type(await screen.findByPlaceholderText(/登录账号的名字/), "小明");
   return user;
 }
 

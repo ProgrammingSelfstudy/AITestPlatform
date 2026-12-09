@@ -142,7 +142,18 @@ fn cost(role: &ServerRole, usage: Usage) -> i64 {
     i64::try_from(micro.div_ceil(1_000_000)).unwrap_or(i64::MAX)
 }
 
-fn usd(micro: i64) -> String {
+/// 一次 `call` 最坏情况下的费用（和 `call` 预留额度的算法一样）。调用方据此检查自己的上限。
+pub fn worst_micro(role: &ServerRole, instructions: &str, input: &str, max_output_tokens: u32) -> i64 {
+    let bytes = (instructions.len() + input.len()) as u64 + 200;
+    cost(role, Usage { input_tokens: bytes, output_tokens: u64::from(max_output_tokens) })
+}
+
+/// 一次调用按实际用量的费用。
+pub fn spent_micro(role: &ServerRole, usage: Usage) -> i64 {
+    cost(role, usage)
+}
+
+pub fn usd(micro: i64) -> String {
     format!("{:.4} 美元", micro as f64 / 1e6)
 }
 

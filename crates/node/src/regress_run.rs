@@ -5,7 +5,7 @@
 //!   （产品退化，或者脚本随界面改版失效了），如实记下，由人判断是哪一种。
 //! - 回归不要求脚本来自本节点：获准的脚本是项目资产，任何认证节点都可以在自己的设备上跑。
 //! - 只记脚本本身跑出的结论；设备掉线、前置状态或关房失败、超时是环境问题，只报错，不记。
-//! - 不花模型额度，只跑 pytest。没有账号租约，手机上要已经登录好目标账号。
+//! - 不花模型额度，只跑 pytest。用例要求账号时从账号池领一个，跑完放回（见 selfcheck_run::run_pytest）。
 
 use std::time::Instant;
 
@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::selfcheck_run::{authed, describe, environment_failure, run_pytest, scrub, tail, write_package, CheckConfig};
+use crate::selfcheck_run::{authed, describe, environment_failure, run_pytest, scrub, tail, write_package, CheckConfig, ScriptTarget};
 
 #[derive(Debug)]
 pub struct Outcome {
@@ -29,24 +29,27 @@ struct Approved {
     id: Uuid,
     version: i64,
     case_code: String,
+    #[serde(flatten)]
+    target: ScriptTarget,
     files: std::collections::BTreeMap<String, String>,
 }
 
-/// 回归 `project` 里的 `case_code`，用它当前已获准的版本。
-pub async fn regress(cfg: &CheckConfig, project: &str, case_code: &str) -> anyhow::Result<Outcome> {
-    regress_script(cfg, project, case_code, None).await
+/// 回归 `project` 里的 `case_code` 在 `target` 端（android_app / ios_web …）当前已获准的版本。
+pub async fn regress(cfg: &CheckConfig, project: &str, case_code: &str, target: &str) -> anyhow::Result<Outcome> {
+    regress_script(cfg, project, case_code, target, None).await
 }
 
 /// 同 [`regress`]；`expect` 给了就必须正好是这个脚本：页面请求回归的是排队时那个获准版本，
 /// 排队期间换了版本就不回归，免得把「另一个版本的结果」记成人点的那次。
-pub async fn regress_script(cfg: &CheckConfig, project: &str, case_code: &str, expect: Option<Uuid>) -> anyhow::Result<Outcome> {
+pub async fn regress_script(cfg: &CheckConfig, project: &str, case_code: &str, target: &str, expect: Option<Uuid>) -> anyhow::Result<Outcome> {
     let client = crate::platform_client(std::time::Duration::from_secs(30))?;
     let mut url = cfg.platform_http.clone();
     url.path_segments_mut().map_err(|_| anyhow::anyhow!("平台地址不能带路径"))?.pop_if_empty().extend(["api", "projects", project, "cases", case_code, "approved-script"]);
+    url.query_pairs_mut().append_pair("target", target);
     let response = authed(cfg, client.get(url)).send().await.context("连不上平台服务端")?;
     match response.status() {
         StatusCode::OK => {}
-        StatusCode::NOT_FOUND => bail!("用例 {case_code} 没有已获准的脚本，没有可回归的版本（先自检并获准一个）"),
+        StatusCode::NOT_FOUND => bail!("用例 {case_code} 没有已获准的脚本（{target} 端），没有可回归的版本（先自检并获准一个）"),
         StatusCode::UNAUTHORIZED => bail!("节点令牌不对"),
         other => bail!("取已获准脚本失败：平台返回 {other}"),
     }
@@ -58,7 +61,7 @@ pub async fn regress_script(cfg: &CheckConfig, project: &str, case_code: &str, e
     std::fs::create_dir_all(&cfg.work_dir).context("无法创建回归工作目录")?;
     let root = write_package(&cfg.work_dir, &script.files)?;
     let started = Instant::now();
-    let result = run_pytest(cfg, &root).await;
+    let result = run_pytest(cfg, &root, &script.target, script.id, "regression").await;
     let _ = std::fs::remove_dir_all(&root);
     let (code, output) = result?;
     let elapsed = started.elapsed();

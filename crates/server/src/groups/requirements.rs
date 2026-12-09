@@ -78,23 +78,29 @@ pub fn split(doc: &str) -> Vec<Section> {
 
 /// 给一版文档建条目（已经建过就什么都不做）。同一个项目串行，编号不会撞。
 pub async fn ensure(conn: &mut PgConnection, doc: Uuid) -> Result<(), sqlx::Error> {
-    let row = sqlx::query("select project_id, content from project_docs where id = $1").bind(doc).fetch_one(&mut *conn).await?;
+    let row = sqlx::query("select project_id, module_id, content from project_docs where id = $1").bind(doc).fetch_one(&mut *conn).await?;
     let project: Uuid = row.get("project_id");
+    let module: Option<Uuid> = row.get("module_id");
     sqlx::query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))").bind(project).execute(&mut *conn).await?;
     let done: bool = sqlx::query_scalar("select exists(select 1 from requirement_items where doc_id = $1)").bind(doc).fetch_one(&mut *conn).await?;
     if done {
         return Ok(());
     }
-    // 旧版本里同一个标题用过的编号（越新的版本越优先）
-    let old = sqlx::query("select i.title, i.code from requirement_items i join project_docs d on d.id = i.doc_id where i.project_id = $1 order by d.created_at desc, i.seq")
-        .bind(project)
-        .fetch_all(&mut *conn)
-        .await?;
+    // 编号全项目唯一，接着最大的往下编
+    let codes: Vec<String> = sqlx::query_scalar("select code from requirement_items where project_id = $1").bind(project).fetch_all(&mut *conn).await?;
+    let mut highest = codes.iter().map(|c| c.trim_start_matches("REQ-").parse().unwrap_or(0)).max().unwrap_or(0u32);
+    // 同一模块旧版本里同一个标题用过的编号（越新的版本越优先）；别的模块同名标题（「背景」之类）不沿用
+    let old = sqlx::query(
+        "select i.title, i.code from requirement_items i join project_docs d on d.id = i.doc_id
+         where i.project_id = $1 and d.module_id is not distinct from $2 order by d.created_at desc, i.seq",
+    )
+    .bind(project)
+    .bind(module)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut by_title: HashMap<String, Vec<String>> = HashMap::new();
-    let mut highest = 0u32;
     for r in &old {
         let code: String = r.get("code");
-        highest = highest.max(code.trim_start_matches("REQ-").parse().unwrap_or(0));
         let codes = by_title.entry(r.get("title")).or_default();
         if !codes.contains(&code) {
             codes.push(code);
@@ -120,19 +126,93 @@ pub async fn ensure(conn: &mut PgConnection, doc: Uuid) -> Result<(), sqlx::Erro
     Ok(())
 }
 
-/// 这个群该看的需求文档（没提交过为空），顺手补建条目（老数据）。
-/// 模块群只认本模块最近一次提交用例生成时带的那份，不借别的模块的；总监群（`module` 为空）看项目最新一版。
-pub async fn group_doc(pool: &PgPool, project: Uuid, module: Option<Uuid>) -> Result<Option<Uuid>, sqlx::Error> {
-    let doc: Option<Uuid> = match module {
-        Some(module) => sqlx::query_scalar("select doc_id from casegen_requests where module_id = $1 order by requested_at desc, id limit 1").bind(module).fetch_optional(pool).await?,
-        None => sqlx::query_scalar("select id from project_docs where project_id = $1 order by created_at desc, id limit 1").bind(project).fetch_optional(pool).await?,
-    };
+/// 模块当前的需求文档：最近传给这个模块的一份，或最近一次生成用例时带的一份，取更晚的那个。
+pub async fn module_doc(conn: &mut PgConnection, module: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select doc from (
+             select id as doc, created_at as at from project_docs where module_id = $1
+             union all
+             select doc_id, requested_at from casegen_requests where module_id = $1
+         ) x order by at desc limit 1",
+    )
+    .bind(module)
+    .fetch_optional(conn)
+    .await
+}
+
+/// 这个群该看的需求文档（没提交过为空），顺手补建条目（老数据）。只认本模块的当前文档，不借别的模块的。
+pub async fn group_doc(pool: &PgPool, module: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    let doc = module_doc(&mut *pool.acquire().await?, module).await?;
     if let Some(doc) = doc {
         let mut tx = pool.begin().await?;
         ensure(&mut tx, doc).await?;
         tx.commit().await?;
     }
     Ok(doc)
+}
+
+/// 这个群能看的需求文档：本模块当前那份（没有就是空）。
+pub async fn group_docs(pool: &PgPool, module: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
+    Ok(group_doc(pool, module).await?.into_iter().collect())
+}
+
+/// 一份文档的概况：(模块名, 标题, 摘要, 条目数)。
+pub async fn doc_brief(pool: &PgPool, doc: Uuid) -> Result<(String, String, String, i64), sqlx::Error> {
+    sqlx::query_as(
+        "select coalesce(m.name, '（没归模块）'), d.title, d.summary, (select count(*) from requirement_items i where i.doc_id = d.id)
+         from project_docs d left join modules m on m.id = d.module_id where d.id = $1",
+    )
+    .bind(doc)
+    .fetch_one(pool)
+    .await
+}
+
+/// 按模块名在能看的文档里找一份。
+pub async fn doc_by_module(pool: &PgPool, docs: &[Uuid], module: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("select d.id from project_docs d join modules m on m.id = d.module_id where d.id = any($1) and m.name = $2")
+        .bind(docs)
+        .bind(module.trim())
+        .fetch_optional(pool)
+        .await
+}
+
+/// 搜索命中：(编号, 模块名, 标题)
+pub type Hit = (String, String, String);
+
+/// 多关键词（空格分开，最多 5 个）搜条目：每个词都要出现，出现次数多的排前面，最多 30 条。
+pub async fn search(pool: &PgPool, docs: &[Uuid], query: &str) -> Result<Vec<Hit>, sqlx::Error> {
+    let words: Vec<String> = query.split_whitespace().take(5).map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "select i.code, coalesce(m.name, ''), i.title from requirement_items i join project_docs d on d.id = i.doc_id left join modules m on m.id = d.module_id,
+             lateral (select lower(i.title || ' ' || i.body) as t) x
+         where i.doc_id = any($1) and (select bool_and(strpos(x.t, w) > 0) from unnest($2::text[]) w)
+         order by (select sum((length(x.t) - length(replace(x.t, w, ''))) / length(w)) from unnest($2::text[]) w) desc, m.name, i.seq
+         limit 30",
+    )
+    .bind(docs)
+    .bind(&words)
+    .fetch_all(pool)
+    .await
+}
+
+/// 摘要或关键词里含全部关键词的文档：(模块名, 标题)
+pub async fn search_docs(pool: &PgPool, docs: &[Uuid], query: &str) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let words: Vec<String> = query.split_whitespace().take(5).map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "select coalesce(m.name, ''), d.title from project_docs d left join modules m on m.id = d.module_id
+         where d.id = any($1) and (select bool_and(strpos(lower(d.title || ' ' || d.summary || ' ' || array_to_string(d.keywords, ' ')), w) > 0) from unnest($2::text[]) w)
+         order by m.name limit 20",
+    )
+    .bind(docs)
+    .bind(&words)
+    .fetch_all(pool)
+    .await
 }
 
 #[cfg(test)]
@@ -150,4 +230,36 @@ mod tests {
         assert!(s.iter().all(|s| s.body.chars().count() <= ITEM_CHARS));
         assert!(split("").is_empty());
     }
+}
+
+/// 同一模块里这份文档和上一版比：(新增, 改动, 删除) 的编号。没有上一版返回 None。
+pub async fn changes(conn: &mut PgConnection, doc: Uuid) -> Result<Option<(Vec<String>, Vec<String>, Vec<String>)>, sqlx::Error> {
+    let prev: Option<Uuid> = sqlx::query_scalar(
+        "select p.id from project_docs d join project_docs p on p.module_id = d.module_id and p.id <> d.id and p.created_at < d.created_at
+         where d.id = $1 order by p.created_at desc limit 1",
+    )
+    .bind(doc)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(prev) = prev else { return Ok(None) };
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select coalesce(n.code, o.code),
+                case when o.code is null then 'added' when n.code is null then 'removed' when n.body <> o.body or n.title <> o.title then 'changed' else 'same' end
+         from (select code, title, body from requirement_items where doc_id = $1) n
+         full join (select code, title, body from requirement_items where doc_id = $2) o on o.code = n.code
+         order by 1",
+    )
+    .bind(doc)
+    .bind(prev)
+    .fetch_all(&mut *conn)
+    .await?;
+    let pick = |kind: &str| rows.iter().filter(|(_, k)| k == kind).map(|(c, _)| c.clone()).collect::<Vec<_>>();
+    Ok(Some((pick("added"), pick("changed"), pick("removed"))))
+}
+
+/// 改版说明：「改版：新增 REQ-1、改动 REQ-2、删除无；其余 N 条没变，沿用之前的结论」。
+pub fn changes_line(changes: &(Vec<String>, Vec<String>, Vec<String>), total: i64) -> String {
+    let list = |v: &Vec<String>| if v.is_empty() { "无".to_string() } else { v.join("、") };
+    let same = total - changes.0.len() as i64 - changes.1.len() as i64;
+    format!("改版：新增 {}；改动 {}；删除 {}；其余 {same} 条没变，沿用之前的结论，只分析新增和改动的", list(&changes.0), list(&changes.1), list(&changes.2))
 }

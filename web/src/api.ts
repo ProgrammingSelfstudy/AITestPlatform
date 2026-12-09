@@ -222,6 +222,10 @@ export interface LatestRun {
 export interface ModuleCase {
   /** 要用哪个身份的测试账号（参数配置「用户类型」里的编码）；null = 不限 */
   account_identity?: string | null;
+  /** 起始状态：null = 按账号要求（要账号就先登录好）；logged_out = 登录类用例，从未登录开始 */
+  start_state?: "logged_in" | "logged_out" | null;
+  /** 公共流程：login / logout 时，它的已获准脚本给其他用例的前置准备调用；null = 普通用例 */
+  shared_flow?: "login" | "logout" | null;
   code: string;
   title: string;
   /** 用例勾选的端 */
@@ -355,6 +359,10 @@ export interface RegressionRequest {
   status: "queued" | "running" | "finished" | "failed" | "cancelled";
   detail: string;
   requested_at: string;
+  /** 页面指定的设备；null 表示任意一台能跑这一端的空闲设备 */
+  wanted_serial?: string | null;
+  /** 实际领走它的设备 */
+  serial?: string | null;
 }
 
 /** 回归脚本的一个版本（只有元数据，不含源码） */
@@ -362,6 +370,13 @@ export interface ScriptRow {
   id: string;
   case_code: string;
   case_title: string;
+  /** 用例所属的模块；不属于任何模块时是 null */
+  module_id: string | null;
+  module_name: string | null;
+  /** 这版脚本来自哪一端的执行（android_app / android_web / ios_web …） */
+  target: string | null;
+  /** 用例是公共流程（login / logout）：这个脚本给其他用例的前置准备调用 */
+  shared_flow?: "login" | "logout" | null;
   version: number;
   case_version: number;
   source_run_id: string;
@@ -427,6 +442,19 @@ function post(path: string, body: object, token: string, extraHeaders: Record<st
   });
 }
 
+export interface ProjectSummary {
+  name: string;
+  cases: number;
+  modules: number;
+  web_url: string | null;
+  created_at: string;
+}
+export const fetchProjects = (signal?: AbortSignal) => get<ProjectSummary[]>("/api/projects", signal);
+/** 新建项目（管理员） */
+export const createProject = async (name: string, userName: string) => {
+  await adminPost("/api/projects", { name }, userName);
+};
+
 export interface ProjectSettings {
   web_url: string | null;
 }
@@ -464,8 +492,9 @@ export async function decideScript(id: string, action: "approve" | "retire" | "r
 }
 
 /** 在节点上排一次回归：审核口令加个人令牌（和发起任务同一套），个人令牌只在本次请求中使用。 */
-export async function requestRegression(scriptId: string, nodeId: string, token: string, userName: string): Promise<void> {
-  await post(`/api/scripts/${encodeURIComponent(scriptId)}/regress`, { node_id: nodeId }, token, userHeaders(userName));
+export async function requestRegression(scriptId: string, nodeId: string, token: string, userName: string, serial?: string | null): Promise<void> {
+  const body = serial ? { node_id: nodeId, serial } : { node_id: nodeId };
+  await post(`/api/scripts/${encodeURIComponent(scriptId)}/regress`, body, token, userHeaders(userName));
 }
 
 /** 取消还在排队的回归请求；节点已经领走的取消不了。 */
@@ -499,7 +528,7 @@ export function evidenceUrl(run: RunDetail, name: string): string | undefined {
 // ---------------------------------------------------------------- 角色与模型配置（只有管理员能改）
 
 const rolesPath = (nodeId: string) => `/api/nodes/${encodeURIComponent(nodeId)}/roles`;
-/** 「我是谁」用百分号编码传名字。已登录时一并带上该名字的会话令牌。 */
+/** 当前登录账号的名字用百分号编码传。已登录时一并带上该名字的会话令牌。 */
 function userHeaders(userName: string): Record<string, string> {
   const name = cleanName(userName);
   if (!name) return {};
@@ -537,6 +566,40 @@ export async function checkNodeRole(nodeId: string, roleId: string, token: strin
 
 export const fetchModules = (project: string, signal?: AbortSignal) =>
   get<ModuleView[]>(`/api/projects/${encodeURIComponent(project)}/modules`, signal);
+export interface ProjectDoc {
+  id: string;
+  title: string;
+  chars: number;
+  items: number;
+  versions: number;
+  created_at: string;
+  uploaded_by: string | null;
+  summary: string;
+  keywords: string[];
+  summary_status: "pending" | "running" | "done" | "failed" | "skipped";
+  summary_error: string;
+}
+export interface ProjectDocs {
+  /** 每个模块和它的当前文档（没传过为 null） */
+  modules: { module_id: string; module: string; doc: ProjectDoc | null }[];
+  /** 管理员选没选写摘要用的角色 */
+  summary_role_set: boolean;
+}
+export interface DocUpload {
+  title?: string;
+  content: string;
+  module_id?: string;
+  new_module?: string;
+  batch_id?: string;
+}
+export const fetchProjectDocs = (project: string, signal?: AbortSignal) => get<ProjectDocs>(`/api/projects/${encodeURIComponent(project)}/docs`, signal);
+export async function uploadProjectDoc(project: string, doc: DocUpload, userName: string): Promise<{ doc_id: string; module: string; items: number; duplicate: boolean }> {
+  const response = await post(`/api/projects/${encodeURIComponent(project)}/docs`, doc, "", userHeaders(userName));
+  return response.json();
+}
+export async function resummarizeDoc(project: string, docId: string, userName: string): Promise<void> {
+  await post(`/api/projects/${encodeURIComponent(project)}/docs/${encodeURIComponent(docId)}/summarize`, {}, "", userHeaders(userName));
+}
 export const fetchModuleCases = (moduleId: string, signal?: AbortSignal) =>
   get<ModuleCase[]>(`/api/modules/${encodeURIComponent(moduleId)}/cases`, signal);
 export const fetchCasegenRequest = (id: string, signal?: AbortSignal) =>
@@ -644,59 +707,8 @@ export async function logoutUser(name: string): Promise<void> {
   if (headers["x-user-token"]) await post("/api/logout", {}, "", headers);
 }
 
-/** 登记过的名字，给「我是谁」做提示。 */
+/** 登记过的名字。 */
 export const fetchUsers = (signal?: AbortSignal) => get<string[]>("/api/users", signal);
-
-// ---------------------------------------------------------------- 管理员：只提议，你点确认才执行
-
-export type ProposalStatus = "pending" | "confirmed" | "dismissed" | "failed";
-
-/** 管理员的一条提议。kind 只有三种：create_module 新建模块 / generate_cases 生成用例（要你补 UI 链接和截图）/ run_tests 对已批准的用例发起测试。 */
-export interface AdminProposal {
-  id: string;
-  kind: "create_module" | "generate_cases" | "run_tests";
-  args: { name?: string; module?: string; case_codes?: string[] };
-  why: string;
-  status: ProposalStatus;
-  /** 执行结果或失败原因，原样显示 */
-  result: string;
-}
-
-export interface AdminMessage {
-  id: string;
-  author: "user" | "admin";
-  text: string;
-  /** 管理员没回答成功（没有角色、额度用完、超时…），text 是原因 */
-  is_error: boolean;
-  created_at: string;
-  proposals: AdminProposal[];
-}
-
-export interface AdminChat {
-  /** 正在等管理员回答 */
-  pending: { ask_id: string; since: string } | null;
-  messages: AdminMessage[];
-}
-
-/** 不传 moduleId = 项目级对话（新建模块等）；传了 = 这个模块自己的对话 */
-export const fetchAdminChat = (userName: string, signal?: AbortSignal, moduleId?: string) =>
-  request(moduleId ? `/api/admin/chat?module=${encodeURIComponent(moduleId)}` : "/api/admin/chat", { signal, headers: userHeaders(userName) }).then((r) => r.json() as Promise<AdminChat>);
-
-/** 对管理员说一句话。要审核口令；回答由你自己节点上的管理员角色生成，用的是你自己的额度。 */
-export async function sendAdminMessage(message: string, token: string, userName: string, moduleId?: string): Promise<void> {
-  await post("/api/admin/messages", moduleId ? { message, module_id: moduleId } : { message }, token, userHeaders(userName));
-}
-
-/** 确认一条提议：服务端重新核对后用你的身份在节点上执行。返回结果说明和下一步（打开预填的表单、或任务编号）。 */
-export async function confirmProposal(id: string, token: string, userName: string): Promise<{ result: string; next: { open_generate?: { module: string }; task_id?: string } | null }> {
-  const response = await post(`/api/admin/proposals/${encodeURIComponent(id)}/confirm`, {}, token, userHeaders(userName));
-  return response.json();
-}
-
-/** 忽略一条提议，不执行任何东西。 */
-export async function dismissProposal(id: string, userName: string): Promise<void> {
-  await post(`/api/admin/proposals/${encodeURIComponent(id)}/dismiss`, {}, "", userHeaders(userName));
-}
 
 // ---------------------------------------------------------------- 参数配置（P1 只读）
 
@@ -770,7 +782,7 @@ export const fetchConfigTypes = (query: { name?: string; code?: string; page: nu
 export const fetchConfigDetail = (code: string, page: number, pageSize: number, userName: string, signal?: AbortSignal) =>
   getWith<ConfigTypeDetail>(`/api/configs/${encodeURIComponent(code)}?page=${page}&page_size=${pageSize}`, userName, signal);
 
-/** 带「我是谁」和会话令牌的读取：服务端据此告诉页面能不能写 */
+/** 带当前账号和会话令牌的读取：服务端据此告诉页面能不能写 */
 async function getWith<T>(path: string, userName: string, signal?: AbortSignal): Promise<T> {
   const response = await request(path, { signal, headers: userHeaders(userName) });
   try {
@@ -844,7 +856,7 @@ export interface PoolAccount {
 export const fetchPoolAccounts = (signal?: AbortSignal) => get<PoolAccount[]>("/api/account-pool", signal);
 
 /** 新增账号（管理员）：密码只写不回显 */
-export const createPoolAccount = async (input: { username: string; password: string; identities: string[]; source: string | null }, userName: string) => {
+export const createPoolAccount = async (input: { username: string; password: string; identities: string[]; source: string | null; project?: string }, userName: string) => {
   await adminPost("/api/account-pool", input, userName);
 };
 
@@ -998,6 +1010,8 @@ export interface ModuleCaseInput {
   steps: string[];
   expected: string[];
   account_identity?: string | null;
+  start_state?: "logged_in" | "logged_out" | null;
+  shared_flow?: "login" | "logout" | null;
 }
 
 /** 在模块下在线新增一条用例（自动已批准，与 CSV 导入一致） */
@@ -1018,7 +1032,7 @@ export async function deleteModuleCase(moduleId: string, code: string, token: st
   return response.json();
 }
 
-/** 读文本（导出 CSV 用）：带「我是谁」，错误原样抛出 */
+/** 读文本（导出 CSV 用）：带当前账号，错误原样抛出 */
 export async function fetchText(path: string, signal?: AbortSignal): Promise<string> {
   const response = await request(path, { signal });
   return response.text();
@@ -1143,7 +1157,7 @@ export async function cancelTrial(id: string, token: string, userName: string): 
   await post(`/api/trial-runs/${encodeURIComponent(id)}/cancel`, {}, token, userHeaders(userName));
 }
 
-// ---------------------------------------------------------------- 模块群 / 总监群
+// ---------------------------------------------------------------- 模块群
 
 export interface GroupBrief {
   id: string;
@@ -1217,7 +1231,7 @@ export interface GroupView {
 }
 
 export interface Decision {
-  kind: "question" | "escalation" | "paused" | "cases";
+  kind: "question" | "escalation" | "proposal" | "paused" | "cases";
   group_id: string;
   module: string | null;
   action_id: string | null;
@@ -1264,12 +1278,16 @@ export interface OpenAiOverview {
   month_spent_usd: number;
   by_user: { name: string; calls: number; usd: number }[];
   roles: ServerRole[];
+  /** 写需求摘要用的角色（没选为 null）和每份摘要的上限 */
+  summary_role_id: string | null;
+  summary_cap_usd: number;
   can_write: boolean;
 }
 const serverRolePath = (id: string, action: string) => `/api/openai/roles/${encodeURIComponent(id)}/${action}`;
 /** OpenAI 服务端角色和上限；任何接口都不返回 Key */
 export const fetchOpenAi = (userName: string, signal?: AbortSignal) => getWith<OpenAiOverview>("/api/openai", userName, signal);
 export const setOpenAiCap = async (usd: number, userName: string) => { await adminPost("/api/openai/cap", { monthly_cap_usd: usd }, userName); };
+export const setDocSummary = async (roleId: string | null, capUsd: number, userName: string) => { await adminPost("/api/openai/summary", { role_id: roleId, cap_usd: capUsd }, userName); };
 export const createServerRole = async (input: ServerRoleInput, userName: string) => { await adminPost("/api/openai/roles", input, userName); };
 export const updateServerRole = async (id: string, input: ServerRoleInput, userName: string) => { await adminPost(serverRolePath(id, "update"), input, userName); };
 export const deleteServerRole = async (id: string, userName: string) => { await adminPost(serverRolePath(id, "delete"), {}, userName); };
@@ -1284,7 +1302,7 @@ export const fetchGroup = (id: string, signal?: AbortSignal) => get<GroupView>(g
 export const fetchServerRoles = (signal?: AbortSignal) => get<{ roles: ServerRoleBrief[] }>("/api/openai", signal).then((o) => o.roles);
 export const fetchDecisions = (userName: string, signal?: AbortSignal) => getWith<{ count: number; items: Decision[] }>("/api/decisions", userName, signal);
 
-export async function createGroup(target: { module_id: string } | { project: string }, userName: string): Promise<void> {
+export async function createGroup(target: { module_id: string }, userName: string): Promise<void> {
   await post("/api/groups", target, "", userHeaders(userName));
 }
 export async function bindGroupMember(group: string, member: string, binding: { node_role_id?: string; server_role_id?: string }, userName: string): Promise<void> {
@@ -1299,28 +1317,13 @@ export async function postGroupMessage(group: string, text: string, mentions: st
 export async function answerGroupAction(group: string, action: string, text: string, userName: string): Promise<void> {
   await post(`${groupPath(group)}/actions/${encodeURIComponent(action)}/answer`, { text }, "", userHeaders(userName));
 }
-
-export interface FeishuStatus {
-  configured: boolean;
-  problem: string | null;
-  mirror_all: boolean;
-  /** 公用机器人已配的键：default 或岗位 */
-  robots: string[];
-  /** 模块单独配了的键，按模块标识 */
-  module_robots: Record<string, string[]>;
-  modules: { id: string; project: string; name: string }[];
-  recent_error: string | null;
-  can_write: boolean;
-}
-/** 飞书同步开没开。任何接口都不返回地址和密钥 */
-export const fetchFeishu = (signal?: AbortSignal) => get<FeishuStatus>("/api/feishu", signal);
-export const fetchFeishuSettings = (userName: string, signal?: AbortSignal) => getWith<FeishuStatus>("/api/feishu", userName, signal);
-/** `module` 为空 = 公用机器人 */
-const robotPath = (key: string, module: string, tail = "") => `/api/feishu/robots/${encodeURIComponent(key)}${tail}${module ? `?module=${encodeURIComponent(module)}` : ""}`;
-export const saveFeishuRobot = async (key: string, module: string, webhook: string, secret: string, userName: string) => { await adminPost(robotPath(key, module), { webhook, secret }, userName); };
-export const deleteFeishuRobot = async (key: string, module: string, userName: string) => { await adminPost(robotPath(key, module, "/delete"), {}, userName); };
-export const setFeishuMirror = async (mirrorAll: boolean, userName: string) => { await adminPost("/api/feishu/mirror", { mirror_all: mirrorAll }, userName); };
-export async function testFeishuRobot(key: string, module: string, userName: string): Promise<{ ok: boolean; detail: string }> {
-  const response = await adminPost(robotPath(key, module, "/test"), {}, userName);
+/** 确认 AI 的提议（新建模块、生成用例、发起测试）：服务端再核对一遍后用你的身份执行。返回结果和下一步（打开预填的生成表单，或任务编号）。 */
+export async function confirmGroupAction(group: string, action: string, userName: string): Promise<{ result: string; next: { open_generate?: { module: string }; task_id?: string } | null }> {
+  const response = await post(`${groupPath(group)}/actions/${encodeURIComponent(action)}/confirm`, {}, "", userHeaders(userName));
   return response.json();
 }
+/** 忽略 AI 的提议，什么也不执行。 */
+export async function dismissGroupAction(group: string, action: string, userName: string): Promise<void> {
+  await post(`${groupPath(group)}/actions/${encodeURIComponent(action)}/dismiss`, {}, "", userHeaders(userName));
+}
+

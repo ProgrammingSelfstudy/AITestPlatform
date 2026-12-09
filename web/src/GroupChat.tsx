@@ -1,16 +1,15 @@
 import { Alert, Button, Input, InputNumber, Select, Tag } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  answerGroupAction, bindGroupMember, controlGroup, createGroup, evidenceUrl, fetchFeishu, fetchGroup, fetchGroups, fetchNodeRoles, fetchNodes, fetchRun, fetchServerRoles, postGroupMessage,
+  answerGroupAction, bindGroupMember, confirmGroupAction, dismissGroupAction, controlGroup, createGroup, evidenceUrl, fetchGroup, fetchGroups, fetchNodeRoles, fetchNodes, fetchRun, fetchServerRoles, postGroupMessage,
   type GroupAction, type GroupControl, type GroupEvidence, type GroupMember, type GroupMessage, type GroupView,
 } from "./api";
-import IdentityHint from "./IdentityHint";
+import GenerateDialog from "./GenerateDialog";
 import { useRememberedUserName } from "./identity";
 import { formatTime } from "./runUi";
 import { usePolling } from "./usePolling";
 import "./groups.css";
 
-const project = "hafa";
 
 const STAGES: [string, string][] = [
   ["discover", "摸底"], ["walkthrough", "走查"], ["questions", "疑问清单"], ["assign", "分工出用例"],
@@ -20,7 +19,7 @@ const STAGES: [string, string][] = [
 const ACTION_LABEL: Record<string, string> = {
   ask_chairman: "问主席", rebut: "反驳", rule: "裁决", escalate: "上交", update_dossier: "改档案", read_req: "读需求", search_chat: "翻记录",
   read_case: "读用例", close_stage: "结束阶段", request_walkthrough: "手机走查", assign: "分工", finish_task: "交差", report: "汇报",
-  create_module: "新建模块", generate_cases: "生成用例", run_tests: "发起测试",
+  generate_cases: "生成用例", run_tests: "发起测试",
 };
 const STATUS_LABEL: Record<GroupAction["status"], string> = { pending: "进行中", confirmed: "已完成", dismissed: "已忽略", failed: "没做成", rejected: "核对不通过" };
 const TASK_LABEL = { open: "待办", running: "生成中", done: "完成", failed: "没做成" } as const;
@@ -37,17 +36,24 @@ function actionText(a: GroupAction): string {
 /** 等主席回答的动作：提的问题，或交到主席这里的上交 */
 const waitsForChair = (a: GroupAction) => a.status === "pending" && (a.kind === "ask_chairman" || (a.kind === "escalate" && a.args.to === "chair"));
 
-export default function GroupChat({ moduleId }: { moduleId?: string }) {
-  const { name: userName, setName: setUserName, expiresAt, forget } = useRememberedUserName();
+const PROPOSALS = ["generate_cases", "run_tests"];
+/** 等主席确认的提议：AI 只能提，主席点确认才执行 */
+const waitsForConfirm = (a: GroupAction) => a.status === "pending" && PROPOSALS.includes(a.kind);
+
+export type Decide = (action: string, choice: "confirm" | "dismiss") => Promise<boolean>;
+
+export default function GroupChat({ moduleId }: { moduleId: string }) {
+  const { name: userName } = useRememberedUserName();
   const me = userName.trim();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
+  const [generateFor, setGenerateFor] = useState<string | null>(null);
 
   const load = useCallback(
     async (signal: AbortSignal): Promise<{ view: GroupView | null }> => {
       const list = await fetchGroups(signal);
-      const found = list.find((g) => (moduleId ? g.module_id === moduleId : g.module_id === null && g.project === project));
+      const found = list.find((g) => g.module_id === moduleId);
       return { view: found ? await fetchGroup(found.id, signal) : null };
     },
     [moduleId],
@@ -55,7 +61,6 @@ export default function GroupChat({ moduleId }: { moduleId?: string }) {
   const { data, error: loadError, reload } = usePolling(load, 2000);
   const view = data?.view ?? null;
   const mine = view !== null && view.creator === me;
-  const kind = moduleId ? "模块群" : "总监群";
 
   /** 所有写操作走这里：同时只做一件，失败原样显示。返回是否成功 */
   async function act(work: () => Promise<void>): Promise<boolean> {
@@ -78,32 +83,30 @@ export default function GroupChat({ moduleId }: { moduleId?: string }) {
 
   return (
     <div className="grp-page">
-      <div className="grp-who">
-        <label htmlFor="grp-name">我是谁</label>
-        <Input id="grp-name" aria-label="我是谁" autoComplete="off" allowClear maxLength={40} value={userName} onChange={(e) => setUserName(e.target.value)} placeholder="你登录账号的名字" />
-        <IdentityHint userName={userName} expiresAt={expiresAt} nameProblem={null} onForget={forget} onLogin={() => { setError(null); reload(); }} />
-      </div>
-
       {loadError && <Alert type="error" showIcon title="无法读取群聊" description={loadError} />}
       {error && <Alert type="error" showIcon title="没有成功" description={<span className="grp-wrap">{error}</span>} closable onClose={() => setError(null)} />}
 
       {data && !view && (
         <div className="grp-card grp-empty">
-          <p>{moduleId ? "这个模块还没有群。组建后给 AI 成员绑上模型、给预算，它们才会开始讨论。" : "这个项目还没有总监群。总监负责汇总各模块群的汇报、裁决组长交上来的争议。"}</p>
-          <Button type="primary" disabled={!me || busy} onClick={() => void act(() => createGroup(moduleId ? { module_id: moduleId } : { project }, me))}>组建{kind}</Button>
-          {!me && <p className="grp-muted">先填「我是谁」：用你登录账号的名字。</p>}
+          <p>这个模块还没有群。组建后给 AI 成员绑上模型、给预算，它们才会开始讨论。</p>
+          <Button type="primary" disabled={!me || busy} onClick={() => void act(() => createGroup({ module_id: moduleId }, me))}>组建模块群</Button>
+          {!me && <p className="grp-muted">请先在右上角登录。</p>}
         </div>
       )}
 
       {view && (
         <>
           <Status view={view} />
-          <Feishu />
           {!mine && <Alert type="info" showIcon title={`这个群是 ${view.creator} 建的`} description="你能看，但只有建群人能发言、开停和绑模型（用的是建群人的节点和额度）。" />}
           <Controls view={view} mine={mine} busy={busy} onControl={(c) => act(() => controlGroup(view.id, c, me))} />
           <div className="grp-layout">
             <div className="grp-main">
-              <Messages view={view} mine={mine} busy={busy} onAnswer={(a, text) => act(() => answerGroupAction(view.id, a, text, me))} />
+              <Messages view={view} mine={mine} busy={busy} onAnswer={(a, text) => act(() => answerGroupAction(view.id, a, text, me))}
+                onDecide={(a, choice) => act(async () => {
+                  if (choice === "dismiss") return dismissGroupAction(view.id, a, me);
+                  const done = await confirmGroupAction(view.id, a, me);
+                  if (done.next?.open_generate) setGenerateFor(done.next.open_generate.module);
+                })} />
               <Composer view={view} disabled={!mine || busy} onSend={(text, mentions) => act(() => postGroupMessage(view.id, text, mentions, me))} />
             </div>
             <aside className="grp-side">
@@ -114,6 +117,7 @@ export default function GroupChat({ moduleId }: { moduleId?: string }) {
           </div>
         </>
       )}
+      {generateFor !== null && <GenerateDialog initialModule={generateFor} onClose={() => setGenerateFor(null)} />}
     </div>
   );
 }
@@ -133,19 +137,6 @@ function Status({ view }: { view: GroupView }) {
       <div className="grp-state" role="status">
         {view.speaking ? `${nameOf(view, view.speaking)} 正在发言…` : view.status === "active" ? "自动推进中" : `已停住${view.pause_reason ? `：${view.pause_reason}` : ""}`}
       </div>
-    </div>
-  );
-}
-
-/** 飞书同步状态：没配置就不占地方；读不到也不打扰 */
-function Feishu() {
-  const { data } = usePolling(fetchFeishu, 15000);
-  if (!data) return null;
-  if (data.problem) return <Alert type="warning" showIcon title="飞书同步没开起来" description={data.problem} />;
-  if (!data.configured) return null;
-  return (
-    <div className="grp-muted grp-wrap">
-      飞书同步已开（{data.mirror_all ? "全部发言" : "只发要你处理的事和汇报"}）{data.recent_error ? `；最近一次失败：${data.recent_error}` : ""}
     </div>
   );
 }
@@ -204,7 +195,7 @@ function Controls({ view, mine, busy, onControl }: { view: GroupView; mine: bool
   );
 }
 
-function Messages({ view, mine, busy, onAnswer }: { view: GroupView; mine: boolean; busy: boolean; onAnswer: (action: string, text: string) => Promise<boolean> }) {
+function Messages({ view, mine, busy, onAnswer, onDecide }: { view: GroupView; mine: boolean; busy: boolean; onAnswer: (action: string, text: string) => Promise<boolean>; onDecide: Decide }) {
   const bottom = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     bottom.current?.scrollIntoView?.({ block: "nearest" });
@@ -215,14 +206,14 @@ function Messages({ view, mine, busy, onAnswer }: { view: GroupView; mine: boole
       {view.messages.length === 0 && <div className="grp-muted grp-center">还没有消息。绑好模型、给了发言预算后，@ 一位成员开个头。</div>}
       {view.messages.map((m) => (
         <Message key={m.id} view={view} message={m} toChair={m.mentions.some((id) => chairs.has(id))}
-          actions={view.actions.filter((a) => a.message_id === m.id)} mine={mine} busy={busy} onAnswer={onAnswer} />
+          actions={view.actions.filter((a) => a.message_id === m.id)} mine={mine} busy={busy} onAnswer={onAnswer} onDecide={onDecide} />
       ))}
       <div ref={bottom} />
     </section>
   );
 }
 
-function Message({ view, message, toChair, actions, mine, busy, onAnswer }: { view: GroupView; message: GroupMessage; toChair: boolean; actions: GroupAction[]; mine: boolean; busy: boolean; onAnswer: (action: string, text: string) => Promise<boolean> }) {
+function Message({ view, message, toChair, actions, mine, busy, onAnswer, onDecide }: { view: GroupView; message: GroupMessage; toChair: boolean; actions: GroupAction[]; mine: boolean; busy: boolean; onAnswer: (action: string, text: string) => Promise<boolean>; onDecide: Decide }) {
   const author = view.members.find((m) => m.id === message.author_id);
   const who = message.author_kind === "system" ? "系统" : author ? `${author.name}${author.name === author.post_label ? "" : `（${author.post_label}）`}` : "已离开的成员";
   const cls = ["grp-msg", `is-${message.author_kind}`, toChair ? "is-to-chair" : "", message.is_error ? "is-error" : ""].filter(Boolean).join(" ");
@@ -241,9 +232,15 @@ function Message({ view, message, toChair, actions, mine, busy, onAnswer }: { vi
             <li key={a.id}>
               <Tag>{ACTION_LABEL[a.kind] ?? a.kind}</Tag>
               <span className="grp-wrap">{actionText(a)}</span>
-              <span className={`grp-status is-${a.status}`}>{`${waitsForChair(a) ? "等主席回答" : STATUS_LABEL[a.status]}${a.args.blocking === true && a.status === "pending" ? "（阻塞）" : ""}`}</span>
+              <span className={`grp-status is-${a.status}`}>{`${waitsForChair(a) ? "等主席回答" : waitsForConfirm(a) ? "等主席确认" : STATUS_LABEL[a.status]}${a.args.blocking === true && a.status === "pending" ? "（阻塞）" : ""}`}</span>
               {a.result && <div className="grp-muted grp-wrap">{a.result}</div>}
               {mine && waitsForChair(a) && <Answer busy={busy} onSend={(text) => onAnswer(a.id, text)} />}
+              {mine && waitsForConfirm(a) && (
+                <div className="grp-answer">
+                  <Button type="primary" size="small" disabled={busy} onClick={() => void onDecide(a.id, "confirm")}>确认执行</Button>
+                  <Button size="small" disabled={busy} onClick={() => void onDecide(a.id, "dismiss")}>忽略</Button>
+                </div>
+              )}
             </li>
           ))}
         </ul>

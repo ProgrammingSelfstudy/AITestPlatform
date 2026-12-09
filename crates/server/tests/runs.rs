@@ -560,7 +560,7 @@ async fn 创建任务_条件不足的用例直接跳过_不派发_不占设备_�
     let skipped: Vec<(&str, &str)> = t.skipped.iter().map(|s| (s.code.as_str(), s.reason.as_str())).collect();
     assert_eq!(skipped.iter().map(|(c, _)| *c).collect::<Vec<_>>(), ["WEB", "IOS"]);
     assert!(skipped[0].1.contains("没配测试链接"), "{skipped:?}");
-    assert!(skipped[1].1.contains("iOS 执行还没接入"), "{skipped:?}");
+    assert!(skipped[1].1.contains("iOS App 还没接入"), "{skipped:?}");
 
     // 正常的 app 用例照常排队；跳过的是已结束的 blocked，原因 skipped，没有设备，不算通过
     assert_eq!(status_of(&w.st, t.run_ids[0]).await, "queued");
@@ -757,4 +757,51 @@ async fn 一条用例多个端分别建执行_链接按项目和任务解析() {
     // 选的端用例都没勾：不建空任务
     let options = runs::TaskOptions { targets: vec![Target::IosWeb], ..Default::default() };
     assert!(runs::create_task_by(w.st.pool(), &new(), &[], None, &options).await.unwrap_err().to_string().contains("对不上"));
+}
+
+#[tokio::test]
+async fn ios网页_派给ios模拟器_没有模拟器就跳过_两个平台的设备互不借用() {
+    let w = world(1).await;
+    let mut both = nc("BOTH", 1, "打开活动页");
+    both.platforms = vec!["android_web".into(), "ios_web".into()];
+    both.web_entry = Some("url".into());
+    import(w.st.pool(), "p", &[both], &BTreeMap::new()).await.unwrap();
+    sqlx::query("update projects set web_url = 'https://test.example.com/' where name = 'p'").execute(w.st.pool()).await.unwrap();
+    let new = || NewTask { project: "p".into(), node_id: w.node, case_codes: vec!["BOTH".into()], executor: ex(), judge: jd() };
+    let options = runs::TaskOptions { targets: vec![Target::AndroidWeb, Target::IosWeb], ..Default::default() };
+
+    // 节点上还没有模拟器：iOS 网页如实跳过，安卓照常排队
+    let t = runs::create_task_by(w.st.pool(), &new(), &[], None, &options).await.unwrap();
+    assert_eq!(t.skipped.len(), 1, "{:?}", t.skipped);
+    assert!(t.skipped[0].reason.contains("还没有登记过已启动的模拟器"), "{:?}", t.skipped);
+    sqlx::query("update runs set status = 'cancelled' where task_id = $1 and status = 'queued'").bind(t.task_id).execute(w.st.pool()).await.unwrap();
+
+    // 登记一台模拟器后两端都排队，各自派到自己平台的设备
+    sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'SIM-1', 'ios', 'idle')").bind(w.node).execute(w.st.pool()).await.unwrap();
+    let t = runs::create_task_by(w.st.pool(), &new(), &[], None, &options).await.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    // 安卓手机先被别的执行占着：排在前面的安卓网页领不到，也不能挤到模拟器上；后面的 iOS 网页照样能领到模拟器
+    sqlx::query("update devices set status = 'busy' where platform = 'android'").execute(w.st.pool()).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("iOS 网页应领到模拟器");
+    assert_eq!((c.target, c.device_serial.as_str()), (Target::IosWeb, "SIM-1"));
+    assert!(runs::claim_next(w.st.pool(), w.node).await.unwrap().is_none(), "安卓用例不能借用模拟器");
+    sqlx::query("update devices set status = 'idle' where platform = 'android'").execute(w.st.pool()).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("安卓手机空出来后领到");
+    assert_eq!((c.target, c.device_serial.as_str()), (Target::AndroidWeb, "A-DEV0"));
+}
+
+#[tokio::test]
+async fn 登录类用例从未登录开始_账号交给执行员自己输入() {
+    let w = world(1).await;
+    import(w.st.pool(), "p", &[nc("LOGIN", 1, "邮箱登录"), nc("OTHER", 1, "开播")], &BTreeMap::new()).await.unwrap();
+    sqlx::query("update test_cases set start_state = 'logged_out' where code = 'LOGIN'").execute(w.st.pool()).await.unwrap();
+    let new = |code: &str| NewTask { project: "p".into(), node_id: w.node, case_codes: vec![code.into()], executor: ex(), judge: jd() };
+    runs::create_task(w.st.pool(), &new("LOGIN")).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("应能领到");
+    assert!(c.self_login, "登录类用例：前置准备不登录");
+    sqlx::query("update runs set status = 'cancelled' where id = $1").bind(c.run_id).execute(w.st.pool()).await.unwrap();
+    sqlx::query("update devices set status = 'idle'").execute(w.st.pool()).await.unwrap();
+    runs::create_task(w.st.pool(), &new("OTHER")).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("应能领到");
+    assert!(!c.self_login, "没标起始状态：按账号要求由前置准备登录");
 }

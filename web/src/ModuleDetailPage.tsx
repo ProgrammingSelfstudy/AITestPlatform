@@ -1,4 +1,5 @@
 import { Alert, Button, Empty, Input, Modal, Skeleton, Tabs } from "antd";
+import { currentProject } from "./project";
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -12,7 +13,7 @@ import {
   type ModuleView,
   type ReviewStatus,
 } from "./api";
-import ChatTabs from "./ChatTabs";
+import GroupChat from "./GroupChat";
 import ModuleCases from "./ModuleCases";
 import ModuleRecordings from "./ModuleRecordings";
 import ModuleResults from "./ModuleResults";
@@ -22,12 +23,10 @@ import { readReviewToken, rememberReviewToken, writeTokenAction } from "./review
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { formatDate, formatTime, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
-import IdentityHint from "./IdentityHint";
 import { useRememberedUserName } from "./identity";
 import type { Target } from "./targets";
 import "./modules.css";
 
-const project = "hafa";
 
 // NewTaskDialog 将新增 initialCases?: string[] 属性；利用函数参数逆变保持严格模式兼容
 const TaskDialogWithCases: ComponentType<{
@@ -498,8 +497,8 @@ interface DecisionModalState {
 }
 
 export default function ModuleDetailPage({ id }: { id: string }) {
-  // 「我是谁」在本浏览器记 1 年。
-  const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();
+  // 当前登录的账号（右上角切换）。
+  const { name: userName } = useRememberedUserName();
   const trimmedName = userName.trim();
   // 页面分区：概览与复核（原来的内容）/ UI 图 / 测试用例 / 录屏 / 测试结果
   const [tab, setTab] = useState("overview");
@@ -507,7 +506,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
   // 轮询模块列表（找到当前 id），防闪烁缓存
   const modsCacheRef = useRef<{ sig: string; data: ModuleView[] } | null>(null);
   const loadModules = useCallback(async (signal: AbortSignal): Promise<ModuleView[]> => {
-    const next = await fetchModules(project, signal);
+    const next = await fetchModules(currentProject(), signal);
     const sig = JSON.stringify(next);
     if (modsCacheRef.current && modsCacheRef.current.sig === sig) {
       return modsCacheRef.current.data;
@@ -689,7 +688,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
   async function executeWrite(intent: WriteIntent, enteredToken?: string) {
     if (submitLock.current || (pendingWrite && enteredToken === undefined)) return;
     if (!trimmedName) {
-      setActionError("请先填「我是谁」（只有发起该模块生成请求的人才能批准或拒绝）");
+      setActionError("请先在右上角登录（只有发起该模块生成请求的人才能批准或拒绝）");
       return;
     }
 
@@ -740,7 +739,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
     setActionError(null);
     setActionNotice(null);
     if (!trimmedName) {
-      setActionError("请先填「我是谁」再批准用例");
+      setActionError("请先在右上角登录再批准用例");
       return;
     }
     if (caseItem.review_status === "needs_human") {
@@ -756,7 +755,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
     setActionError(null);
     setActionNotice(null);
     if (!trimmedName) {
-      setActionError("请先填「我是谁」再拒绝用例");
+      setActionError("请先在右上角登录再拒绝用例");
       return;
     }
     setDecisionModal({ caseItem, decision: "reject", requireNote: false });
@@ -787,7 +786,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
     setActionError(null);
     setActionNotice(null);
     if (!trimmedName) {
-      setActionError("请先填「我是谁」再一键批准");
+      setActionError("请先在右上角登录再一键批准");
       return;
     }
     if (reviewCounts.reviewed_ok === 0) return;
@@ -836,36 +835,6 @@ export default function ModuleDetailPage({ id }: { id: string }) {
 
   const isTesting = currentModule.active_runs > 0;
   const flowSteps = buildFlowSteps(currentModule, cases);
-
-  // 共用的「我是谁」输入块
-  const tokenBar = (
-    <div className="mod-token-bar">
-      <div className="mod-token-field">
-        <label className="mod-token-label" htmlFor="mod-detail-user-token">
-          我是谁
-        </label>
-        <Input
-          id="mod-detail-user-token"
-          aria-label="我是谁"
-          autoComplete="off"
-          maxLength={40}
-          allowClear
-          disabled={busy}
-          value={userName}
-          placeholder="你的名字（批准或拒绝用例要用）"
-          onChange={(event) => {
-            setUserName(event.target.value);
-            if (actionError) setActionError(null);
-          }}
-        />
-      </div>
-      <div className="mod-token-note">
-        <IdentityHint userName={userName} expiresAt={nameExpiresAt} nameProblem={actionError} onForget={forgetName}
-          onLogin={() => setActionError(null)} />{" "}
-        数据大家都能看；批准或拒绝用例只有发起这个模块生成请求的人能做。
-      </div>
-    </div>
-  );
 
   // 共用的用例复核列表（普通布局直接渲染，指挥台布局放在下方可折叠区确保不丢失功能）
   const reviewContent = (
@@ -1147,10 +1116,10 @@ export default function ModuleDetailPage({ id }: { id: string }) {
           { key: "admin", label: "模块群" },
         ]}
       />
-      {tab === "shots" && <>{tokenBar}<ModuleShots moduleId={id} userName={userName} /></>}
-      {tab === "cases" && <>{tokenBar}<ModuleCases moduleId={id} cases={cases} userName={userName} onChanged={reloadAll} /></>}
+      {tab === "shots" && <><ModuleShots moduleId={id} userName={userName} /></>}
+      {tab === "cases" && <><ModuleCases moduleId={id} cases={cases} userName={userName} onChanged={reloadAll} /></>}
       {tab === "recordings" && <ModuleRecordings moduleId={id} />}
-      {tab === "admin" && <ChatTabs key={id} moduleId={id} />}
+      {tab === "admin" && <GroupChat key={id} moduleId={id} />}
       {tab === "results" && (
         <ModuleResults
           cases={cases}
@@ -1521,7 +1490,6 @@ export default function ModuleDetailPage({ id }: { id: string }) {
             {reviewPanelExpanded && (
               <div style={{ borderTop: "1px solid var(--border-hairline)" }}>
                 <div style={{ padding: "12px 20px", borderBottom: "1px solid var(--border-hairline)" }}>
-                  {tokenBar}
                 </div>
                 {reviewContent}
               </div>
@@ -1609,7 +1577,6 @@ export default function ModuleDetailPage({ id }: { id: string }) {
 
           {alertsBlock}
 
-          {tokenBar}
 
           <section className="mod-panel" aria-label="用例复核列表">
             <div className="mod-panel-head">

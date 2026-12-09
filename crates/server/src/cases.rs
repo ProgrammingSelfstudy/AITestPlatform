@@ -339,6 +339,9 @@ pub struct CaseDetail {
 pub struct ProjectSummary {
     pub name: String,
     pub cases: i64,
+    pub modules: i64,
+    pub web_url: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 fn summary(r: &sqlx::postgres::PgRow) -> CaseSummary {
@@ -356,10 +359,15 @@ fn summary(r: &sqlx::postgres::PgRow) -> CaseSummary {
 }
 
 pub async fn projects(pool: &PgPool) -> Result<Vec<ProjectSummary>, sqlx::Error> {
-    let rows = sqlx::query("select p.name, count(c.id) as n from projects p left join test_cases c on c.project_id = p.id and c.status != 'archived' group by p.name order by p.name")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.iter().map(|r| ProjectSummary { name: r.get("name"), cases: r.get("n") }).collect())
+    let rows = sqlx::query(
+        "select p.name, p.web_url, p.created_at,
+                (select count(*) from test_cases c where c.project_id = p.id and c.status != 'archived') as n,
+                (select count(*) from modules m where m.project_id = p.id) as modules
+         from projects p order by p.name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(|r| ProjectSummary { name: r.get("name"), cases: r.get("n"), modules: r.get("modules"), web_url: r.get("web_url"), created_at: r.get("created_at") }).collect())
 }
 
 /// 用例编号按「自然顺序」排：TC-02 在 TC-10 前面，TC-06a 在 TC-06b 前面。

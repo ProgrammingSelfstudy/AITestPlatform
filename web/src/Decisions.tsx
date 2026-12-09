@@ -5,10 +5,10 @@ import { useRememberedUserName } from "./identity";
 import { usePolling } from "./usePolling";
 import "./groups.css";
 
-const LABEL: Record<Decision["kind"], string> = { question: "问你", escalation: "请你裁决", paused: "停住了", cases: "等批准" };
+const LABEL: Record<Decision["kind"], string> = { question: "问你", escalation: "请你裁决", proposal: "等你确认", paused: "停住了", cases: "等批准" };
 
 /** 「待你决定」：自己建的群里在等自己的事。没填名字或没有事就什么都不显示。 */
-export default function Decisions({ onOpenDirector }: { onOpenDirector?: () => void }) {
+export default function Decisions() {
   const { name } = useRememberedUserName();
   const me = name.trim();
   const load = useCallback((signal: AbortSignal) => (me ? fetchDecisions(me, signal) : Promise.resolve(null)), [me]);
@@ -22,7 +22,7 @@ export default function Decisions({ onOpenDirector }: { onOpenDirector?: () => v
         {data.items.map((d, i) => (
           <li key={d.action_id ?? `${d.group_id}-${d.kind}-${i}`}>
             <Kind decision={d} />
-            {d.module ? <ModuleLink name={d.module} /> : <button type="button" className="grp-link" onClick={onOpenDirector}>总监群</button>}
+            {d.module && <ModuleLink name={d.module} />}
             <span className="grp-wrap">{d.text}</span>
           </li>
         ))}

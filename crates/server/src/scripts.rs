@@ -84,7 +84,7 @@ pub enum ScriptError {
     NotFound,
     #[error("状态不能从 {} 改为 {}", from.as_str(), to.as_str())]
     BadTransition { from: ScriptStatus, to: ScriptStatus },
-    #[error("同一用例已有获准的版本 {version}，请先下线它再获准新版本")]
+    #[error("同一用例在这一端已有获准的版本 {version}，请先下线它再获准新版本")]
     AnotherApproved { version: i32 },
     #[error("这个脚本依据的是用例版本 {script}，用例现在是版本 {current}，用例内容变过，旧脚本不能获准")]
     CaseChanged { script: i32, current: i32 },
@@ -116,6 +116,8 @@ pub struct ScriptRecord {
     pub version: i32,
     pub case_version: i32,
     pub source_run_id: Uuid,
+    /// 哪一端的脚本（android_app / ios_web …），取自来源执行；每个端各自获准、各自回归
+    pub target: String,
     pub file_names: Vec<String>,
     pub content_sha256: String,
     pub gen_source: String,
@@ -133,7 +135,7 @@ pub struct ScriptRecord {
 /// 查询列清单。用宏而不是运行时拼接，所有 SQL 在编译期就是静态字符串。
 macro_rules! columns {
     () => {
-        "id, case_id, version, case_version, source_run_id, \
+        "id, case_id, version, case_version, source_run_id, target, \
          (select coalesce(array_agg(k order by k), '{}') from jsonb_object_keys(files) k) as file_names, \
          content_sha256, gen_source, gen_model, gen_effort, notes, status, status_note, healed_from, created_at, updated_at"
     };
@@ -147,6 +149,7 @@ fn record(row: &PgRow) -> Result<ScriptRecord, sqlx::Error> {
         version: row.try_get("version")?,
         case_version: row.try_get("case_version")?,
         source_run_id: row.try_get("source_run_id")?,
+        target: row.try_get("target")?,
         file_names: row.try_get("file_names")?,
         content_sha256: row.try_get("content_sha256")?,
         gen_source: row.try_get("gen_source")?,
@@ -244,7 +247,7 @@ pub(crate) async fn create_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     }
 
     // 来源执行：同一用例、用例版本没变、Judge 已完成且整体通过、每条预期都有通过项。
-    let run = sqlx::query("select case_id, case_version, final_result, judge_status, case_spec -> 'expected' as expected from runs where id = $1 and case_id is not null")
+    let run = sqlx::query("select case_id, case_version, final_result, judge_status, target, case_spec -> 'expected' as expected from runs where id = $1 and case_id is not null")
         .bind(new.source_run_id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -252,6 +255,7 @@ pub(crate) async fn create_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     if run.try_get::<Uuid, _>("case_id")? != new.case_id {
         return Err(ScriptError::SourceRun("这次执行不是这个用例的".into()));
     }
+    let target: String = run.try_get("target")?;
     let run_case_version: i32 = run.try_get("case_version")?;
     if run_case_version != case_version {
         return Err(ScriptError::SourceRun(format!("这次执行用的是用例版本 {run_case_version}，当前是 {case_version}，旧版本的执行不能生成新脚本")));
@@ -273,14 +277,14 @@ pub(crate) async fn create_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     }
 
     let digest = content_digest(&new.files);
-    if let Some(dup) = sqlx::query("select id, version from scripts where case_id = $1 and content_sha256 = $2").bind(new.case_id).bind(&digest).fetch_optional(&mut **tx).await? {
+    if let Some(dup) = sqlx::query("select id, version from scripts where case_id = $1 and target = $2 and content_sha256 = $3").bind(new.case_id).bind(&target).bind(&digest).fetch_optional(&mut **tx).await? {
         return Err(ScriptError::Duplicate { id: dup.try_get("id")?, version: dup.try_get("version")? });
     }
     let version: i32 = sqlx::query_scalar("select coalesce(max(version), 0) + 1 from scripts where case_id = $1").bind(new.case_id).fetch_one(&mut **tx).await?;
 
     let row = sqlx::query(concat!(
-        "insert into scripts (case_id, version, case_version, source_run_id, files, content_sha256, gen_source, gen_model, gen_effort, notes, healed_from) \
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning ",
+        "insert into scripts (case_id, version, case_version, source_run_id, files, content_sha256, gen_source, gen_model, gen_effort, notes, healed_from, target) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning ",
         columns!()
     ))
         .bind(new.case_id)
@@ -294,6 +298,7 @@ pub(crate) async fn create_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         .bind(&new.gen_effort)
         .bind(&new.notes)
         .bind(healed_from)
+        .bind(&target)
         .fetch_one(&mut **tx)
         .await?;
     let created = record(&row)?;
@@ -303,8 +308,8 @@ pub(crate) async fn create_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 /// 改状态。只允许 [`ScriptStatus::can_move_to`] 规定的路径；`note` 记录原因（如自检失败的输出摘要、拒绝理由）。
 pub async fn transition(pool: &PgPool, id: Uuid, to: ScriptStatus, note: Option<&str>) -> Result<ScriptRecord, ScriptError> {
     let mut tx = pool.begin().await?;
-    let current: Option<(String, Uuid, i32)> = sqlx::query_as("select status, case_id, case_version from scripts where id = $1 for update").bind(id).fetch_optional(&mut *tx).await?;
-    let Some((current, case_id, case_version)) = current else { return Err(ScriptError::NotFound) };
+    let current: Option<(String, Uuid, i32, String)> = sqlx::query_as("select status, case_id, case_version, target from scripts where id = $1 for update").bind(id).fetch_optional(&mut *tx).await?;
+    let Some((current, case_id, case_version, target)) = current else { return Err(ScriptError::NotFound) };
     let from = ScriptStatus::parse(&current).ok_or_else(|| sqlx::Error::Decode(format!("未知的脚本状态：{current}").into()))?;
     if !from.can_move_to(to) {
         return Err(ScriptError::BadTransition { from, to });
@@ -315,7 +320,7 @@ pub async fn transition(pool: &PgPool, id: Uuid, to: ScriptStatus, note: Option<
         if live != case_version {
             return Err(ScriptError::CaseChanged { script: case_version, current: live });
         }
-        let other: Option<i32> = sqlx::query_scalar("select version from scripts where case_id = $1 and status = 'approved' and id <> $2").bind(case_id).bind(id).fetch_optional(&mut *tx).await?;
+        let other: Option<i32> = sqlx::query_scalar("select version from scripts where case_id = $1 and target = $3 and status = 'approved' and id <> $2").bind(case_id).bind(id).bind(&target).fetch_optional(&mut *tx).await?;
         if let Some(version) = other {
             return Err(ScriptError::AnotherApproved { version });
         }
@@ -342,19 +347,45 @@ pub fn append_note(old: Option<&str>, label: &str, reason: &str) -> String {
     if kept.is_empty() { tail.trim_start().to_string() } else { format!("{kept}{tail}") }
 }
 
-/// 一个项目里所有用例的全部脚本版本，按用例编号、版本从新到旧。带用例编号和标题，给页面直接展示。
-pub async fn list_by_project(pool: &PgPool, project: &str) -> Result<Vec<(String, String, ScriptRecord)>, sqlx::Error> {
+/// 脚本库里的一行：脚本加上它所属的用例、模块和端。
+pub struct LibraryRow {
+    pub case_code: String,
+    pub case_title: String,
+    /// 用例所属的模块；导入的老用例可能不属于任何模块
+    pub module_id: Option<Uuid>,
+    pub module_name: Option<String>,
+    /// 这版脚本是哪一端的（android_app / android_web / ios_web …）
+    pub target: String,
+    /// 用例是公共流程（login / logout）时，它的获准脚本给其他用例的前置准备调用
+    pub shared_flow: Option<String>,
+    pub script: ScriptRecord,
+}
+
+/// 一个项目里所有用例的全部脚本版本，按模块名、用例编号、版本从新到旧。带用例、模块和端，给脚本库页面直接展示。
+pub async fn list_by_project(pool: &PgPool, project: &str) -> Result<Vec<LibraryRow>, sqlx::Error> {
     // 列清单里的列名会和 test_cases 的同名列冲突，所以把脚本表单独包成子查询
     sqlx::query(concat!(
-        "select c.code as case_code, c.title as case_title, s.* from (select ", columns!(), " from scripts) s ",
+        "select c.code as case_code, c.title as case_title, m.id as module_id, m.name as module_name, c.shared_flow, s.* ",
+        "from (select ", columns!(), " from scripts) s ",
         "join test_cases c on c.id = s.case_id join projects p on p.id = c.project_id ",
-        "where p.name = $1 order by c.code, s.version desc"
+        "left join modules m on m.id = c.module_id ",
+        "where p.name = $1 order by m.name nulls last, c.code, s.version desc"
     ))
     .bind(project)
     .fetch_all(pool)
     .await?
     .iter()
-    .map(|row| Ok((row.try_get("case_code")?, row.try_get("case_title")?, record(row)?)))
+    .map(|row| {
+        Ok(LibraryRow {
+            case_code: row.try_get("case_code")?,
+            case_title: row.try_get("case_title")?,
+            module_id: row.try_get("module_id")?,
+            module_name: row.try_get("module_name")?,
+            target: row.try_get("target")?,
+            shared_flow: row.try_get("shared_flow")?,
+            script: record(row)?,
+        })
+    })
     .collect()
 }
 
@@ -378,19 +409,30 @@ pub struct Regression {
     pub created_at: DateTime<Utc>,
 }
 
-/// 某用例当前已获准的版本及源码。没有获准版本返回 None。
-pub async fn approved_for_case(pool: &PgPool, project: &str, case_code: &str) -> Result<Option<(Uuid, i32, BTreeMap<String, String>)>, sqlx::Error> {
+/// 已获准的脚本：节点拿去回归用。
+pub struct Approved {
+    pub id: Uuid,
+    pub version: i32,
+    pub files: BTreeMap<String, String>,
+    /// 网页脚本要打开的链接：取自生成它的那次执行；App 脚本为空
+    pub web_url: Option<String>,
+}
+
+/// 某用例在某一端当前已获准的版本及源码。没有获准版本返回 None。
+pub async fn approved_for_case(pool: &PgPool, project: &str, case_code: &str, target: &str) -> Result<Option<Approved>, sqlx::Error> {
     let row = sqlx::query(
-        "select s.id, s.version, s.files from scripts s join test_cases c on c.id = s.case_id join projects p on p.id = c.project_id
-         where p.name = $1 and c.code = $2 and s.status = 'approved'",
+        "select s.id, s.version, s.files, r.web_url from scripts s join test_cases c on c.id = s.case_id join projects p on p.id = c.project_id
+         join runs r on r.id = s.source_run_id
+         where p.name = $1 and c.code = $2 and s.target = $3 and s.status = 'approved'",
     )
     .bind(project)
     .bind(case_code)
+    .bind(target)
     .fetch_optional(pool)
     .await?;
     row.map(|row| {
         let files: serde_json::Value = row.try_get("files")?;
-        Ok((row.try_get("id")?, row.try_get("version")?, serde_json::from_value(files).expect("库里的 files 约束为字符串表")))
+        Ok(Approved { id: row.try_get("id")?, version: row.try_get("version")?, files: serde_json::from_value(files).expect("库里的 files 约束为字符串表"), web_url: row.try_get("web_url")? })
     })
     .transpose()
 }
@@ -502,4 +544,22 @@ mod tests {
         assert!(!Approved.can_move_to(Rejected), "获准后只能下线，不能再「拒绝」");
         assert!(!Approved.can_move_to(Candidate), "不能回退");
     }
+}
+
+/// 项目里的公共流程脚本（登录、退出登录）：标了 `shared_flow` 的用例在这一端的已获准版本。还没有获准版本的那种不在结果里。
+pub async fn shared_flows(pool: &PgPool, project_id: Uuid, target: &str) -> Result<Vec<(String, String, Approved)>, sqlx::Error> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "select c.shared_flow, c.code, p.name from test_cases c join projects p on p.id = c.project_id
+         where c.project_id = $1 and c.shared_flow is not null and c.status <> 'archived' order by c.shared_flow",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::new();
+    for (flow, code, project) in rows {
+        if let Some(found) = approved_for_case(pool, &project, &code, target).await? {
+            out.push((flow, code, found));
+        }
+    }
+    Ok(out)
 }

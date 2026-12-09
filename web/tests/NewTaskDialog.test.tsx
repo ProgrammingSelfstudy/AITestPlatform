@@ -159,6 +159,7 @@ test("发任务选端：默认安卓两端，项目测试链接带进来可改�
   expect(await screen.findByRole("checkbox", { name: "安卓 App" })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: "安卓网页" })).toBeChecked();
   expect(screen.getByRole("checkbox", { name: /iOS App（暂不能执行）/ })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "iOS 网页（iOS 模拟器）" })).not.toBeChecked();
   const web = await screen.findByLabelText("web 测试链接");
   await waitFor(() => expect(web).toHaveValue("https://test.example.com"));
   await user.clear(web);

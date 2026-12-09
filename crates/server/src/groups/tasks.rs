@@ -119,7 +119,7 @@ async fn start(app: &AppState, group: Uuid) -> Result<Option<String>, sqlx::Erro
     else {
         return Ok(None);
     };
-    let Some(module) = t.get::<Option<Uuid>, _>("module_id") else { return Ok(Some("总监群没有模块，不能出用例".into())) };
+    let module: Uuid = t.get("module_id");
     let project: Uuid = t.get("project_id");
     let creator: Uuid = t.get("creator_user_id");
     let (preferred, reviewer): (Option<String>, Option<String>) = (t.get("writer_role"), t.get("reviewer_role"));
@@ -138,7 +138,7 @@ async fn start(app: &AppState, group: Uuid) -> Result<Option<String>, sqlx::Erro
         return Ok(Some(if budget == 0 { "有出用例的任务在等，但还没给出用例次数预算".into() } else { format!("出用例次数到上限（{used}/{budget}），需要主席决定是否追加") }));
     }
     let Some(writer) = writer else { return Ok(Some("建群人没有在线且「测试用例」角色检测通过的节点，出不了用例".into())) };
-    let Some(doc) = requirements::group_doc(pool, project, Some(module)).await? else { return Ok(Some("本模块没有需求文档：请先在这个模块提交需求文档（生成用例时带上），再继续".into())) };
+    let Some(doc) = requirements::group_doc(pool, module).await? else { return Ok(Some("本模块没有需求文档：请先在这个模块提交需求文档（生成用例时带上），再继续".into())) };
     let shots = sqlx::query("select count(*) as n, coalesce(sum(octet_length(bytes)), 0)::bigint as total from module_screenshots where module_id = $1").bind(module).fetch_one(&mut *tx).await?;
     let (n, total): (i64, i64) = (shots.get("n"), shots.get("total"));
     if n == 0 {

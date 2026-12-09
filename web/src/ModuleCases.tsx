@@ -1,4 +1,4 @@
-import { Alert, Button, Input, Modal, Popconfirm, Select, Space, Table, Upload } from "antd";
+import { Alert, Button, Checkbox, Input, Modal, Popconfirm, Select, Space, Table, Upload } from "antd";
 import type { TableColumnsType } from "antd";
 import { useEffect, useState } from "react";
 import {
@@ -139,6 +139,10 @@ function CaseEditorDialog({
   const [webUrl, setWebUrl] = useState("");
   const [level, setLevel] = useState("");
   const [identity, setIdentity] = useState<string | undefined>(undefined);
+  // 登录类用例：前置准备不登录，从未登录开始，账号由用例自己输入
+  const [loginCase, setLoginCase] = useState(false);
+  // 公共流程：这条用例的已获准脚本给其他用例的前置准备调用
+  const [sharedFlow, setSharedFlow] = useState<"login" | "logout" | undefined>(undefined);
   const [identities, setIdentities] = useState<AccountIdentityOption[]>([]);
   const [preconditions, setPreconditions] = useState("");
   const [steps, setSteps] = useState("");
@@ -155,6 +159,8 @@ function CaseEditorDialog({
     setWebUrl(editing?.web_url ?? "");
     setLevel(editing?.level ?? "");
     setIdentity(editing?.account_identity ?? undefined);
+    setLoginCase(editing?.start_state === "logged_out");
+    setSharedFlow(editing?.shared_flow ?? undefined);
     setPreconditions((editing?.preconditions ?? []).join("\n"));
     setSteps((editing?.steps ?? []).join("\n"));
     setExpected((editing?.expected ?? []).join("\n"));
@@ -182,6 +188,8 @@ function CaseEditorDialog({
       web_url: targets.some(isWeb) && webEntry === "url" ? webUrl.trim() : null,
       level: level.trim(),
       account_identity: identity ?? null,
+      start_state: loginCase ? ("logged_out" as const) : null,
+      shared_flow: sharedFlow ?? null,
       preconditions: splitLines(preconditions),
       steps: splitLines(steps),
       expected: splitLines(expected),
@@ -296,6 +304,32 @@ function CaseEditorDialog({
               ...identities.map((i) => ({ value: i.code, label: `${i.name}（${i.code}）` })),
               // 用例上已有的身份被停用/删除后仍要能看到，不能悄悄变成「不限」
               ...(identity && !identities.some((i) => i.code === identity) ? [{ value: identity, label: `${identity}（已不在配置里）` }] : []),
+            ]}
+          />
+        </label>
+        <div>
+          <Checkbox checked={loginCase} disabled={write.busy} onChange={(e) => { setLoginCase(e.target.checked); setDirty(true); }}>
+            登录类用例（测的就是登录本身）
+          </Checkbox>
+          <div className="mod-field-meta">
+            {loginCase
+              ? "从未登录的登录页开始，前置准备不登录；账号密码由用例步骤用 {{account.username}} / {{account.password}} 输入。"
+              : "要求账号时，前置准备用公共登录流程先登录好，用例从已登录的首页开始，步骤里不用写登录。"}
+          </div>
+        </div>
+        <label>
+          <div className="mod-field-meta">公共流程（可选；选了以后，这条用例在脚本库里获准的脚本会被其他用例的前置准备调用，每个项目每种只能有一条）</div>
+          <Select<"login" | "logout">
+            aria-label="公共流程"
+            style={{ width: "100%" }}
+            value={sharedFlow}
+            allowClear
+            disabled={write.busy}
+            placeholder="普通用例"
+            onChange={(v) => { setSharedFlow(v); setDirty(true); }}
+            options={[
+              { value: "login", label: "公共登录：要账号的用例执行前先跑它登录" },
+              { value: "logout", label: "公共退出登录：页面已登录时先跑它退出" },
             ]}
           />
         </label>

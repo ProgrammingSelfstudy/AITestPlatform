@@ -1,7 +1,7 @@
-import { useCallback, useState } from "react";
+import { useState } from "react";
 
 /**
- * 「我是谁」：节点登记的无密码名字靠自觉，有密码的名字要登录。
+ * 当前身份：就是登录的账号（右上角账号菜单切换）。页面上不再有手填名字的地方。
  * - 名字和会话分别记 1 年，读取时清掉过期记录。
  * - 存取全部包在 try/catch 里，存储被禁用时会话只在当前页面的内存里保留。
  * - 请求头里中文不能直接放，统一用百分号编码（见 api.ts 的 userHeaders）。
@@ -145,21 +145,11 @@ export function formatExpiry(expiresAt: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-/** 页面里用：名字 + 填写时自动记住 + 清除。初始值来自已记住的名字。 */
+/** 没登录时写操作的统一提示 */
+export const LOGIN_FIRST_MESSAGE = "请先在右上角登录";
+
+/** 页面里用：当前登录的账号名（只读）。切换账号时整个页面会重新挂载，所以这里只读一次。 */
 export function useRememberedUserName() {
-  const [name, setNameState] = useState<string>(() => readUserName());
-  const [expiresAt, setExpiresAt] = useState<number | null>(() => userNameExpiry());
-
-  const setName = useCallback((value: string) => {
-    setNameState(value);
-    if (rememberUserName(value)) setExpiresAt(userNameExpiry());
-  }, []);
-
-  const forget = useCallback(() => {
-    forgetUserName();
-    setNameState("");
-    setExpiresAt(null);
-  }, []);
-
-  return { name, setName, expiresAt, forget };
+  const [name] = useState<string>(() => readUserName());
+  return { name };
 }

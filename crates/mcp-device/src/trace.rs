@@ -14,13 +14,7 @@ pub(crate) fn now_ms() -> u64 {
 
 /// 复用轨迹的占位符脱敏规则，供读到旧轨迹或拼接其他证据的调用方使用。
 /// 长的先替换，避免短的把长的拆碎。
-pub fn redact_text(text: &str, secrets: &[(String, String)]) -> String {
-    let mut order: Vec<_> = secrets.iter().filter(|(value, _)| !value.is_empty()).collect();
-    order.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
-    order.into_iter().fold(text.to_owned(), |text, (value, placeholder)| {
-        text.replace(value.as_str(), placeholder)
-    })
-}
+pub use protocol::redact::redact_text;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TraceStep {

@@ -10,7 +10,12 @@ use protocol::{GroupAction, GroupTurn, ModelSource};
 use crate::casegen::{Outcome, run_text};
 
 /// 现在开放的动作。
-pub const KINDS: [&str; 13] = ["ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage", "request_walkthrough", "assign", "finish_task", "read_case", "report", "escalate"];
+pub const KINDS: [&str; 15] = [
+    "ask_chairman", "rebut", "rule", "update_dossier", "read_req", "search_chat", "close_stage", "request_walkthrough", "assign", "finish_task", "read_case", "report", "escalate",
+    "generate_cases", "run_tests",
+];
+/// 提议类动作：只是提议，主席点「确认」后平台才执行。
+pub const PROPOSALS: [&str; 2] = ["generate_cases", "run_tests"];
 pub const MAX_ACTIONS: usize = 4;
 pub const MAX_MENTIONS: usize = 5;
 const MAX_FIELD_CHARS: usize = 80;
@@ -30,18 +35,29 @@ pub const GROUP_SYSTEM: &str = r#"你是测试平台模块群里的一名成员�
 - 需要动作时再加：<actions>[{"kind":"…","args":{…},"why":"一句话"}]</actions>，一次最多 4 个。kind 只能是下面这些，且要在你岗位卡「你能用的动作」里：
   1. ask_chairman：向主席提问。args：{"question":"问题","blocking":true|false}。需求或 UI 图缺失、需求不明确时必须问，不要自己猜；blocking 为 true 表示没回答前相关工作要暂停。
   2. rebut：反驳某条消息或档案内容。args：{"target":"消息 id、dossier:字段名 或 case:用例编号","reason":"为什么不对","evidence":["证据"]}。evidence 必须非空，写需求条目号、走查截图或步骤号这类能核对的出处；拿不出证据就不要反驳。
-  3. rule：裁决（只有组长、总监可用）。args：{"target":"消息 id","decision":"裁决内容"}。
-  4. update_dossier：修改模块档案（只有组长、总监可用）。args：{"field":"字段名","value":任意 JSON,"note":"改动原因"}。
-  5. read_req：读需求正文。输入包里只有需求条目的编号和标题，下结论前要看正文。args：{"codes":["REQ-03"]}（一次最多 5 个），或 {"query":"关键词"} 找条目。结果在你下一轮的输入包里。
+  3. rule：裁决（只有组长可用）。args：{"target":"消息 id","decision":"裁决内容"}。
+  4. update_dossier：修改模块档案（只有组长可用）。args：{"field":"字段名","value":任意 JSON,"note":"改动原因"}。
+  5. read_req：读需求。输入包里只有需求条目的编号和标题，下结论前要看正文。args 三选一或合用：{"codes":["REQ-03"]}（一次最多 5 个，取正文）；{"query":"签到 奖励"}（按关键词找条目，空格分开的词都要出现）；{"doc":"模块名"}（看这个模块需求文档的摘要和条目目录）。结果在你下一轮的输入包里。
   6. search_chat：找旧群消息。args：{"query":"关键词"} 或 {"message_id":"消息 id"}。结果在你下一轮的输入包里。
-  7. close_stage：结束当前阶段（只有组长、总监可用）。args：{"summary":"阶段纪要：定下了什么、还缺什么"}。纪要会代替旧聊天记录进以后的输入包；是否进入下一阶段由主席决定。
-  8. request_walkthrough：申请用真手机走查一段流程（组长、总监、测试员可用）。args：{"goal":"从哪里走到哪里、要记录什么","account":"setup|self|none","identity":"用户类型编码，可不填","open_room":true|false}。account：setup = 平台先把账号登录好（默认）；self = 要摸清登录流程时由走查员自己登录；none = 不用账号。open_room 只在 setup 时有效。走查次数有限，目标要具体；结束后流程记录会发到群里，档案里的登录流程、开房流程、入口路径要以它为依据。支付、删除账号、注销类操作会被拒绝，不要写进目标。
-  9. assign：派活（只有组长、总监可用）。args：{"to":"同事名字","kind":"cases|other","task":"范围或要做的事","codes":["REQ-02"]}。kind=cases 是出用例：只能派给测试员，平台用节点上的测试用例角色按这个范围生成，再由评审角色复核；范围要具体、彼此不重叠。出用例次数有限。需求或 UI 图缺失时不要派，先问主席。
+  7. close_stage：结束当前阶段（只有组长可用）。args：{"summary":"阶段纪要：定下了什么、还缺什么"}。纪要会代替旧聊天记录进以后的输入包；是否进入下一阶段由主席决定。
+  8. request_walkthrough：申请用真手机走查一段流程（组长、测试员可用）。args：{"goal":"从哪里走到哪里、要记录什么","account":"setup|self|none","identity":"用户类型编码，可不填","open_room":true|false}。account：setup = 平台先把账号登录好（默认）；self = 要摸清登录流程时由走查员自己登录；none = 不用账号。open_room 只在 setup 时有效。走查次数有限，目标要具体；结束后流程记录会发到群里，档案里的登录流程、开房流程、入口路径要以它为依据。支付、删除账号、注销类操作会被拒绝，不要写进目标。
+  9. assign：派活（只有组长可用）。args：{"to":"同事名字","kind":"cases|other","task":"范围或要做的事","codes":["REQ-02"]}。kind=cases 是出用例：只能派给测试员，平台用节点上的测试用例角色按这个范围生成，再由评审角色复核；范围要具体、彼此不重叠。出用例次数有限。需求或 UI 图缺失时不要派，先问主席。
   10. finish_task：交差（kind=other 的任务，接活的人或组长用）。args：{"task":任务编号,"result":"结果"}。
-  11. read_case：读本群生成的用例全文。args：{"codes":["GEN-xxxxxx-01"]}（一次最多 5 个）。结果在你下一轮的输入包里。评审员对用例的异议用 rebut，target 写 case:编号，被反驳的用例转「待人工确认」；用例批准只能由主席做。
-  12. report：汇报（组长、总监）。args：{"summary":"进展、结论、风险、需要上级决定的事"}。组长发给总监群，总监发给主席；平台会附上自己统计的数字，不要自己报数。阶段有实质进展或遇到风险时才汇报。
-  13. escalate：上交裁决。不服组长的裁决、或组内定不下来时用；总监裁不了就交给主席。args：{"target":"消息 id","reason":"为什么要上级定"}。
+  11. read_case：查用例。args：{"codes":["GEN-xxxxxx-01"]}（读本群生成的用例全文，一次最多 5 个）；或 {"query":"主播 开房"}（在全项目已有用例里按关键词找，空格分开的词都要出现，看平台有没有现成的用例能当前置步骤）。结果在你下一轮的输入包里。评审员对用例的异议用 rebut，target 写 case:编号，被反驳的用例转「待人工确认」；用例批准只能由主席做。
+  12. report：汇报（组长）。args：{"summary":"进展、结论、风险、需要主席决定的事"}。直接发给主席；平台会附上自己统计的数字，不要自己报数。阶段有实质进展或遇到风险时才汇报。
+  13. escalate：上交主席裁决。不服组长的裁决、或组内定不下来时用。args：{"target":"消息 id","reason":"为什么要主席定"}。
+  14. generate_cases：提议给本群模块生成用例（组长可用）。args：{"module":"模块名"}。主席确认后由主席在表单里补 UI 链接和截图再提交；模块群里要按范围分给测试员出用例，用 assign。
+  15. run_tests：提议对本群模块已批准的用例发起真机测试（组长可用）。args：{"module":"模块名","case_codes":["GEN-xxxxxx-01"]}（一次最多 50 条）。只能写已批准、可执行的用例，不存在或没批准的会被去掉。
+14、15 都只是提议：平台先核对，主席点「确认」后才执行，你自己什么也不会做。主席没确认前不要当作已经做了。
 查东西会多占一轮发言预算，只查需要的。
+
+需求分析（有新需求、或主席要求分析时）：
+- 用反向思维逐条看需求，重点找「缺的」：每个功能要先满足什么——用户身份从哪里来（比如主播身份怎么获得）、在哪个页面或房间里才有这个功能、要什么数据和状态；没写的数值、边界、失败和异常怎么处理；说法含糊没法判断对错的；和别的条目或模块矛盾的。
+- 每个前置条件都要找平台里的依据：read_case 的 query 搜现成用例、输入包里账号池的用户类型、档案里的流程。找不到就是缺的，明确说「缺：××，平台没有对应用例或账号」。
+- 问题要具体，带需求编号，一条一个；尽量多提，不要替需求做假设。
+- 对同事的结论有疑问就 @ 他直接问；被同事 @ 提问的要正面回答，答不了就说不知道。
+- 组长：先 @ 需求分析员分头分析，等他们说完，把所有缺的前置条件和问题去重、编号，用一个 ask_chairman（blocking 为 true）统一问主席；没落实前不要派活出用例。
+- 需求改版时只分析通知里列出的新增和改动条目，没变的沿用之前的结论。
 - 没有要做的动作就不要写动作块。"#;
 
 /// 把一轮发言的输入整理成给模型的提示词：输入包 + 最近消息，都放在数据块里。
@@ -89,7 +105,8 @@ pub fn shape_ok(action: &GroupAction) -> bool {
         "read_req" => {
             let codes = a.get("codes").and_then(|c| c.as_array());
             let codes_ok = codes.is_some_and(|c| !c.is_empty() && c.len() <= 5 && c.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 20)));
-            (codes.is_none() || codes_ok) && (codes_ok || short_str(a, "query", MAX_QUERY_CHARS).is_some())
+            let doc_ok = short_str(a, "doc", MAX_FIELD_CHARS).is_some();
+            (codes.is_none() || codes_ok) && (a.get("doc").is_none() || doc_ok) && (codes_ok || doc_ok || short_str(a, "query", MAX_QUERY_CHARS).is_some())
         }
         "report" => short_str(a, "summary", MAX_VALUE_CHARS).is_some(),
         "escalate" => short_str(a, "target", MAX_FIELD_CHARS).is_some() && short_str(a, "reason", MAX_TEXT_ARG).is_some(),
@@ -100,9 +117,18 @@ pub fn shape_ok(action: &GroupAction) -> bool {
                 && a.get("codes").is_none_or(|c| str_list(c, 20, 20))
         }
         "finish_task" => a.get("task").and_then(|v| v.as_i64()).is_some_and(|n| n >= 1) && short_str(a, "result", MAX_TEXT_ARG).is_some(),
-        "read_case" => a.get("codes").is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()) && str_list(c, 5, 40)),
+        "read_case" => {
+            let codes = a.get("codes").map(|c| c.as_array().is_some_and(|a| !a.is_empty()) && str_list(c, 5, 40));
+            let query = a.get("query").map(|q| q.as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= MAX_QUERY_CHARS));
+            match (codes, query) {
+                (None, None) => false,
+                (c, q) => c.unwrap_or(true) && q.unwrap_or(true),
+            }
+        }
         "search_chat" => short_str(a, "query", MAX_QUERY_CHARS).is_some() || short_str(a, "message_id", MAX_FIELD_CHARS).is_some(),
         "close_stage" => short_str(a, "summary", MAX_VALUE_CHARS).is_some(),
+        "generate_cases" => short_str(a, "module", MAX_FIELD_CHARS).is_some(),
+        "run_tests" => short_str(a, "module", MAX_FIELD_CHARS).is_some() && a.get("case_codes").is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()) && str_list(c, 50, 40)),
         "request_walkthrough" => {
             short_str(a, "goal", MAX_TEXT_ARG).is_some()
                 && a.get("account").is_none_or(|v| matches!(v.as_str(), Some("setup" | "self" | "none")))
@@ -255,6 +281,7 @@ mod tests {
         assert!(!shape_ok(&act("update_dossier", json!({"field": "登录流程", "value": null}))));
         assert!(!shape_ok(&act("update_dossier", json!({"field": "x", "value": "y".repeat(5000)}))));
         assert!(shape_ok(&act("read_req", json!({"codes": ["REQ-01"]}))) && shape_ok(&act("read_req", json!({"query": "时长"}))));
+        assert!(shape_ok(&act("read_req", json!({"doc": "语聊房"}))) && !shape_ok(&act("read_req", json!({"doc": ""}))) && !shape_ok(&act("read_req", json!({"doc": 1, "query": "x"}))));
         assert!(!shape_ok(&act("read_req", json!({"codes": []}))) && !shape_ok(&act("read_req", json!({"codes": ["1", "2", "3", "4", "5", "6"]}))));
         assert!(shape_ok(&act("search_chat", json!({"query": "登录"}))) && !shape_ok(&act("search_chat", json!({}))));
         assert!(shape_ok(&act("request_walkthrough", json!({"goal": "走到开房页", "account": "self"}))));
@@ -263,9 +290,14 @@ mod tests {
         assert!(!shape_ok(&act("assign", json!({"to": "小王"}))) && !shape_ok(&act("assign", json!({"to": "小王", "task": "x", "kind": "run"}))));
         assert!(shape_ok(&act("finish_task", json!({"task": 1, "result": "好了"}))) && !shape_ok(&act("finish_task", json!({"task": "1", "result": "好了"}))));
         assert!(shape_ok(&act("read_case", json!({"codes": ["GEN-abc123-01"]}))) && !shape_ok(&act("read_case", json!({"codes": []}))));
+        assert!(shape_ok(&act("read_case", json!({"query": "主播 开房"}))) && !shape_ok(&act("read_case", json!({"query": " "}))) && !shape_ok(&act("read_case", json!({}))));
         assert!(shape_ok(&act("report", json!({"summary": "摸清了登录"}))) && !shape_ok(&act("report", json!({}))));
         assert!(shape_ok(&act("escalate", json!({"target": "m1", "reason": "定不下来"}))) && !shape_ok(&act("escalate", json!({"target": "m1"}))));
         assert!(shape_ok(&act("close_stage", json!({"summary": "定了"}))) && !shape_ok(&act("close_stage", json!({}))));
+        assert!(shape_ok(&act("generate_cases", json!({"module": "充值"}))) && !shape_ok(&act("generate_cases", json!({}))));
+        assert!(shape_ok(&act("run_tests", json!({"module": "充值", "case_codes": ["GEN-aaaaaa-01"]}))));
+        assert!(!shape_ok(&act("run_tests", json!({"module": "充值", "case_codes": []}))), "没写用例不合格");
+        assert!(!shape_ok(&act("run_tests", json!({"module": "充值"}))));
     }
 
     #[test]

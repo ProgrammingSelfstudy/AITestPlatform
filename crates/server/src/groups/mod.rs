@@ -8,6 +8,7 @@ pub(crate) mod api;
 pub mod context;
 pub mod engine;
 pub mod reporting;
+pub mod proposals;
 pub mod requirements;
 pub mod scheduler;
 pub mod tasks;
@@ -23,11 +24,11 @@ pub(crate) mod tests;
 pub fn post_label(post: &str) -> &'static str {
     match post {
         "chair" => "主席",
-        "director" => "测试总监",
         "lead" => "组长",
         "login_tester" => "登录测试员",
         "biz_tester" => "业务测试员",
         "reviewer" => "评审员",
+        "analyst" => "需求分析员",
         _ => "成员",
     }
 }
@@ -38,17 +39,20 @@ pub fn roster_post(code: &str) -> Option<&'static str> {
         Some((base, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => base,
         _ => code,
     };
-    ["director", "lead", "login_tester", "biz_tester", "reviewer"].into_iter().find(|p| *p == base)
+    ["lead", "login_tester", "biz_tester", "reviewer", "analyst"].into_iter().find(|p| *p == base)
 }
 
 /// 查东西的动作：结果带进这个成员的下一轮输入包。
 pub const LOOKUPS: [&str; 3] = ["read_req", "search_chat", "read_case"];
 
-/// 这个岗位能用哪些动作：分工、裁决、改档案、结束阶段只有组长、总监能用；评审员不派活也不走查。
+/// 这个岗位能用哪些动作：分工、裁决、改档案、结束阶段只有组长能用；评审员不派活也不走查。
 pub fn allowed_actions(post: &str) -> &'static [&'static str] {
     match post {
-        "lead" | "director" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "rule", "update_dossier", "close_stage", "request_walkthrough", "assign", "finish_task", "report", "escalate"],
+        // 提议（主席确认才执行）：组长提本群模块的生成用例、发起测试
+        "lead" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "rule", "update_dossier", "close_stage", "request_walkthrough", "assign", "finish_task", "report", "escalate", "generate_cases", "run_tests"],
         "login_tester" | "biz_tester" => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "request_walkthrough", "finish_task", "escalate"],
+        // 需求分析员只提问题，问主席由组长汇总后统一问，免得一人一个阻塞问题把群卡住
+        "analyst" => &["rebut", "read_req", "search_chat", "read_case"],
         _ => &["ask_chairman", "rebut", "read_req", "search_chat", "read_case", "escalate"],
     }
 }

@@ -67,10 +67,8 @@ fn lazy_state() -> AppState {
         conns: tokio::sync::Mutex::new(HashMap::new()),
         roles: Default::default(),
         apps: Default::default(),
-        admin_asks: Default::default(),
         group_turns: Default::default(),
         openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
-        feishu_file: std::sync::RwLock::new(crate::feishu::config_file()),
     }))
 }
 
@@ -1093,265 +1091,6 @@ async fn 数据和节点大家共用_别的账号能用同一个节点跑别人�
     assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
     let node_of_run: Uuid = sqlx::query_scalar("select node_id from tasks order by created_at desc limit 1").fetch_one(world.state.pool()).await.unwrap();
     assert_eq!(node_of_run, world.node);
-}
-
-// ---------------------------------------------------------------- 管理员：只提议，人点确认才执行
-
-fn planner_roles_report() -> protocol::RolesReport {
-    protocol::RolesReport {
-        roles: vec![
-            report_role("planner", protocol::RoleSlot::Planner, ModelSource::ClaudeCli, "m", &[], None, protocol::CheckStatus::Ok),
-            report_role("exec", protocol::RoleSlot::Executor, ModelSource::Agy, "执行模型", &["high"], Some("high"), protocol::CheckStatus::Ok),
-            report_role("judge", protocol::RoleSlot::Judge, ModelSource::ClaudeCli, "判定模型", &[], None, protocol::CheckStatus::Ok),
-        ],
-    }
-}
-
-fn admin_post(world: &World, name: &'static str, path: String, body: Value) -> impl std::future::Future<Output = (StatusCode, Bytes)> {
-    let mut h = review_headers(REVIEW_TOKEN);
-    h.push(("x-user-name", name));
-    let app = world.app.clone();
-    async move {
-        let (status, _, bytes) = request(&app, Method::POST, &path, &h, body.to_string()).await;
-        (status, bytes)
-    }
-}
-
-async fn admin_chat(world: &World, name: &'static str) -> Value {
-    json_body(&request(&world.app, Method::GET, "/api/admin/chat", &user_headers(name), "").await.2)
-}
-
-fn answer(ask_id: Uuid, reply: &str, proposals: Vec<protocol::AdminProposal>) -> protocol::AdminAnswer {
-    protocol::AdminAnswer { ask_id, ok: true, reply: reply.into(), proposals, error: String::new() }
-}
-
-fn proposal(kind: &str, args: Value) -> protocol::AdminProposal {
-    protocol::AdminProposal { kind: kind.into(), args, why: "测试".into() }
-}
-
-#[tokio::test]
-async fn 管理员_发消息要有名字_有能回答的节点_同时只问一句() {
-    let world = World::new().await;
-    // 没填名字 401；查看对话也要先说是谁（对话是各人自己的）
-    assert_eq!(request(&world.app, Method::GET, "/api/admin/chat", &[], "").await.0, StatusCode::UNAUTHORIZED);
-    let mut h = review_headers(REVIEW_TOKEN);
-    assert_eq!(request(&world.app, Method::POST, "/api/admin/messages", &h, json!({"message": "你好"}).to_string()).await.0, StatusCode::UNAUTHORIZED);
-    h.push(("x-user-name", USER_NAME));
-    // 节点不在线 / 没有检测通过的管理员角色：400 并说明
-    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "你好"})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(text(&bytes).contains("没有能回答的节点") && text(&bytes).contains("不在线"), "{}", text(&bytes));
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "你好"})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(text(&bytes).contains("管理员"), "{}", text(&bytes));
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    // 空消息 400
-    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "  "})).await.0, StatusCode::BAD_REQUEST);
-    // 正常发出去：节点收到提问，带着项目现状；同时只能问一句
-    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "新增了充值需求"})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{}", text(&bytes));
-    let Some(protocol::ServerMsg::AdminAsk(ask)) = node_rx.recv().await else { panic!("节点应当收到管理员提问") };
-    assert_eq!((ask.message.as_str(), ask.role_id.as_deref()), ("新增了充值需求", Some("planner")));
-    assert!(ask.context.contains("需求文档") && ask.context.contains("模块"), "{}", ask.context);
-    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "再问一句"})).await.0, StatusCode::CONFLICT);
-    assert!(admin_chat(&world, USER_NAME).await["pending"]["ask_id"].is_string());
-}
-
-#[tokio::test]
-async fn 管理员_每个模块各有一条对话_只围绕当前模块提议() {
-    let world = World::new().await;
-    let (module_a, _, codes) = generated_module(&world, "语聊房").await;
-    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1 and code = $2").bind(module_a).bind(&codes[0]).execute(world.state.pool()).await.unwrap();
-    sqlx::query("insert into modules (project_id, name) select project_id, '充值' from modules where id = $1").bind(module_a).execute(world.state.pool()).await.unwrap();
-    let module_b: Uuid = sqlx::query_scalar("select id from modules where name = '充值'").fetch_one(world.state.pool()).await.unwrap();
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-
-    // 在「语聊房」的对话里说话：管理员收到的现状只有这个模块，看不到别的模块
-    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "语聊房现在能测吗", "module_id": module_a})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{}", text(&bytes));
-    let Some(protocol::ServerMsg::AdminAsk(ask_a)) = node_rx.recv().await else { panic!("节点应当收到提问") };
-    assert!(ask_a.context.contains("当前模块") && ask_a.context.contains("语聊房") && ask_a.context.contains(&codes[0]), "{}", ask_a.context);
-    assert!(!ask_a.context.contains("充值"), "模块对话里不能带出别的模块：{}", ask_a.context);
-
-    // 对话各管各的：同一个模块里同时只问一句，但项目级对话（不带模块）不受影响
-    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "再问一句", "module_id": module_a})).await.0, StatusCode::CONFLICT);
-    let (status, _) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "新增一个提现模块"})).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(ask_global)) = node_rx.recv().await else { panic!("节点应当收到项目级提问") };
-    assert!(ask_global.context.contains("语聊房") && ask_global.context.contains("充值"), "项目级对话要看到所有模块");
-    // 不存在的模块 404
-    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "你好", "module_id": Uuid::new_v4()})).await.0, StatusCode::NOT_FOUND);
-
-    // 管理员在模块对话里回答：新建模块、动别的模块的提议被丢掉，只留下对本模块的
-    let reply = answer(ask_a.ask_id, "可以测", vec![
-        proposal("create_module", json!({"name": "提现"})),
-        proposal("run_tests", json!({"module": "充值", "case_codes": [codes[0]]})),
-        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0]]})),
-    ]);
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, reply).await.unwrap();
-    let chat_a = json_body(&request(&world.app, Method::GET, &format!("/api/admin/chat?module={module_a}"), &user_headers(USER_NAME), "").await.2);
-    let messages = chat_a["messages"].as_array().unwrap();
-    assert_eq!(messages.iter().map(|m| m["author"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "admin"]);
-    let admin_text = messages[1]["text"].as_str().unwrap();
-    assert!(admin_text.contains("不能新建模块") && admin_text.contains("只围绕模块「语聊房」"), "{admin_text}");
-    assert_eq!(messages[1]["proposals"].as_array().unwrap().len(), 1);
-    assert!(chat_a["pending"].is_null());
-
-    // 别的对话看不到这些：充值模块的对话是空的；项目级对话只有它自己的那句，且还在等回答
-    let chat_b = json_body(&request(&world.app, Method::GET, &format!("/api/admin/chat?module={module_b}"), &user_headers(USER_NAME), "").await.2);
-    assert!(chat_b["messages"].as_array().unwrap().is_empty() && chat_b["pending"].is_null());
-    let chat_global = admin_chat(&world, USER_NAME).await;
-    let global_texts: Vec<&str> = chat_global["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap()).collect();
-    assert_eq!(global_texts, ["新增一个提现模块"]);
-    assert!(chat_global["pending"]["ask_id"].is_string());
-}
-
-#[tokio::test]
-async fn 管理员_提议先核对_确认才执行_管理员自己什么也不做() {
-    let world = World::new().await;
-    // 先有一批已批准的用例（测试用户自己生成并批准）
-    let (module, _, codes) = generated_module(&world, "语聊房").await;
-    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1 and code = $2").bind(module).bind(&codes[0]).execute(world.state.pool()).await.unwrap();
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    let (status, _) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "新增了充值需求，帮我安排"})).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(ask)) = node_rx.recv().await else { panic!("节点应当收到提问") };
-    // 现状里有已批准的用例，管理员能看到
-    assert!(ask.context.contains(&codes[0]), "{}", ask.context);
-    // 管理员回答：两条好的提议，加几条有问题的（不存在的模块、没批准的用例、已有的模块、自己批准用例）
-    let reply = answer(ask.ask_id, "建议新建充值模块，并测一下语聊房", vec![
-        proposal("create_module", json!({"name": "充值"})),
-        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0], codes[1], "GEN-不存在"]})),
-        proposal("run_tests", json!({"module": "不存在的模块", "case_codes": [codes[0]]})),
-        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[1]]})),
-        proposal("create_module", json!({"name": "语聊房"})),
-        proposal("approve_case", json!({"code": codes[1]})),
-    ]);
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, reply).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    assert!(chat["pending"].is_null());
-    let messages = chat["messages"].as_array().unwrap();
-    assert_eq!(messages.iter().map(|m| m["author"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "admin"]);
-    let admin = &messages[1];
-    let text_of_admin = admin["text"].as_str().unwrap();
-    assert!(text_of_admin.contains("核对不通过") && text_of_admin.contains("不存在的模块") && text_of_admin.contains("已经存在"), "{text_of_admin}");
-    let proposals = admin["proposals"].as_array().unwrap();
-    assert_eq!(proposals.len(), 2, "只有通过核对的两条变成卡片：{proposals:?}");
-    assert!(proposals.iter().all(|p| p["status"] == "pending"));
-    // 还没点确认：什么都没发生（没建模块、没建任务）
-    let modules: i64 = sqlx::query_scalar("select count(*) from modules where name = '充值'").fetch_one(world.state.pool()).await.unwrap();
-    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!((modules, tasks), (0, 0), "管理员只提议，不动手");
-    let create_id = proposals.iter().find(|p| p["kind"] == "create_module").unwrap()["id"].as_str().unwrap().to_string();
-    let run_id = proposals.iter().find(|p| p["kind"] == "run_tests").unwrap()["id"].as_str().unwrap().to_string();
-    // run_tests 里只留下真的存在且已批准的那一条用例
-    assert_eq!(proposals.iter().find(|p| p["kind"] == "run_tests").unwrap()["args"]["case_codes"], json!([codes[0]]));
-    // 别人（没填名字 / 另一个人）不能确认你的提议
-    crate::test_support::login_as(world.state.pool(), "admin-other").await;
-    assert_eq!(admin_post(&world, "admin-other", format!("/api/admin/proposals/{create_id}/confirm"), json!({})).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(request(&world.app, Method::POST, &format!("/api/admin/proposals/{create_id}/confirm"), &review_headers(REVIEW_TOKEN), "{}").await.0, StatusCode::UNAUTHORIZED);
-    // 确认新建模块：真的建了；再点一次不会再建（已经处理过）
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{create_id}/confirm"), json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
-    let modules: i64 = sqlx::query_scalar("select count(*) from modules where name = '充值'").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(modules, 1);
-    assert_eq!(admin_post(&world, USER_NAME, format!("/api/admin/proposals/{create_id}/confirm"), json!({})).await.0, StatusCode::NOT_FOUND);
-    // 确认发起测试：用你的节点建任务，用节点上检测通过的执行员和判定员角色
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{run_id}/confirm"), json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
-    let task = json_body(&bytes)["next"]["task_id"].as_str().unwrap().to_string();
-    let (node, executor, judge): (Uuid, Value, Value) = sqlx::query_as("select node_id, executor, judge from tasks where id = $1::uuid").bind(&task).fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(node, world.node);
-    assert_eq!((executor["source"].as_str(), executor["model"].as_str()), (Some("agy"), Some("执行模型")));
-    assert_eq!((judge["source"].as_str(), judge["model"].as_str()), (Some("claude_cli"), Some("判定模型")));
-    let after = admin_chat(&world, USER_NAME).await;
-    let statuses: Vec<&str> = after["messages"][1]["proposals"].as_array().unwrap().iter().map(|p| p["status"].as_str().unwrap()).collect();
-    assert_eq!(statuses, ["confirmed", "confirmed"]);
-}
-
-#[tokio::test]
-async fn 管理员_忽略提议_确认时已经过期或节点不在线都如实失败() {
-    let world = World::new().await;
-    let (module, _, codes) = generated_module(&world, "语聊房").await;
-    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    let ask_for = |text: &'static str| {
-        let (app, mut h) = (world.app.clone(), review_headers(REVIEW_TOKEN));
-        h.push(("x-user-name", USER_NAME));
-        async move { request(&app, Method::POST, "/api/admin/messages", &h, json!({"message": text}).to_string()).await.0 }
-    };
-    // 第一轮：一条发起测试，一条新建模块
-    assert_eq!(ask_for("第一句").await, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(first)) = node_rx.recv().await else { panic!() };
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, answer(first.ask_id, "好", vec![
-        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0]]})),
-        proposal("create_module", json!({"name": "支付"})),
-    ])).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    let props = chat["messages"][1]["proposals"].as_array().unwrap().clone();
-    let id_of = |kind: &str| props.iter().find(|p| p["kind"] == kind).unwrap()["id"].as_str().unwrap().to_string();
-    // 忽略：不执行，状态是 dismissed，之后再确认不行
-    let dismiss = id_of("create_module");
-    let mut dismiss_headers = WRITE_HEADERS.to_vec();
-    dismiss_headers.push(("x-user-name", USER_NAME));
-    let (status, _, _) = request(&world.app, Method::POST, &format!("/api/admin/proposals/{dismiss}/dismiss"), &dismiss_headers, "{}").await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(admin_post(&world, USER_NAME, format!("/api/admin/proposals/{dismiss}/confirm"), json!({})).await.0, StatusCode::NOT_FOUND);
-    let n: i64 = sqlx::query_scalar("select count(*) from modules where name = '支付'").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(n, 0);
-    // 确认前用例被人拒绝了：提议过期，如实失败，不建任务
-    sqlx::query("update test_cases set review_status = 'rejected' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{}/confirm", id_of("run_tests")), json!({})).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(text(&bytes).contains("过期"), "{}", text(&bytes));
-    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(tasks, 0);
-    let st: String = sqlx::query_scalar("select status from admin_proposals where id = $1::uuid").bind(id_of("run_tests")).fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(st, "failed");
-    // 第二轮：用例恢复批准，但确认时节点已经断线：如实说节点不在线，不建任务
-    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    assert_eq!(ask_for("第二句").await, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(second)) = node_rx.recv().await else { panic!() };
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, answer(second.ask_id, "再来", vec![proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0]]}))])).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    let id = chat["messages"].as_array().unwrap().last().unwrap()["proposals"][0]["id"].as_str().unwrap().to_string();
-    world.state.disconnect_fake_node_for_test(world.node).await;
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{id}/confirm"), json!({})).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(text(&bytes).contains("不在线"), "{}", text(&bytes));
-}
-
-#[tokio::test]
-async fn 管理员_回答失败如实显示_别的节点冒送的回答被忽略() {
-    let world = World::new().await;
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    let mut h = review_headers(REVIEW_TOKEN);
-    h.push(("x-user-name", USER_NAME));
-    assert_eq!(request(&world.app, Method::POST, "/api/admin/messages", &h, json!({"message": "你好"}).to_string()).await.0, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(ask)) = node_rx.recv().await else { panic!() };
-    // 别的节点送来对应这个提问的回答：忽略（提问还在等）
-    let intruder = Uuid::new_v4();
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), intruder, answer(ask.ask_id, "冒充", vec![])).await.unwrap();
-    assert!(admin_chat(&world, USER_NAME).await["pending"]["ask_id"].is_string(), "冒送的回答不能结束这次提问");
-    // 自己的节点回报失败（额度用完等）：原样显示原因，标成错误
-    let failed = protocol::AdminAnswer { ask_id: ask.ask_id, ok: false, reply: String::new(), proposals: vec![], error: "Claude 会员额度用完或被限流".into() };
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, failed).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    let last = chat["messages"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(last["is_error"], true);
-    assert!(last["text"].as_str().unwrap().contains("额度用完"));
-    assert!(chat["pending"].is_null());
-    // 同一个回答再送一次：已经处理过，忽略
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, answer(ask.ask_id, "重复", vec![])).await.unwrap();
-    assert_eq!(admin_chat(&world, USER_NAME).await["messages"].as_array().unwrap().len(), 2);
-    // 别人看不到你的对话
-    crate::test_support::login_as(world.state.pool(), "admin-peek").await;
-    assert_eq!(admin_chat(&world, "admin-peek").await["messages"].as_array().unwrap().len(), 0);
 }
 
 struct World {
@@ -2498,7 +2237,7 @@ async fn 浏览器发起人_要用设了密码并登录着的账号_公开查看
     for (path, body) in [
         (CREATE_ROUTE.to_string(), payload(node, &["TC-04"]).to_string()),
         (format!("/api/scripts/{}/regress", Uuid::new_v4()), json!({ "node_id": node }).to_string()),
-        ("/api/admin/messages".into(), json!({ "message": "你好" }).to_string()),
+        ("/api/groups".into(), json!({ "module_id": Uuid::new_v4() }).to_string()),
     ] {
         // 没带会话、带别人的会话：要登录；没设密码的名字：要用设了密码的账号
         for (headers, expected) in [
@@ -2525,19 +2264,18 @@ async fn 会话注销和过期后都不能再用() {
     let another = login_token(&app, name, &password).await;
     let signed_in = session_headers(name, Some(&token));
     let other_session = session_headers(name, Some(&another));
-    assert_eq!(request(&app, Method::GET, "/api/admin/chat", &signed_in, "").await.0, StatusCode::OK);
+    assert_eq!(request(&app, Method::GET, "/api/decisions", &signed_in, "").await.0, StatusCode::OK);
     for _ in 0..2 {
         assert_eq!(request(&app, Method::POST, "/api/logout", &signed_in, "{}").await.0, StatusCode::NO_CONTENT);
     }
-    let (status, _, body) = request(&app, Method::GET, "/api/admin/chat", &signed_in, "").await;
+    let (status, _, body) = request(&app, Method::GET, "/api/decisions", &signed_in, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
-    assert_eq!(request(&app, Method::GET, "/api/admin/chat", &other_session, "").await.0, StatusCode::OK);
+    assert_eq!(request(&app, Method::GET, "/api/decisions", &other_session, "").await.0, StatusCode::OK);
 
     sqlx::query("update user_sessions set expires_at = now() - interval '1 second' where token_hash = $1")
         .bind(crate::secret_hash(&another)).execute(state.pool()).await.unwrap();
-    let dismiss = format!("/api/admin/proposals/{}/dismiss", Uuid::new_v4());
-    let (status, _, body) = request(&app, Method::POST, &dismiss, &other_session, "{}").await;
+    let (status, _, body) = request(&app, Method::GET, "/api/decisions", &other_session, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
 }
@@ -2570,7 +2308,7 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     let all = json_body(&bytes);
     assert_eq!(all["total"], 10);
     let codes: Vec<_> = all["rows"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap().to_string()).collect();
-    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster", "feishu", "roles", "openai"]);
+    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster", "roles", "openai", "projects"], "默认每页 10 条，正好一页");
     assert_eq!(all["rows"][0]["item_count"], 5);
     // 用户类型只建类型、不预置任何选项：全由管理员在配置里添加；用户来源预置自然用户、投流用户
     assert_eq!(all["rows"][3]["item_count"], 0);
@@ -2791,6 +2529,20 @@ async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证
     assert!(rows.as_array().unwrap().iter().any(|r| r["username"] == json!("guild-1@x.invalid") && r["source"] == json!("natural")), "新增时可以直接选类型");
     assert!(!text(&bytes).contains("pw-new-1"));
     let new_id = rows.as_array().unwrap().iter().find(|r| r["username"] == json!("guild-1@x.invalid")).unwrap()["id"].as_str().unwrap().to_string();
+
+    // 新建项目：只有管理员；重名 409；账号可以放进指定项目的账号池，项目不存在 404
+    assert_eq!(post("/api/projects".into(), json!({"name": "需求29"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin("/api/projects".into(), json!({"name": "a/b"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin("/api/projects".into(), json!({"name": " 需求29 "})).await.0, StatusCode::CREATED);
+    assert_eq!(admin("/api/projects".into(), json!({"name": "需求29"})).await.0, StatusCode::CONFLICT);
+    let names: Vec<String> = json_body(&request(&app, Method::GET, "/api/projects", &[], "").await.2).as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    assert!(names.iter().any(|n| n == "需求29"), "新项目出现在项目列表里：{names:?}");
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "p29@x.invalid", "password": "pw-29", "project": "没有的项目"})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "p29@x.invalid", "password": "pw-29", "project": "需求29"})).await.0, StatusCode::CREATED);
+    let rows = json_body(&request(&app, Method::GET, "/api/account-pool", &[], "").await.2);
+    assert_eq!(rows.as_array().unwrap().iter().find(|r| r["username"] == json!("p29@x.invalid")).unwrap()["project"], json!("需求29"));
+    let p29 = rows.as_array().unwrap().iter().find(|r| r["username"] == json!("p29@x.invalid")).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(admin(format!("/api/account-pool/{p29}/delete"), json!({})).await.0, StatusCode::NO_CONTENT);
     assert_eq!(post(format!("/api/account-pool/{new_id}/password"), json!({"password": "pw-2"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
     assert_eq!(admin(format!("/api/account-pool/{new_id}/password"), json!({"password": " "})).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(admin(format!("/api/account-pool/{new_id}/password"), json!({"password": "pw-2"})).await.0, StatusCode::NO_CONTENT);
@@ -3327,55 +3079,14 @@ async fn openai角色_只有管理员能改_到上限不调用_按人记账_任�
     assert_eq!(admin(check, json!({})).await.0, StatusCode::NOT_FOUND);
 }
 
-/// 迁移 0038 末尾「老对话迁进群表」那一段：库已经跑完全部迁移（群表是空的），
-/// 这里塞进老数据，再把那一段 SQL 单独执行一遍，看迁得对不对。
-#[tokio::test]
-async fn 老模块对话迁进群表_id不变_多人合并() {
-    let state = test_state(config()).await;
-    let pool = state.pool();
-    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('mig') returning id").fetch_one(pool).await.unwrap();
-    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1, '语聊房') returning id").bind(project).fetch_one(pool).await.unwrap();
-    let a: Uuid = crate::test_support::login_as(pool, "甲").await;
-    let b: Uuid = crate::test_support::login_as(pool, "乙").await;
-    let node = Uuid::new_v4();
-    sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1,'{}',true,$2)").bind(node).bind(a).execute(pool).await.unwrap();
-
-    // 模块里：甲先说、管理员答（带一条提议）、乙再说；项目级：只有乙
-    let m1: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1,'user','甲的问题',$2) returning id").bind(a).bind(module).fetch_one(pool).await.unwrap();
-    let m2: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1,'admin','管理员回答',$2) returning id").bind(a).bind(module).fetch_one(pool).await.unwrap();
-    let m3: Uuid = sqlx::query_scalar("insert into admin_messages (user_id, author, text, module_id) values ($1,'user','乙插话',$2) returning id").bind(b).bind(module).fetch_one(pool).await.unwrap();
-    let p1: Uuid = sqlx::query_scalar("insert into admin_proposals (message_id, user_id, node_id, kind, args, status) values ($1,$2,$3,'run_tests','{}','confirmed') returning id").bind(m2).bind(a).bind(node).fetch_one(pool).await.unwrap();
-    sqlx::query("insert into admin_messages (user_id, author, text) values ($1,'user','项目级的话')").bind(b).execute(pool).await.unwrap();
-
-    let sql = include_str!("../../../migrations/0038_groups.sql");
-    let tail = sql.split("-- ========== 老模块对话迁进群表 ==========").nth(1).expect("找不到迁移段");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(tail.to_string())).execute(pool).await.unwrap();
-
-    // 两个群：模块群 + 项目群；建群人 = 最早发言的人
-    let groups: i64 = sqlx::query_scalar("select count(*) from groups").fetch_one(pool).await.unwrap();
-    assert_eq!(groups, 2);
-    let (gid, creator): (Uuid, Uuid) = sqlx::query_as("select id, creator_user_id from groups where module_id = $1").bind(module).fetch_one(pool).await.unwrap();
-    assert_eq!(creator, a);
-    // 模块群：3 条消息 id 原样沿用，按时间排；作者类型对；两个人类成员 + 一个 AI
-    let rows: Vec<(Uuid, String)> = sqlx::query_as("select id, author_kind from group_messages where group_id = $1 order by created_at").bind(gid).fetch_all(pool).await.unwrap();
-    assert_eq!(rows, vec![(m1, "human".into()), (m2, "ai".into()), (m3, "human".into())]);
-    let humans: i64 = sqlx::query_scalar("select count(*) from group_members where group_id = $1 and kind = 'human'").bind(gid).fetch_one(pool).await.unwrap();
-    assert_eq!(humans, 2);
-    // 提议迁成动作：id、状态、节点都在；已确认的记下是谁确认的
-    let (status, node_id, by): (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as("select status, node_id, decided_by from group_actions where id = $1").bind(p1).fetch_one(pool).await.unwrap();
-    assert_eq!((status.as_str(), node_id, by), ("confirmed", Some(node), Some(a)));
-    // 项目群只有一条
-    let pm: i64 = sqlx::query_scalar("select count(*) from group_messages gm join groups g on g.id = gm.group_id where g.module_id is null").fetch_one(pool).await.unwrap();
-    assert_eq!(pm, 1);
-}
-
 #[tokio::test]
 async fn 群成员必须是人或ai_且不能同时绑两种角色() {
     let state = test_state(config()).await;
     let pool = state.pool();
     let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('chk') returning id").fetch_one(pool).await.unwrap();
     let user: Uuid = crate::test_support::login_as(pool, "丙").await;
-    let group: Uuid = sqlx::query_scalar("insert into groups (project_id, creator_user_id) values ($1,$2) returning id").bind(project).bind(user).fetch_one(pool).await.unwrap();
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1, 'm') returning id").bind(project).fetch_one(pool).await.unwrap();
+    let group: Uuid = sqlx::query_scalar("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3) returning id").bind(project).bind(module).bind(user).fetch_one(pool).await.unwrap();
     // 人没有 user_id → 拒绝
     assert!(sqlx::query("insert into group_members (group_id, kind, name, post) values ($1,'human','x','chair')").bind(group).execute(pool).await.is_err());
     // AI 绑了节点角色，再绑服务端角色 → 拒绝
@@ -3383,9 +3094,8 @@ async fn 群成员必须是人或ai_且不能同时绑两种角色() {
     assert!(sqlx::query("insert into group_members (group_id, kind, name, post, node_role_id, server_role_id) values ($1,'ai','x','lead','r1',$2)").bind(group).bind(role).execute(pool).await.is_err());
     // 只绑一种 → 通过
     sqlx::query("insert into group_members (group_id, kind, name, post, server_role_id) values ($1,'ai','组长','lead',$2)").bind(group).bind(role).execute(pool).await.unwrap();
-    // 同一模块不能有两个群
-    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1,'m') returning id").bind(project).fetch_one(pool).await.unwrap();
-    sqlx::query("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3)").bind(project).bind(module).bind(user).execute(pool).await.unwrap();
+    // 同一模块不能有两个群；不能建没有模块的群
+    assert!(sqlx::query("insert into groups (project_id, creator_user_id) values ($1,$2)").bind(project).bind(user).execute(pool).await.is_err());
     assert!(sqlx::query("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3)").bind(project).bind(module).bind(user).execute(pool).await.is_err());
 }
 
@@ -3421,7 +3131,8 @@ async fn 模块群接口_只有建群人能操作_消息带密钥不保存_查�
     let (status, _, bytes) = request(&app, Method::GET, &format!("/api/groups/{id}"), &[], "").await;
     assert_eq!(status, StatusCode::OK);
     let view = json_body(&bytes);
-    assert_eq!(view["members"].as_array().unwrap().len(), 5);
+    // 主席 + 组长、两个测试员、评审员 + 三个需求分析员
+    assert_eq!(view["members"].as_array().unwrap().len(), 8);
 
     let say = format!("/api/groups/{id}/messages");
     let control = format!("/api/groups/{id}/control");
@@ -3439,126 +3150,65 @@ async fn 模块群接口_只有建群人能操作_消息带密钥不保存_查�
 }
 
 #[tokio::test]
-async fn 飞书机器人_只有管理员能配_只写进本机文件_任何响应都不带地址和密钥() {
-    use std::os::unix::fs::PermissionsExt;
+async fn 群里的提议_只有建群人能确认或忽略_确认后执行并在群里留话_不能重复确认() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
-    let file = temp.root.join("feishu/feishu.json");
-    state.set_feishu_file(file.clone());
     let app = temp.app(state.clone());
+    let pool = state.pool();
     let password = Uuid::new_v4().to_string();
-    for name in ["root", "other"] {
+    for name in ["owner", "other"] {
         register(&state, name, &password).await;
     }
-    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
-    let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
-
-    // 本机假飞书：路径末段是 bad 时拒收
-    let fake = Router::new().route(
-        "/{robot}",
-        axum::routing::post(|axum::extract::Path(robot): axum::extract::Path<String>| async move {
-            let code = if robot == "bad" { 19021 } else { 0 };
-            axum::Json(json!({ "code": code, "msg": if code == 0 { "success" } else { "sign match fail" } }))
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
-    let secret = format!("SEC{}", Uuid::new_v4().simple());
-
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let call = |method: Method, path: &'static str, body: Value, name: &'static str, token: String| {
-        let (app, seen) = (app.clone(), seen.clone());
+    let (owner, other) = (login_token(&app, "owner", &password).await, login_token(&app, "other", &password).await);
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('g') returning id").fetch_one(pool).await.unwrap();
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1, '充值') returning id").bind(project).fetch_one(pool).await.unwrap();
+    let post = |path: String, name: &'static str, token: String| {
+        let app = app.clone();
         async move {
             let mut headers = WRITE_HEADERS.to_vec();
             headers.push(("x-user-name", name));
             headers.push(("x-user-token", token.as_str()));
-            let sent = if method == Method::GET { String::new() } else { body.to_string() };
-            let (status, _, bytes) = request(&app, method, path, &headers, sent).await;
-            let body = text(&bytes).to_string();
-            seen.lock().unwrap().push_str(&body);
-            (status, body)
+            let (status, _, bytes) = request(&app, Method::POST, &path, &headers, "{}".to_string()).await;
+            (status, text(&bytes).to_string())
         }
     };
-    let admin = |path: &'static str, body: Value| call(Method::POST, path, body, "root", admin_token.clone());
-    let status = || call(Method::GET, "/api/feishu", Value::Null, "root", admin_token.clone());
-    let robot = |path: &str| json!({ "webhook": format!("{url}/{path}"), "secret": secret });
+    let (status, body) = {
+        let mut headers = WRITE_HEADERS.to_vec();
+        headers.push(("x-user-name", "owner"));
+        headers.push(("x-user-token", owner.as_str()));
+        let (status, _, bytes) = request(&app, Method::POST, "/api/groups", &headers, json!({"module_id": module}).to_string()).await;
+        (status, text(&bytes).to_string())
+    };
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group: Uuid = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let message: Uuid = sqlx::query_scalar("insert into group_messages (group_id, author_kind, text) values ($1,'system','提议') returning id").bind(group).fetch_one(pool).await.unwrap();
+    let propose = |kind: &'static str, args: Value| async move {
+        sqlx::query_scalar::<_, Uuid>("insert into group_actions (group_id, message_id, kind, args) values ($1,$2,$3,$4) returning id").bind(group).bind(message).bind(kind).bind(args).fetch_one(pool).await.unwrap()
+    };
+    let create = propose("generate_cases", json!({"module": "充值"})).await;
+    let confirm = format!("/api/groups/{group}/actions/{create}/confirm");
+    assert_eq!(post(confirm.clone(), "other", other.clone()).await.0, StatusCode::FORBIDDEN);
+    let (status, body) = post(confirm.clone(), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("open_generate"), "{body}");
+    let note: bool = sqlx::query_scalar("select exists(select 1 from group_messages where group_id = $1 and author_kind = 'system' and text like '主席确认了提议「给模块「充值」生成用例」：%')").bind(group).fetch_one(pool).await.unwrap();
+    assert!(note);
+    assert_eq!(post(confirm, "owner", owner.clone()).await.0, StatusCode::NOT_FOUND, "不能重复确认");
 
-    let (code, _) = call(Method::POST, "/api/feishu/robots/default", robot("default"), "other", other_token.clone()).await;
-    assert_eq!(code, StatusCode::FORBIDDEN);
-    assert!(!file.exists());
-    // 参数配置里的内置入口：不能改、不能删、不能加配置项
-    for (path, body) in [
-        ("/api/configs/openai/delete", json!({})),
-        ("/api/configs/roles/delete", json!({})),
-        ("/api/configs/roles/items", json!({ "name": "x", "code": "default", "value": "x" })),
-        ("/api/configs/feishu/delete", json!({})),
-        ("/api/configs/feishu/update", json!({ "name": "x", "remark": "", "status": "disabled" })),
-        ("/api/configs/feishu/items", json!({ "name": "x", "code": "default", "value": "x" })),
-    ] {
-        assert_eq!(call(Method::POST, path, body, "root", admin_token.clone()).await.0, StatusCode::CONFLICT, "{path}");
-    }
-    let (_, body) = call(Method::GET, "/api/feishu", Value::Null, "other", other_token.clone()).await;
-    assert!(body.contains(r#""can_write":false"#) && body.contains(r#""configured":false"#), "{body}");
+    // 过期的提议：确认时如实失败
+    let stale = propose("run_tests", json!({"module": "充值", "case_codes": ["GEN-zzzzzz-01"]})).await;
+    let (status, body) = post(format!("/api/groups/{group}/actions/{stale}/confirm"), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("提议已经过期"), "{body}");
+    let st: String = sqlx::query_scalar("select status from group_actions where id = $1").bind(stale).fetch_one(pool).await.unwrap();
+    assert_eq!(st, "failed");
 
-    assert_eq!(admin("/api/feishu/robots/lead", robot("lead")).await.0, StatusCode::CONFLICT, "要先配默认机器人");
-    assert_eq!(admin("/api/feishu/mirror", json!({ "mirror_all": true })).await.0, StatusCode::CONFLICT);
-    assert_eq!(admin("/api/feishu/robots/boss", robot("boss")).await.0, StatusCode::BAD_REQUEST);
-    let (code, why) = admin("/api/feishu/robots/default", json!({ "webhook": "https://evil.example/hook?access_token=abc", "secret": secret })).await;
-    assert!(code == StatusCode::BAD_REQUEST && !why.contains("abc") && !why.contains(&secret), "{why}");
-    assert_eq!(admin("/api/feishu/robots/default", json!({ "webhook": format!("{url}/default"), "secret": " " })).await.0, StatusCode::BAD_REQUEST);
-
-    assert_eq!(admin("/api/feishu/robots/default", robot("default")).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(admin("/api/feishu/robots/lead", robot("bad")).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(admin("/api/feishu/mirror", json!({ "mirror_all": true })).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-    assert!(std::fs::read_to_string(&file).unwrap().contains(&secret));
-    assert!(crate::feishu::load(&file).unwrap().is_some());
-    assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "不留临时文件");
-    let (_, body) = status().await;
-    assert!(body.contains(r#""robots":["default","lead"]"#) && body.contains(r#""mirror_all":true"#) && body.contains(r#""can_write":true"#), "{body}");
-
-    let (_, body) = call(Method::GET, "/api/configs?code=feishu", Value::Null, "root", admin_token.clone()).await;
-    assert!(body.contains(r#""item_count":2"#), "{body}");
-
-    let (code, body) = admin("/api/feishu/robots/default/test", json!({})).await;
-    assert!(code == StatusCode::OK && body.contains(r#""ok":true"#), "{body}");
-    let (code, body) = admin("/api/feishu/robots/lead/test", json!({})).await;
-    assert!(code == StatusCode::OK && body.contains(r#""ok":false"#) && body.contains("sign match fail"), "{body}");
-    assert_eq!(admin("/api/feishu/robots/reviewer/test", json!({})).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(call(Method::POST, "/api/feishu/robots/default/test", json!({}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
-
-    assert_eq!(admin("/api/feishu/robots/default/delete", json!({})).await.0, StatusCode::CONFLICT);
-    assert!(std::fs::read_to_string(&file).unwrap().contains("/default"), "拒绝时不能改文件");
-    assert_eq!(admin("/api/feishu/robots/lead/delete", json!({})).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(admin("/api/feishu/robots/default/delete", json!({})).await.0, StatusCode::NO_CONTENT);
-    assert!(!file.exists());
-
-    // 按模块单独配：公用默认要先有；模块要存在；总监不能按模块配
-    let module: Uuid = sqlx::query_scalar("with p as (insert into projects (name) values ('飞书项目') returning id) insert into modules (project_id, name) select id, '语聊房' from p returning id").fetch_one(state.pool()).await.unwrap();
-    let scoped = |key: &str, tail: &str, id: Uuid| -> &'static str { Box::leak(format!("/api/feishu/robots/{key}{tail}?module={id}").into_boxed_str()) };
-    assert_eq!(admin(scoped("lead", "", module), robot("m-lead")).await.0, StatusCode::CONFLICT);
-    assert_eq!(admin("/api/feishu/robots/default", robot("default")).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(admin(scoped("lead", "", Uuid::new_v4()), robot("m-lead")).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(admin(scoped("director", "", module), robot("m-dir")).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(admin(scoped("lead", "", module), robot("m-lead")).await.0, StatusCode::NO_CONTENT);
-    let (_, body) = status().await;
-    assert!(body.contains(&format!(r#""module_robots":{{"{module}":["lead"]}}"#)) && body.contains(r#""robots":["default"]"#) && body.contains("语聊房"), "{body}");
-    let (code, body) = admin(scoped("lead", "/test", module), json!({})).await;
-    assert!(code == StatusCode::OK && body.contains(r#""ok":true"#), "{body}");
-    assert_eq!(admin("/api/feishu/robots/lead/test", json!({})).await.0, StatusCode::NOT_FOUND, "模块的机器人不算公用的");
-    assert_eq!(admin("/api/feishu/robots/default/delete", json!({})).await.0, StatusCode::CONFLICT, "模块还配着，公用默认不能删");
-    assert_eq!(admin(scoped("lead", "/delete", module), json!({})).await.0, StatusCode::NO_CONTENT);
-    assert!(!std::fs::read_to_string(&file).unwrap().contains("modules"));
-    assert_eq!(admin("/api/feishu/robots/default/delete", json!({})).await.0, StatusCode::NO_CONTENT);
-    assert!(!file.exists());
-
-    // 手写坏了的文件不覆盖
-    std::fs::write(&file, "{坏的").unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(admin("/api/feishu/robots/default", robot("default")).await.0, StatusCode::CONFLICT);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{坏的");
-
-    let all = seen.lock().unwrap().clone();
-    assert!(!all.contains(&secret) && !all.contains(&url), "{all}");
+    let generate = propose("generate_cases", json!({"module": "充值"})).await;
+    let dismiss = format!("/api/groups/{group}/actions/{generate}/dismiss");
+    assert_eq!(post(dismiss.clone(), "other", other).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(dismiss.clone(), "owner", owner.clone()).await.0, StatusCode::NO_CONTENT);
+    let st: String = sqlx::query_scalar("select status from group_actions where id = $1").bind(generate).fetch_one(pool).await.unwrap();
+    assert_eq!(st, "dismissed");
+    assert_eq!(post(dismiss, "owner", owner).await.0, StatusCode::NOT_FOUND);
 }
+

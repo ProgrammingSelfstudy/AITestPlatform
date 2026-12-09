@@ -421,6 +421,12 @@ impl DeviceServer {
         } else {
             let listing = observe::render_listing(&els, screen_w);
             let shot = st.trace.save_shot(next, "observe", &observe::to_png(&annotated)).map_err(io_err)?;
+            // 每次观察的完整元素列表（含没有文字的按钮和坐标）也落一份，整理界面元素表、排查脚本时用；
+            // 放在单独的 pages/ 目录，不混进截图证据。写失败不影响执行
+            let pages = st.trace.dir().join("pages");
+            if std::fs::create_dir_all(&pages).is_ok() {
+                let _ = std::fs::write(pages.join(format!("{next:02}_observe.txt")), st.trace.redact(&listing));
+            }
             let head = format!("步骤 {}/{}。元素数 {}。截图: {shot}\n{}", st.guard.steps(), st.guard.max_steps(), els.len(), st.trace.redact(&listing));
             st.last_elements = els;
             head
@@ -550,7 +556,7 @@ impl DeviceServer {
         text(me.compose(format!("已拖动 ({}, {}) → ({}, {})", a.x1, a.y1, a.x2, a.y2), &after, true))
     }
 
-    #[tool(description = "往输入框输入文字（Android 默认支持不含 % 的 ASCII 可见字符）。可选 element_id 先点击聚焦输入框再输入，默认先清空原内容并自动收起键盘。账号凭证直接传占位符 {{account.username}} / {{account.password}}，由工具层在运行时注入。")]
+    #[tool(description = "往输入框输入文字（Android 默认支持不含 % 的 ASCII 可见字符；iOS 模拟器中英文都行）。可选 element_id 先点击聚焦输入框再输入，默认先清空原内容并自动收起键盘。账号凭证直接传占位符 {{account.username}} / {{account.password}}，由工具层在运行时注入。")]
     pub async fn input_text(&self, Parameters(a): Parameters<InputTextArgs>) -> ToolResult {
         let me = &self.0;
         let mut st = me.st.lock().await;
@@ -621,7 +627,7 @@ impl DeviceServer {
         text(me.compose(format!("已输入「{safe_display}」"), &after, false))
     }
 
-    #[tool(description = "按返回键。")]
+    #[tool(description = "返回上一页（Android 按返回键；iOS 从屏幕左边缘往右滑）。")]
     pub async fn back(&self) -> ToolResult {
         let me = &self.0;
         let mut st = me.st.lock().await;
@@ -783,7 +789,7 @@ impl DeviceServer {
         match start {
             Ok(act) => me.dev.launch_app(&pkg, &act).await.map_err(|e| st.device_err(e))?,
             Err(url) => {
-                me.dev.shell(&device::open_url_command(&pkg, &url)).await.map_err(|e| st.device_err(e))?;
+                me.dev.open_url(&pkg, &url).await.map_err(|e| st.device_err(e))?;
             }
         }
         let name = if stop_first { "restart_app" } else { "launch_app" };

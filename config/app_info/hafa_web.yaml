@@ -1,0 +1,44 @@
+# Hafa 网页版（iOS 模拟器 Safari）的应用知识，给 `node gen-script <run> --app-info config/app_info/hafa_web.yaml` 用。
+# 只放 ui_map：生成脚本时补充轨迹里看不出来的页面知识（没有文字的按钮怎么定位、流程有哪些分支）。
+# 来源：2026-12-09 run 41e2ee5d（开播，通过）每步观察落下的 pages/NN_observe.txt，iPhone 16 Pro 模拟器（屏宽 1206）。
+# 坐标只作参考；偏移都按屏宽比例写，给 ui.tap_near 用。界面改版后要重新核对。
+
+ui_map:
+  通用:
+    平台: iOS Safari 网页，控件文字来自无障碍标签；没有文字的按钮在控件树里只叫「Button」，不能按文字点
+    网页弹窗: 控件树里显示为「网页对话框」，弹窗正文常常读不到，只能读到按钮文字
+    添加到主屏幕横幅: 「Add Hafa to your home screen」，按钮 Add to Home Screen / Later；可能出现，点 Later 关掉
+    每日签到弹窗: 登录后可能出现，关闭按钮标签「Close sign-in」
+  首页:
+    顶部标签: Mine / Recommend（两个都是可点的标签页；默认在 Recommend）
+    顶部右侧: 'Recommend 页上有 Search 和一个没有文字的「Button」（开播入口「+」）；Mine 页上没有 Search'
+    开播入口「+」: '没有文字。先点顶部「Recommend」确保在推荐页，再用 ui.tap_near("Search", 0.06, 0) 点 Search 右边的按钮；实测 Search 中心 (1041,208)，「+」中心 (1113,207)'
+    底部导航: 「Party Party」「Fun Fun」「Message Message」「Mine Mine」（标签文字重复两次是正常的）
+    中部: Game 横幅 / Room 榜单 / Charm 榜单 / 房间卡片（Chat 100 0 <房间名>）
+    Mine 标签页内容: Same Agency / Following / Managed，空态「No followed hosts are live Go to recommendations ›」
+  开播入口的两条分支:
+    说明: 点「+」后看账号有没有自己的房间，出现的页面不一样，脚本两种都要处理（用 ui.wait_any 等任意一个出现）
+    已有房间: 弹出网页弹窗，按钮「Later」/「Enter Room」；点「Enter Room」直接进入自己的房间，不经过开房页
+    没有房间: 进入开房页，页面标题「Voice Party」
+  开房页（Voice Party）:
+    字段: 封面 Change / Room Name（提示「Please Enter Room Name」，计数 0/50，可能已预填）/ Notice Content（计数 0/100）
+    房间标签区: 语聊房，选项如「Pagination Test 0930 C」
+    提交按钮: Start Party
+  麦克风权限:
+    Safari 系统弹窗: '「“hafatestweb.xiudan.net”想访问你的麦克风」，按钮「取消」/「允许」；进房后出现，点「允许」'
+    App 内引导弹窗: 可能出现「Microphone Permission Required」，按钮 Cancel / Enable
+  房间:
+    顶部一排: '房间名+房号「<房间名> ID:<数字>」（如「virgin ID:1078075」，可点）/「Music」/ 两个没有文字的「Button」'
+    房间号: 用 ui.read(r"ID:(\d+)") 读，不要按房间名的全文去找（每个账号房间名不同）
+    关房菜单按钮: '顶部最右边那个没有文字的「Button」。用 ui.tap_near("Music", 0.316, 0)；实测 Music 中心 (718,220)，菜单按钮中心 (1099,220)。不要用房间标题做锚点：标题文字随账号变化，ui.find("ID:") 精确匹配找不到'
+    麦位: 房主默认在主麦位，麦位下显示房主昵称；「View charm contributions <昵称> 0」
+    聊天区: '进房欢迎语「@<昵称> Welcome to the room, my friend.」，公告「Announcement: Welcome! ...」'
+    底部栏: Chat / 一排没有文字的 Button（表情、More、麦克风、消息）/ Game / 礼物 Button
+    其他: Rewards $0.00、Treasure Chest、按正式配置抽奖概率（活动入口，和开播无关）
+  房间菜单（点关房菜单按钮后）:
+    容器: RoomMoreMenu
+    按钮: Minimize（最小化，房间不关）/ Close（关房）
+  关房确认弹窗:
+    正文: There are no admins online. After you leave, the room will close and all users will be removed.（标题「Confirm closing the room?」在控件树里可能读不到）
+    按钮: Cancel / Confirm
+    确认后: '回到首页，底部导航「Party Party」「Mine Mine」在，没有房间小窗残留。落在哪个顶部标签页（Recommend / Mine）取决于进房前在哪个，不固定，不要断言具体标签页'

@@ -6,6 +6,7 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
+protocol = { version = "0.1.0", path = "../protocol" }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 base64 = "0.23.1"

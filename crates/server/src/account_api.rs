@@ -65,6 +65,9 @@ pub(crate) struct NewAccountInput {
     #[serde(default)]
     identities: Vec<String>,
     source: Option<String>,
+    /// 放进哪个项目的账号池；不写用第一个项目（以前的行为）
+    #[serde(default)]
+    project: Option<String>,
 }
 
 /// 新增账号（管理员）：用户名不能重复，已有同名账号直接拒绝（409），不会覆盖原账号的密码和身份。
@@ -78,11 +81,12 @@ pub(crate) async fn api_create_account(State(state): State<ApiState>, headers: H
     }
     let identities = clean_identities(&state, &input.identities).await?;
     let source = clean_source(&state, input.source.as_deref()).await?;
-    let project_id: Uuid = sqlx::query_scalar("select id from projects order by created_at, id limit 1")
+    let project_id: Uuid = sqlx::query_scalar("select id from projects where $1::text is null or name = $1 order by created_at, id limit 1")
+        .bind(input.project.as_deref().map(str::trim).filter(|p| !p.is_empty()))
         .fetch_optional(state.app.pool())
         .await
         .map_err(|e| internal("查询项目失败", e))?
-        .ok_or((StatusCode::CONFLICT, "还没有项目，不能新增账号".to_string()))?;
+        .ok_or((StatusCode::NOT_FOUND, "没有这个项目，不能新增账号".to_string()))?;
     let env = state.app.0.accounts.as_ref().map(|pool| pool.settings.env.clone()).unwrap_or_else(|| "debug".into());
     // 先占位再写：同名并发提交时只有一个能成功，不会互相覆盖
     let id = Uuid::new_v4();

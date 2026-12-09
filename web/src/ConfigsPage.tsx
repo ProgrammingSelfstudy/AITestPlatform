@@ -10,7 +10,7 @@ import { useUnsavedWarning } from "./unsavedWarning";
 export const NEED_ADMIN_HINT = "只有管理员能改：点右上角登录管理员账号";
 
 /** 内置入口：点进单独的设置页，不能改删 */
-const BUILTIN = ["feishu", "roles", "openai"];
+const BUILTIN = ["roles", "openai", "projects"];
 
 export function StatusTag({ status }: { status: ConfigStatus }) {
   return status === "normal" ? <Tag color="success">正常</Tag> : <Tag>停用</Tag>;

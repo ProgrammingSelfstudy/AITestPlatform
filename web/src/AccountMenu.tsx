@@ -16,7 +16,7 @@ const read = () => {
 };
 
 /**
- * 右上角的账号：登录一次记 1 年，各页面的「我是谁」自动用它。
+ * 右上角的账号：登录一次记 1 年，各页面都以它的身份操作（页面上没有手填名字的地方）。
  * 登录过的账号之间可以直接切换，不用再输密码。
  */
 export default function AccountMenu({ onChange }: { onChange: () => void }) {

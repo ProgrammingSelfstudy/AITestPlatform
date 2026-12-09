@@ -1,3 +1,4 @@
+import { rememberUserName } from "../src/identity";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -48,7 +49,7 @@ test("创建任务：必填项缺哪项提示哪项，缺项时不发请求", as
   const user = userEvent.setup();
   render(<GenerateDialog onClose={() => {}} />);
   await user.click(await screen.findByRole("button", { name: /提交生成任务/ }));
-  for (const message of [/请填写或上传需求文档/, /请至少上传 1 张 UI 区域截图/, /请填「我是谁」/]) {
+  for (const message of [/请填写或上传需求文档/, /请至少上传 1 张 UI 区域截图/, /请先在右上角登录/]) {
     expect((await screen.findAllByText(message)).length, String(message)).toBeGreaterThan(0);
   }
   expect(posts()).toHaveLength(0);
@@ -82,10 +83,10 @@ test("部分完成：模块详情显示原因和「继续生成」，点了带�
   rememberReviewToken("口令");
   serve(mod({ case_count: 3, latest_request: { id: "req-1", status: "partial", detail: "已生成 3/8 条，剩下的没有生成：codex exec 超时（总时限 1800 秒）", requested_at: "2026-11-23T00:00:00Z", done: 3, total: 8 } }), [kase("GEN-1", "draft")]);
   const user = userEvent.setup();
+  rememberUserName("小明");
   render(<ModuleDetailPage id={MOD} />);
   expect(await screen.findByText("生成未完成 3/8")).toBeInTheDocument();
   expect(screen.getByText(/剩下的没有生成：codex exec 超时/)).toBeInTheDocument();
-  await user.type(await screen.findByPlaceholderText(/你的名字/), "小明");
   await user.click(screen.getByRole("button", { name: /继续生成/ }));
   await waitFor(() => expect(posts().some(([url]) => String(url) === "/api/casegen-requests/req-1/resume")).toBe(true));
   expect(await screen.findByText(/只生成还没生成的用例/)).toBeInTheDocument();
@@ -109,9 +110,9 @@ test("复核：批准评审员有疑问的用例必须写备注，没写不发�
   rememberReviewToken("synthetic-review-token-012345");
   serve(mod(), [kase("GEN-2", "needs_human", "文档没写昵称长度")]);
   const user = userEvent.setup();
+  rememberUserName("小明");
   render(<ModuleDetailPage id={MOD} />);
   await screen.findAllByText("标题-GEN-2");
-  await user.type(screen.getByLabelText("我是谁"), "小明");
   await user.click((await screen.findAllByRole("button", { name: /填备注并批准/ }))[0]);
   await user.click(await screen.findByRole("button", { name: /确\s*认\s*批\s*准/ }));
   expect((await screen.findAllByText(/必须填写备注/)).length).toBeGreaterThan(0);

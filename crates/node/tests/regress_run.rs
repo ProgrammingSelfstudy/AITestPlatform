@@ -180,7 +180,7 @@ async fn 已获准的版本通过_记录一次通过_脚本状态不变() {
     let w = world().await;
     let python = fake_python(&w);
     let id = approved(&w, "PASS").await;
-    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04").await.unwrap();
+    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04", "android_app").await.unwrap();
     assert!(outcome.passed && outcome.version == 1, "{outcome:?}");
     let rows = regressions(&w).await;
     assert_eq!(rows.len(), 1);
@@ -195,7 +195,7 @@ async fn 回归失败是结论_如实记录原始输出_脚本仍是已获准() 
     let w = world().await;
     let python = fake_python(&w);
     let id = approved(&w, "FAIL").await;
-    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04").await.unwrap();
+    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04", "android_app").await.unwrap();
     assert!(!outcome.passed);
     assert!(outcome.detail.contains("退出码 1") && outcome.detail.contains("目标歌曲没找到"), "{}", outcome.detail);
     let rows = regressions(&w).await;
@@ -209,7 +209,7 @@ async fn 环境问题和超时不记录_只报错() {
     let w = world().await;
     let python = fake_python(&w);
     approved(&w, "ENVFAIL").await;
-    let error = message(regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04").await.unwrap_err());
+    let error = message(regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04", "android_app").await.unwrap_err());
     assert!(error.contains("环境问题") && error.contains("手机没连上"), "{error}");
     assert!(regressions(&w).await.is_empty(), "手机掉线不是脚本的结论，不能记成失败");
 
@@ -217,7 +217,7 @@ async fn 环境问题和超时不记录_只报错() {
     let python = fake_python(&w);
     approved(&w, "SLEEP").await;
     let started = std::time::Instant::now();
-    let error = message(regress(&config(&w, &python, Duration::from_secs(1)), "p", "TC-04").await.unwrap_err());
+    let error = message(regress(&config(&w, &python, Duration::from_secs(1)), "p", "TC-04", "android_app").await.unwrap_err());
     assert!(error.contains("超过 1 秒"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(regressions(&w).await.is_empty());
@@ -230,11 +230,11 @@ async fn 没有获准版本不能回归_不占手机() {
     let python = fake_python(&w);
     let id = candidate(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
-    let error = message(regress(&cfg, "p", "TC-04").await.unwrap_err());
+    let error = message(regress(&cfg, "p", "TC-04", "android_app").await.unwrap_err());
     assert!(error.contains("没有已获准的脚本"), "{error}");
     transition(w.st.pool(), id, ScriptStatus::SelfCheckPassed, None).await.unwrap();
-    assert!(message(regress(&cfg, "p", "TC-04").await.unwrap_err()).contains("没有已获准的脚本"), "自检通过但没获准也不行");
-    assert!(message(regress(&cfg, "p", "TC-99").await.unwrap_err()).contains("没有已获准的脚本"));
+    assert!(message(regress(&cfg, "p", "TC-04", "android_app").await.unwrap_err()).contains("没有已获准的脚本"), "自检通过但没获准也不行");
+    assert!(message(regress(&cfg, "p", "TC-99", "android_app").await.unwrap_err()).contains("没有已获准的脚本"));
     assert!(!python_started(&python), "没有获准版本时不能启动 python");
     assert!(regressions(&w).await.is_empty());
 }
@@ -247,9 +247,9 @@ async fn 下线后不能回归_换成新获准版本后用新版本() {
     let old = approved(&w, "FAIL").await;
     transition(w.st.pool(), old, ScriptStatus::Retired, Some("换新版")).await.unwrap();
     let cfg = config(&w, &python, Duration::from_secs(20));
-    assert!(message(regress(&cfg, "p", "TC-04").await.unwrap_err()).contains("没有已获准的脚本"));
+    assert!(message(regress(&cfg, "p", "TC-04", "android_app").await.unwrap_err()).contains("没有已获准的脚本"));
     let new = approved(&w, "PASS").await;
-    let outcome = regress(&cfg, "p", "TC-04").await.unwrap();
+    let outcome = regress(&cfg, "p", "TC-04", "android_app").await.unwrap();
     assert!(outcome.passed, "必须用当前获准的版本，不是旧的失败版本：{outcome:?}");
     assert_eq!(regressions(&w).await[0].0, new);
 }
@@ -263,7 +263,7 @@ async fn 别的节点也能回归获准的脚本_结果记在它名下() {
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(other).bind(CAPS).execute(w.st.pool()).await.unwrap();
     let mut cfg = config(&w, &python, Duration::from_secs(20));
     cfg.node_id = other;
-    assert!(regress(&cfg, "p", "TC-04").await.unwrap().passed);
+    assert!(regress(&cfg, "p", "TC-04", "android_app").await.unwrap().passed);
     assert_eq!(regressions(&w).await[0].1, other);
 }
 
@@ -449,10 +449,10 @@ async fn 获准版本换了就不回归_不把别的版本的结果记成这次(
     let cfg = config(&w, &python, Duration::from_secs(20));
     transition(w.st.pool(), old, ScriptStatus::Retired, Some("换新版")).await.unwrap();
     let new = approved(&w, "PASS").await;
-    let error = message(regress_script(&cfg, "p", "TC-04", Some(old)).await.unwrap_err());
+    let error = message(regress_script(&cfg, "p", "TC-04", "android_app", Some(old)).await.unwrap_err());
     assert!(error.contains("已不是用例 TC-04 当前的获准版本"), "{error}");
     assert!(!python_started(&python) && regressions(&w).await.is_empty());
-    assert!(regress_script(&cfg, "p", "TC-04", Some(new)).await.unwrap().passed);
+    assert!(regress_script(&cfg, "p", "TC-04", "android_app", Some(new)).await.unwrap().passed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

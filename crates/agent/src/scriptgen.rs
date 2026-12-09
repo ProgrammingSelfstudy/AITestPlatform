@@ -36,6 +36,18 @@ pub struct ScriptgenInput<'a> {
     pub redactions: &'a [(String, String)],
     /// 上一版脚本在真机自检中失败时带上：让模型据此修正，而不是重新猜一遍。
     pub previous_attempt: Option<&'a PreviousAttempt>,
+    /// 脚本跑在哪一端（android_app / ios_web …），取自来源执行
+    pub target: &'a str,
+}
+
+/// 给模型的端说明：网页端的前置准备和 App 不一样（登录类用例不替脚本登录），要明确告诉它。
+pub fn platform_note(target: &str) -> Value {
+    let note = match target {
+        "ios_web" => "这是网页用例，跑在 iOS 模拟器的 Safari 里。setup 打开测试链接、清掉登录状态并切到测试环境；用例要求账号时，setup 接着用公共登录流程登录好，页面从已登录的首页开始，**脚本里不要写登录步骤**（登录只维护那一份）。登录类用例从未登录的欢迎页开始，这时轨迹里会有登录步骤（Email Login、同意协议、输入账号密码、点 Login），要保留在脚本里，账号和密码只写占位符 {{account.username}} / {{account.password}}。所以：轨迹里有登录步骤就照写，没有就不要自己加。ui.back() 是 Safari 的左边缘返回手势，ui.restart_app() 是关掉 Safari 再重新打开测试链接。坐标单位是截图像素（屏幕约 1206×2622），控件文案在元素的 label 里，用法和 content-desc 一样。",
+        "android_web" => "这是网页用例，跑在安卓手机的浏览器里。setup 只负责打开测试链接，不会替脚本登录：轨迹里的登录步骤要保留，账号和密码只写占位符 {{account.username}} / {{account.password}}。",
+        _ => "这是安卓 App 用例：登录、进房等前置条件由 setup 保证。",
+    };
+    json!({"target": target, "note": note})
 }
 
 /// 上一版被自检拒绝的脚本和它的原始失败输出。
@@ -289,6 +301,7 @@ fn prepare(input: &ScriptgenInput<'_>) -> Result<Prepared, ScriptgenError> {
                 .collect::<Vec<_>>(),
         },
         "required_files": names,
+        "platform": platform_note(input.target),
     });
     if let Some(previous) = input.previous_attempt {
         // 一并脱敏：失败输出里可能带页面文案

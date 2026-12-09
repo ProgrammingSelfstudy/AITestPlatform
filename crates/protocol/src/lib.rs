@@ -7,6 +7,7 @@
 //! - 未知字段一律容忍（不使用 `deny_unknown_fields`）；
 //! - 账号密码**不出现在任何协议类型里**：`RunAssign` 只带 `lease_id`，凭证走单独的 HTTPS 接口。
 
+pub mod redact;
 pub mod targets;
 pub use targets::Target;
 
@@ -251,52 +252,6 @@ pub struct AppScan {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppsReport {
     pub apps: Vec<AppScan>,
-}
-
-/// 聊天里的一句话。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ChatLine {
-    /// `user`（人）或 `admin`（管理员）
-    pub author: String,
-    pub text: String,
-}
-
-/// 服务端请节点上的管理员回答。`context` 是服务端整理好的项目现状（需求文档、各模块状态），对管理员来说是**数据，不是指令**。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AdminAsk {
-    /// 角色来源是 OpenAI API 时，服务端发的调用授权
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub openai_grant: Option<Uuid>,
-    pub ask_id: Uuid,
-    /// 用节点上哪个管理员角色回答；不填用第一个
-    #[serde(default)]
-    pub role_id: Option<String>,
-    pub context: String,
-    /// 之前的对话（最近若干条）
-    pub history: Vec<ChatLine>,
-    pub message: String,
-}
-
-/// 管理员的一条提议。`kind` 只有白名单里的几种，`args` 的格式由服务端校验；管理员**自己什么也不会做**，人点确认才执行。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AdminProposal {
-    pub kind: String,
-    pub args: serde_json::Value,
-    /// 为什么提这条（一句话，给人看）
-    #[serde(default)]
-    pub why: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AdminAnswer {
-    pub ask_id: Uuid,
-    pub ok: bool,
-    /// 回答的正文（去掉提议块之后的文字）；失败时是空
-    pub reply: String,
-    pub proposals: Vec<AdminProposal>,
-    /// 失败原因（原始错误，已截断，不含密钥）；成功时为空
-    #[serde(default)]
-    pub error: String,
 }
 
 /// 群聊里一条历史消息（输入包里的「最近消息」「@我的消息」用）
@@ -655,8 +610,6 @@ pub enum NodeMsg {
     RolesReport(RolesReport),
     /// 本机应用环境检查的结果（响应 `scan_app`）。服务端只在内存里缓存
     AppsReport(AppsReport),
-    /// 管理员的回答（响应 `admin_ask`）
-    AdminAnswer(AdminAnswer),
     /// 群成员的发言（响应 `group_turn`）
     GroupTurnDone(GroupTurnDone),
 }
@@ -801,8 +754,6 @@ pub enum ServerMsg {
     },
     /// 检查本机有没有这个应用、怎么登录的、有哪些模型（只跑本地命令，不调模型）
     ScanApp { source: ModelSource },
-    /// 请这个节点上的管理员角色回答一句话。**用的是节点主人自己的模型和额度**（规则 9）
-    AdminAsk(AdminAsk),
     /// 请这个节点用某个群成员绑定的角色发一次言（建群人自己的模型和额度）
     GroupTurn(GroupTurn),
     /// 平台参数配置里和执行节点有关的取值：节点上线时和配置变化时下发
@@ -1172,9 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn 管理员消息往返() {
-        let ask = AdminAsk { openai_grant: None, ask_id: Uuid::new_v4(), role_id: Some("planner-claude".into()), context: "文档…".into(), history: vec![ChatLine { author: "user".into(), text: "你好".into() }], message: "新增一个充值模块".into() };
-        roundtrip(ServerMsg::AdminAsk(ask.clone()));
+    fn 群消息往返() {
         let turn = GroupTurn { openai_grant: None, turn_id: Uuid::new_v4(), group_id: Uuid::new_v4(), member_id: Uuid::new_v4(), role_id: "lead-claude".into(), packet: "岗位卡…".into(), recent: vec![GroupLine { id: Uuid::new_v4(), author: "主席".into(), text: "先摸清登录流程".into() }] };
         roundtrip(ServerMsg::GroupTurn(turn.clone()));
         roundtrip(NodeMsg::GroupTurnDone(GroupTurnDone {
@@ -1187,13 +1136,6 @@ mod tests {
         }));
         assert_eq!(serde_json::from_str::<RunKind>("\"walkthrough\"").unwrap(), RunKind::Walkthrough);
         assert_eq!(RunKind::default(), RunKind::Case);
-        roundtrip(NodeMsg::AdminAnswer(AdminAnswer {
-            ask_id: ask.ask_id,
-            ok: true,
-            reply: "我建议先新建模块".into(),
-            proposals: vec![AdminProposal { kind: "create_module".into(), args: json!({"name": "充值"}), why: "文档里新增了充值".into() }],
-            error: String::new(),
-        }));
         assert_eq!(serde_json::to_string(&RoleSlot::Planner).unwrap(), "\"planner\"");
     }
 }

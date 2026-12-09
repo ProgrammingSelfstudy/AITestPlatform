@@ -4,10 +4,11 @@
 
 mod account_api;
 pub mod accounts;
-mod admin;
 mod api;
 pub mod cases;
-pub mod feishu;
+pub mod project_docs;
+mod projects;
+pub mod doc_summary;
 pub mod groups;
 mod configs;
 mod evidence_sign;
@@ -25,6 +26,7 @@ pub mod scripts;
 mod scripts_api;
 pub mod triage;
 pub mod trials;
+pub mod script_accounts;
 mod trials_api;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -95,14 +97,10 @@ struct Inner {
     roles: std::sync::Mutex<HashMap<Uuid, protocol::RolesReport>>,
     /// 各节点最近一次本机应用环境检查的结果（按来源保存最新一条）。只在内存里。
     apps: std::sync::Mutex<HashMap<Uuid, HashMap<protocol::ModelSource, protocol::AppScan>>>,
-    /// 还没回答的管理员提问（问出去、节点还没回）。只在内存里
-    admin_asks: admin::PendingAsks,
     /// 正在进行中的群发言。只在内存里
     group_turns: groups::engine::Turns,
     /// OpenAI 接口地址和 Key 文件位置（不含 Key 本身）
     openai: std::sync::RwLock<openai::OpenAiSettings>,
-    /// 飞书配置文件位置（不含内容）
-    feishu_file: std::sync::RwLock<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -156,6 +154,8 @@ impl AppState {
         regress_requests::fail_running(&mut tx, None, None, "服务重启，这次回归的结果没有回报").await?;
         // 试跑同理：结果已经无从得知，放回占着的账号和手机
         trials::fail_running(&mut tx, None, "服务重启，这次试跑的结果没有回报").await?;
+        // 脚本自检、回归领的账号同理：节点之后取凭证、放回都会被拒，先全部放回
+        script_accounts::release_all(&mut tx).await?;
         tx.commit().await?;
         Ok(Self(Arc::new(Inner {
             cfg,
@@ -165,25 +165,13 @@ impl AppState {
             conns: Mutex::new(HashMap::new()),
             roles: Default::default(),
             apps: Default::default(),
-            admin_asks: Default::default(),
             group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
-            feishu_file: std::sync::RwLock::new(feishu::config_file()),
         })))
     }
 
     pub(crate) fn openai_settings(&self) -> openai::OpenAiSettings {
         self.0.openai.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    pub(crate) fn feishu_file(&self) -> std::path::PathBuf {
-        self.0.feishu_file.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// 测试里指向临时配置文件，不碰本机真的那份。
-    #[cfg(test)]
-    pub(crate) fn set_feishu_file(&self, file: std::path::PathBuf) {
-        *self.0.feishu_file.write().unwrap_or_else(|e| e.into_inner()) = file;
     }
 
     /// 测试里指向假的接口和临时 Key 文件。
@@ -315,10 +303,6 @@ impl AppState {
         self.0.roles.lock().unwrap().get(&node_id).cloned()
     }
 
-    pub(crate) fn admin_asks(&self) -> &admin::PendingAsks {
-        &self.0.admin_asks
-    }
-
     /// 节点最近一次对各应用的环境检查结果。
     pub fn app_scans(&self, node_id: Uuid) -> HashMap<protocol::ModelSource, protocol::AppScan> {
         self.0.apps.lock().unwrap().get(&node_id).cloned().unwrap_or_default()
@@ -330,12 +314,6 @@ impl AppState {
         let (tx, rx) = mpsc::unbounded_channel();
         self.0.conns.lock().await.insert(node_id, Conn { conn_id: Uuid::new_v4(), tx });
         rx
-    }
-
-    /// 仅测试：假装节点断线了。
-    #[cfg(test)]
-    pub(crate) async fn disconnect_fake_node_for_test(&self, node_id: Uuid) {
-        self.0.conns.lock().await.remove(&node_id);
     }
 
     /// 仅测试：直接放一条应用检查结果。
@@ -418,6 +396,11 @@ impl AppState {
                     Ok(n) if n > 0 => tracing::warn!("{n} 个试跑领走后超时没回报，已作废并放回账号和手机"),
                     Ok(_) => {}
                     Err(e) => tracing::error!("清理超时的试跑失败：{e}"),
+                }
+                match script_accounts::expire_stale(&pool).await {
+                    Ok(n) if n > 0 => tracing::warn!("{n} 个脚本自检或回归领的账号超时没放回，已自动放回"),
+                    Ok(_) => {}
+                    Err(_) => tracing::error!("放回超时的脚本账号时数据库操作失败"),
                 }
                 match accounts::expire_leases(&pool, grace).await {
                     Ok(n) if n > 0 => tracing::warn!("已回收 {n} 个到期账号租约"),
@@ -521,7 +504,6 @@ impl AppState {
                 Ok(())
             }
             NodeMsg::GroupTurnDone(done) => groups::engine::on_node_done(self, node_id, done).await.map_err(Into::into),
-            NodeMsg::AdminAnswer(answer) => admin::on_answer(pool, &self.0.admin_asks, node_id, answer).await.map_err(Into::into),
             NodeMsg::AppsReport(report) => {
                 let mut all = self.0.apps.lock().unwrap();
                 let node = all.entry(node_id).or_default();
@@ -950,10 +932,8 @@ mod credential_auth_tests {
             conns: Mutex::new(HashMap::new()),
             roles: Default::default(),
             apps: Default::default(),
-            admin_asks: Default::default(),
             group_turns: Default::default(),
             openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
-            feishu_file: std::sync::RwLock::new(feishu::config_file()),
         }));
         let lease = Uuid::new_v4().to_string();
         for (authorization, status) in [

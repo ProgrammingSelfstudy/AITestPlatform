@@ -1,3 +1,4 @@
+import { rememberUserName } from "../src/identity";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -11,7 +12,7 @@ const NODE_OFFLINE = "bbbbbbbb-0000-0000-0000-000000000002";
 
 function script(overrides: Partial<ScriptRow> & Pick<ScriptRow, "id" | "status">): ScriptRow {
   return {
-    case_code: "TC-04", case_title: "滑动并添加歌曲", version: 1, case_version: 1, source_run_id: "11111111-2222-3333-4444-555555555555",
+    case_code: "TC-04", case_title: "滑动并添加歌曲", module_id: null, module_name: null, target: "android_app", version: 1, case_version: 1, source_run_id: "11111111-2222-3333-4444-555555555555",
     file_names: ["test_tc04.py"], gen_source: "claude_cli", gen_model: "m", gen_effort: "high", notes: "", status_note: null,
     last_regression: null, last_request: null, last_triage: null, healed_from: null,
     created_at: "2026-11-22T00:00:00Z", updated_at: "2026-11-22T00:00:00Z", ...overrides,
@@ -95,7 +96,7 @@ test("最近回归列：排队与运行中显示请求状态，结束后显示�
     script({ id: "s5", version: 5, status: "approved" }),
   ]);
   render(<ScriptsPage />);
-  expect(within(await rowOf(1)).getByText("排队，等节点领取")).toBeInTheDocument();
+  expect(within(await rowOf(1)).getByText("排队，等空闲设备领取")).toBeInTheDocument();
   expect(within(await rowOf(2)).getByText("回归通过")).toBeInTheDocument();
   expect(within(await rowOf(3)).getByText("回归失败")).toBeInTheDocument();
   const failed = await rowOf(4);
@@ -130,17 +131,17 @@ async function openRegressDialog(user: ReturnType<typeof userEvent.setup>) {
   return screen.findByRole("dialog");
 }
 
-test("发起回归：选在线节点、填「我是谁」、直接发，POST 带齐名字和节点", async () => {
+test("发起回归：选在线节点、以登录账号直接发，POST 带齐名字和节点", async () => {
   serve([script({ id: "s3", version: 3, status: "approved" })]);
   const user = userEvent.setup();
+  rememberUserName("alice");
   render(<ScriptsPage />);
   const dialog = await openRegressDialog(user);
 
-  await user.click(within(dialog).getByRole("combobox"));
+  await user.click(within(dialog).getByRole("combobox", { name: "节点" }));
   const offline = await screen.findByText(/bbbbbbbb · 离线/);
   expect(offline.closest(".ant-select-item")).toHaveAttribute("aria-disabled", "true");
-  await user.click(await screen.findByText(/aaaaaaaa · 在线/));
-  await user.type(within(dialog).getByLabelText("我是谁"), "alice");
+  await user.click((await screen.findAllByText(/aaaaaaaa · 在线/)).find((el) => el.closest(".ant-select-item"))!);
   await user.click(within(dialog).getByRole("button", { name: /排队回归/ }));
 
   await waitFor(() => expect(posts()).toHaveLength(1));
@@ -152,17 +153,15 @@ test("发起回归：选在线节点、填「我是谁」、直接发，POST 带
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 });
 
-test("发起回归：没选节点或没填「我是谁」就不发请求，并说明缺什么", async () => {
+test("发起回归：只有一个在线节点时自动选上；没登录就不发请求，并说明缺什么", async () => {
   serve([script({ id: "s3", version: 3, status: "approved" })]);
   const user = userEvent.setup();
   render(<ScriptsPage />);
   const dialog = await openRegressDialog(user);
+  // 只有一个在线节点：自动选上，不用再选
+  expect(within(dialog).getByText(/aaaaaaaa · 在线/)).toBeInTheDocument();
   await user.click(within(dialog).getByRole("button", { name: /排队回归/ }));
-  expect(await within(dialog).findByText("请选择在线节点")).toBeInTheDocument();
-  await user.click(within(dialog).getByRole("combobox"));
-  await user.click(await screen.findByText(/aaaaaaaa · 在线/));
-  await user.click(within(dialog).getByRole("button", { name: /排队回归/ }));
-  expect(await within(dialog).findByText("请填「我是谁」（你的名字）")).toBeInTheDocument();
+  expect(await within(dialog).findByText("请先在右上角登录")).toBeInTheDocument();
   expect(posts()).toHaveLength(0);
 });
 
@@ -170,11 +169,11 @@ test("发起回归被服务端拒绝：弹窗里显示服务端原因，不关�
   rememberReviewToken("review-token-1");
   serve([script({ id: "s3", version: 3, status: "approved" })], () => new Response("只有已获准的脚本版本能回归，这个版本现在是「retired」", { status: 409 }));
   const user = userEvent.setup();
+  rememberUserName("alice");
   render(<ScriptsPage />);
   const dialog = await openRegressDialog(user);
-  await user.click(within(dialog).getByRole("combobox"));
-  await user.click(await screen.findByText(/aaaaaaaa · 在线/));
-  await user.type(within(dialog).getByLabelText("我是谁"), "alice");
+  await user.click(within(dialog).getByRole("combobox", { name: "节点" }));
+  await user.click((await screen.findAllByText(/aaaaaaaa · 在线/)).find((el) => el.closest(".ant-select-item"))!);
   await user.click(within(dialog).getByRole("button", { name: /排队回归/ }));
   expect(await within(dialog).findByText(/只有已获准的脚本版本能回归/)).toBeInTheDocument();
   expect(screen.queryByText("输入审核口令")).not.toBeInTheDocument();
@@ -185,11 +184,11 @@ test("取消回归：不用选节点，请求编号进路径", async () => {
   rememberReviewToken("review-token-1");
   serve([script({ id: "s3", version: 3, status: "approved", last_request: request("queued") })], () => new Response(null, { status: 204 }));
   const user = userEvent.setup();
+  rememberUserName("alice");
   render(<ScriptsPage />);
   await user.click(within(await rowOf(3)).getByRole("button", { name: /取消回归/ }));
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).queryByRole("combobox")).not.toBeInTheDocument();
-  await user.type(within(dialog).getByLabelText("我是谁"), "alice");
   await user.click(within(dialog).getByRole("button", { name: /确认取消/ }));
   await waitFor(() => expect(posts()).toHaveLength(1));
   expect(String(posts()[0][0])).toBe("/api/regression-requests/req-1/cancel");
@@ -312,4 +311,50 @@ test("失败行不会被标成通过：回归失败的行有「回归失败」�
   expect(fail.className).toContain("script-row-failed");
   const unsure = await rowOf(2);
   expect(unsure.className).toContain("script-row-uncertain");
+});
+
+test("脚本库按模块看：模块下拉带数量，选了模块只剩这个模块的脚本，摘要也跟着变；未分模块单独一项", async () => {
+  serve([
+    script({ id: "s1", status: "approved", case_code: "TC-01", module_id: "m1", module_name: "房间激励", target: "ios_web" }),
+    script({ id: "s2", status: "approved", case_code: "TC-02", module_id: "m2", module_name: "签到" }),
+    script({ id: "s3", status: "candidate", case_code: "TC-03" }),
+  ]);
+  const user = userEvent.setup();
+  render(<ScriptsPage />);
+  expect(await screen.findByRole("heading", { name: "脚本库" })).toBeInTheDocument();
+  expect(screen.getByText("iOS 网页")).toBeInTheDocument();
+  await user.click(screen.getByRole("combobox", { name: "按模块筛选" }));
+  expect(await screen.findByText("签到（1）")).toBeInTheDocument();
+  expect(screen.getByText("未分模块（1）")).toBeInTheDocument();
+  await user.click(screen.getByText("房间激励（1）"));
+  expect(await screen.findByText("脚本列表（1 / 3）")).toBeInTheDocument();
+  expect(screen.getByText("TC-01")).toBeInTheDocument();
+  expect(screen.queryByText("TC-02")).not.toBeInTheDocument();
+  expect(screen.queryByText("TC-03")).not.toBeInTheDocument();
+});
+
+test("回归时选设备：只列平台对得上的设备，默认任意一台，离线的不能选", async () => {
+  {
+    const { regressDeviceOptions } = await import("../src/ScriptsPage");
+    const devices = [
+      { serial: "ANDROID1", platform: "android", model: "OPPO", os_version: null, screen_w: null, screen_h: null, status: "idle" as const },
+      { serial: "SIM-A", platform: "ios", model: "iPhone 16 Pro", os_version: "18.0", screen_w: null, screen_h: null, status: "idle" as const },
+      { serial: "SIM-B", platform: "ios", model: "iPhone 16", os_version: "18.0", screen_w: null, screen_h: null, status: "offline" as const },
+    ];
+    const ios = regressDeviceOptions({ target: "ios_web" }, devices);
+    expect(ios.map((o) => o.value)).toEqual(["", "SIM-A", "SIM-B"]);
+    expect(ios[0].label).toContain("iOS");
+    expect(ios[1].label).toContain("iPhone 16 Pro（iOS） · 空闲");
+    expect(ios[2]).toMatchObject({ disabled: true });
+    const android = regressDeviceOptions({ target: "android_app" }, devices);
+    expect(android.map((o) => o.value)).toEqual(["", "ANDROID1"]);
+    expect(regressDeviceOptions({ target: null }, [devices[1]])[0].label).toContain("没有安卓设备");
+  }
+});
+
+test("公共流程的脚本带标签", async () => {
+  serve([script({ id: "s1", version: 1, status: "approved", shared_flow: "login" }), script({ id: "s2", version: 2, status: "approved" })]);
+  render(<ScriptsPage />);
+  expect(within(await rowOf(1)).getByText("公共登录")).toBeInTheDocument();
+  expect(within(await rowOf(2)).queryByText("公共登录")).not.toBeInTheDocument();
 });

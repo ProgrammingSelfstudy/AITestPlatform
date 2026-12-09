@@ -232,7 +232,7 @@ async fn regressed(w: &World, python: &PathBuf, marker: &str) -> Uuid {
     let id = approved(w, marker).await;
     let run: Uuid = sqlx::query_scalar("select source_run_id from scripts where id = $1").bind(id).fetch_one(w.st.pool()).await.unwrap();
     put_trace(w, run);
-    regress(&config(w, python, Duration::from_secs(20)), "p", "TC-04").await.unwrap();
+    regress(&config(w, python, Duration::from_secs(20)), "p", "TC-04", "android_app").await.unwrap();
     id
 }
 
@@ -360,7 +360,7 @@ async fn 同一次失败只分诊一次_再回归失败后才能再来() {
     heal_script(&cfg, id).await.unwrap();
     assert!(message(heal_script(&cfg, id).await.unwrap_err()).contains("已经分诊过了"));
     assert_eq!(claude.calls(), 1, "第二次不能再花额度");
-    regress(&cfg.check, "p", "TC-04").await.unwrap();
+    regress(&cfg.check, "p", "TC-04", "android_app").await.unwrap();
     heal_script(&cfg, id).await.unwrap();
     assert_eq!(triages(&w).await.len(), 2);
     assert_eq!(claude.calls(), 2);

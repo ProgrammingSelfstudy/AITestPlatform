@@ -1,15 +1,15 @@
-import { Button, Drawer, Skeleton } from "antd";
+import { Button, Skeleton } from "antd";
+import { currentProject } from "./project";
 import { useCallback, useRef, useState } from "react";
 import { fetchModules, type ModuleView } from "./api";
-import ChatTabs from "./ChatTabs";
 import Decisions from "./Decisions";
 import GenerateDialog from "./GenerateDialog";
+import ProjectDocsDialog from "./ProjectDocsDialog";
 import ProjectSettingsDialog from "./ProjectSettingsDialog";
 import { formatDate, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
 import "./modules.css";
 
-const project = "hafa";
 
 type StageTone = "pass" | "fail" | "unc" | "run" | "que" | "can";
 
@@ -90,13 +90,13 @@ function deriveModuleStage(mod: ModuleView): ModuleStageInfo {
 
 export default function ModulesPage() {
   const [showGenerate, setShowGenerate] = useState(false);
-  const [showAdmin, setShowAdmin] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showDocs, setShowDocs] = useState(false);
 
   // 防闪烁轮询：数据未变化时复用旧数组引用，避免骨架屏或列表重绘闪动
   const cacheRef = useRef<{ sig: string; data: ModuleView[] } | null>(null);
   const loadModules = useCallback(async (signal: AbortSignal): Promise<ModuleView[]> => {
-    const next = await fetchModules(project, signal);
+    const next = await fetchModules(currentProject(), signal);
     const sig = JSON.stringify(next);
     if (cacheRef.current && cacheRef.current.sig === sig) {
       return cacheRef.current.data;
@@ -109,15 +109,16 @@ export default function ModulesPage() {
 
   return (
     <div className="mod-page">
-      <Decisions onOpenDirector={() => setShowAdmin(true)} />
-      {showSettings && <ProjectSettingsDialog project={project} onClose={() => setShowSettings(false)} />}
+      <Decisions />
+      {showSettings && <ProjectSettingsDialog project={currentProject()} onClose={() => setShowSettings(false)} />}
+      {showDocs && <ProjectDocsDialog project={currentProject()} onClose={() => { setShowDocs(false); reload(); }} />}
       <header className="mod-list-header">
         <div className="mod-list-title-group">
           <h1 className="mod-list-title">模块</h1>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
+          <Button onClick={() => setShowDocs(true)}>需求文档</Button>
           <Button onClick={() => setShowSettings(true)}>项目配置</Button>
-          <Button onClick={() => setShowAdmin(true)}>总监群</Button>
           <Button type="primary" onClick={() => setShowGenerate(true)}>
             新建任务（生成用例）
           </Button>
@@ -253,16 +254,6 @@ export default function ModulesPage() {
           })}
         </div>
       ) : null}
-
-      <Drawer
-        title="总监群（项目级）"
-        open={showAdmin}
-        onClose={() => { setShowAdmin(false); reload(); }}
-        size="large"
-        destroyOnHidden
-      >
-        <ChatTabs />
-      </Drawer>
 
       {showGenerate && (
         <GenerateDialog

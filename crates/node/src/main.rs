@@ -180,15 +180,16 @@ async fn heal(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `node regress <用例编号> [--project <项目>] [--serial <设备序列号>]`：用该用例当前已获准的脚本版本在本节点真机上回归，
+/// `node regress <用例编号> [--project <项目>] [--target <端>] [--serial <设备序列号>]`：用该用例当前已获准的脚本版本在本节点真机上回归，
 /// 结果记到平台。失败是回归的结论，如实记录，不改脚本状态。会占用这台手机。
 async fn regress(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "用法：node regress <用例编号> [--project <项目，默认 hafa>] [--serial <设备序列号>]";
+    const USAGE: &str = "用法：node regress <用例编号> [--project <项目，默认 hafa>] [--target <端，默认 android_app；iOS 网页是 ios_web>] [--serial <设备序列号>]";
     let (case_code, mut rest) = args.split_first().context(USAGE)?;
-    let (mut project, mut serial) = ("hafa".to_string(), None);
+    let (mut project, mut serial, mut target) = ("hafa".to_string(), None, "android_app".to_string());
     while let [flag, value, tail @ ..] = rest {
         match flag.as_str() {
             "--project" => project = value.clone(),
+            "--target" => target = value.clone(),
             "--serial" => serial = Some(value.clone()),
             _ => bail!("{USAGE}"),
         }
@@ -199,7 +200,7 @@ async fn regress(args: &[String]) -> anyhow::Result<()> {
     }
     let cfg = check_config(serial)?;
     println!("开始在设备 {} 上回归 {project} 的 {case_code}，会占用这台手机，请确认节点没有在它上面跑任务", cfg.serial);
-    let outcome = node::regress_run::regress(&cfg, &project, case_code).await?;
+    let outcome = node::regress_run::regress(&cfg, &project, case_code, &target).await?;
     if outcome.passed {
         println!("回归通过（脚本版本 {}）：{}", outcome.version, outcome.detail);
     } else {
@@ -286,26 +287,40 @@ async fn main() -> anyhow::Result<()> {
                     node::trial_poll::serve(trial, std::time::Duration::from_secs(3)).await;
                 });
             }
-            // 只有一台确定的设备且配置了 Python 自动化脚本时才接页面发起的回归
-            if allow.len() == 1 && !rc.python.is_empty() {
-                // node_id 要等节点第一次连上服务端才有，所以配置拿不到时隔几秒重试，而不是放弃
-                tokio::spawn(async {
-                    let check = loop {
-                        match check_config(None) {
-                            Ok(check) => break check,
-                            Err(error) => {
-                                tracing::info!("暂时不能接收页面发起的回归，稍后重试：{error:#}");
-                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            // 配置了 Python 自动化脚本就接页面发起的回归：每台在线设备（adb 手机、已启动的 iOS 模拟器）各开一个轮询，
+            // 服务端只把这台设备能跑的端（以及指定了这台设备的请求）派给它。设了 HAFA_DEVICE_ALLOW 时安卓手机只用名单里的
+            if !rc.python.is_empty() {
+                let allow = allow.clone();
+                tokio::spawn(async move {
+                    let mut started = std::collections::HashSet::new();
+                    loop {
+                        let mut serials: Vec<String> = match device::list_devices().await {
+                            Ok(list) => list.into_iter().filter(|d| d.state == "device").map(|d| d.serial).filter(|s| allow.is_empty() || allow.contains(s)).collect(),
+                            Err(e) => {
+                                tracing::warn!("列设备失败：{e}");
+                                vec![]
+                            }
+                        };
+                        serials.extend(device::ios_sim::list_booted().await.into_iter().map(|s| s.udid));
+                        for serial in serials {
+                            if started.contains(&serial) {
+                                continue;
+                            }
+                            match check_config(Some(serial.clone())) {
+                                Ok(check) => {
+                                    tracing::info!("接收页面发起的回归，设备 {serial}");
+                                    started.insert(serial);
+                                    tokio::spawn(node::regress_poll::serve(check, std::time::Duration::from_secs(5)));
+                                }
+                                // node_id 要等节点第一次连上服务端才有：下一轮再试
+                                Err(error) => tracing::info!("暂时不能接收页面发起的回归，稍后重试：{error:#}"),
                             }
                         }
-                    };
-                    tracing::info!("接收页面发起的回归，使用设备 {}", check.serial);
-                    node::regress_poll::serve(check, std::time::Duration::from_secs(5)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    }
                 });
-            } else if rc.python.is_empty() {
-                tracing::info!("未配置 HAFA_PYTHON（通用模式），不接收页面发起的 pytest 脚本回归");
             } else {
-                tracing::info!("HAFA_DEVICE_ALLOW 不是恰好一台设备，不接收页面发起的回归");
+                tracing::info!("未配置 HAFA_PYTHON（通用模式），不接收页面发起的 pytest 脚本回归");
             }
             tokio::select! {
                 r = run(cfg, Only { inner: AdbDevices::default(), serials: allow }, RealExecutor(rc)) => r?,

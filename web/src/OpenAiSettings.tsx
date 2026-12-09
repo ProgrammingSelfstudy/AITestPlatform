@@ -1,7 +1,7 @@
 import { Alert, Button, Drawer, Form, Input, InputNumber, Popconfirm, Select, Table, Tag, Tooltip } from "antd";
 import type { TableColumnsType } from "antd";
 import { useEffect, useState } from "react";
-import { checkServerRole, createServerRole, deleteServerRole, fetchOpenAi, setOpenAiCap, SLOT_LABEL, updateServerRole, type OpenAiOverview, type ServerRole, type ServerRoleInput } from "./api";
+import { checkServerRole, createServerRole, deleteServerRole, fetchOpenAi, setDocSummary, setOpenAiCap, SLOT_LABEL, updateServerRole, type OpenAiOverview, type ServerRole, type ServerRoleInput } from "./api";
 import { useRememberedUserName } from "./identity";
 import { formatDate } from "./runUi";
 
@@ -162,6 +162,7 @@ export default function OpenAiSettings({ userName }: { userName: string }) {
           <span>本月已用 ${data.month_spent_usd.toFixed(3)}{data.monthly_cap_usd === 0 ? "；上限为 0，不会调用" : ""}</span>
         </div>
       )}
+      {data && <SummarySetting data={data} canWrite={canWrite} busy={busy} onSave={(roleId, capUsd) => void act(() => setDocSummary(roleId, capUsd, userName))} />}
       {data && data.by_user.length > 0 && <p className="page-desc">本月按人：{data.by_user.map((u) => `${u.name} ${u.calls} 次 $${u.usd.toFixed(3)}`).join("；")}</p>}
 
       <div className="config-toolbar">
@@ -190,6 +191,26 @@ export default function OpenAiSettings({ userName }: { userName: string }) {
           reload();
         }}
       />
+    </div>
+  );
+}
+
+/** 需求文档入库时写摘要用哪个角色、每份最多花多少。 */
+function SummarySetting({ data, canWrite, busy, onSave }: { data: OpenAiOverview; canWrite: boolean; busy: boolean; onSave: (roleId: string | null, capUsd: number) => void }) {
+  const [role, setRole] = useState<string | null | undefined>(undefined);
+  const [cap, setCap] = useState<number | null>(null);
+  const changed = role !== undefined || cap !== null;
+  return (
+    <div className="config-switch">
+      <span>需求摘要用的角色</span>
+      <Select aria-label="需求摘要用的角色" allowClear placeholder="不写摘要" style={{ minWidth: 220 }} disabled={!canWrite || busy}
+        value={(role === undefined ? data.summary_role_id : role) ?? undefined}
+        options={data.roles.map((r) => ({ value: r.id, label: `${r.name}（${r.model}）` }))}
+        onChange={(v) => setRole(v ?? null)} />
+      <span>每份最多（美元）</span>
+      <InputNumber aria-label="每份摘要上限" min={0.01} max={100} step={0.5} value={cap ?? data.summary_cap_usd} disabled={!canWrite || busy} onChange={(v) => setCap(v)} />
+      <Button disabled={!canWrite || busy || !changed} onClick={() => { onSave(role === undefined ? data.summary_role_id : role, cap ?? data.summary_cap_usd); setRole(undefined); setCap(null); }}>保存</Button>
+      <span>新传的需求文档用它读一遍写摘要，费用记在上传人名下</span>
     </div>
   );
 }
