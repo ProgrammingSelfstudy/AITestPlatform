@@ -1,19 +1,14 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Request, State, rejection::JsonRejection};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::AppState;
 use crate::api::{ApiState, public_text};
 
 #[path = "reviews_export.rs"]
@@ -22,109 +17,16 @@ pub(crate) use export_api::Redactor;
 pub(crate) use export_api::export;
 
 const TOKEN_HEADER: &str = "x-review-token";
-const WINDOW: Duration = Duration::from_secs(60);
-const FAILURE_LIMIT: usize = 10;
-/// 审核口令最短长度。口令短时靠失败锁定兜底（一分钟内第 11 次错口令锁一分钟），
-/// 但 4 位口令只有一万种组合，仍然容易被连续猜中：只适合可信的局域网，对外开放前请换成更长、更随机的值。
-pub(crate) const MIN_TOKEN_CHARS: usize = 4;
-
 const VERDICTS: [&str; 3] = ["passed", "failed", "uncertain"];
 
-struct ReviewToken {
-    value: String,
-    digest: [u8; 32],
-}
-
-impl ReviewToken {
-    fn matches(&self, provided: &[u8]) -> bool {
-        let digest: [u8; 32] = Sha256::digest(provided).into();
-        bool::from(digest.ct_eq(&self.digest))
+/// 审核口令已取消：创建任务、取消执行、审核提交只靠「我是谁」身份把关。
+/// 这些是给页面用的写接口，带节点凭证的请求一律拒绝：节点不能替人做决定。
+pub(crate) async fn authorize(mut request: Request, next: Next) -> Result<Response, StatusCode> {
+    let headers = request.headers_mut();
+    if headers.contains_key("authorization") || headers.contains_key("x-node-id") {
+        return Err(StatusCode::FORBIDDEN);
     }
-}
-
-pub(crate) struct ReviewAuth {
-    token: Option<ReviewToken>,
-    failures: Mutex<Failures>,
-}
-
-impl ReviewAuth {
-    pub(crate) fn from_env() -> Self {
-        let auth = Self::new(std::env::var("PLATFORM_REVIEW_TOKEN").ok());
-        if auth.token.is_none() {
-            tracing::warn!("创建任务、取消执行和审核提交已关闭：请设置至少 {MIN_TOKEN_CHARS} 个字符的 PLATFORM_REVIEW_TOKEN");
-        }
-        auth
-    }
-
-    pub(crate) fn new(value: Option<String>) -> Self {
-        let token = value
-            .filter(|token| token.chars().count() >= MIN_TOKEN_CHARS)
-            .map(|value| ReviewToken {
-                digest: Sha256::digest(value.as_bytes()).into(),
-                value,
-            });
-        Self {
-            token,
-            failures: Mutex::default(),
-        }
-    }
-
-    fn token_text(&self) -> Option<&str> {
-        self.token.as_ref().map(|token| token.value.as_str())
-    }
-
-    fn check(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
-        let token = self.token.as_ref().ok_or(StatusCode::FORBIDDEN)?;
-        let mut values = headers.get_all(TOKEN_HEADER).iter();
-        let provided = values.next();
-        let valid = provided
-            .is_some_and(|value| values.next().is_none() && token.matches(value.as_bytes()));
-        let mut failures = self.failures.lock().map_err(|_| StatusCode::FORBIDDEN)?;
-        failures.check(Instant::now(), provided.map(|_| valid))
-    }
-}
-
-#[derive(Default)]
-struct Failures {
-    attempts: VecDeque<Instant>,
-    blocked_until: Option<Instant>,
-}
-
-impl Failures {
-    fn check(&mut self, now: Instant, matched: Option<bool>) -> Result<(), StatusCode> {
-        if self.blocked_until.is_some_and(|until| now < until) {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        self.blocked_until = None;
-        if matched == Some(true) {
-            return Ok(());
-        }
-        if matched == Some(false) {
-            while self
-                .attempts
-                .front()
-                .is_some_and(|time| now.duration_since(*time) >= WINDOW)
-            {
-                self.attempts.pop_front();
-            }
-            if self.attempts.len() == FAILURE_LIMIT {
-                self.attempts.clear();
-                self.blocked_until = Some(now + WINDOW);
-                return Err(StatusCode::TOO_MANY_REQUESTS);
-            }
-            self.attempts.push_back(now);
-        }
-        Err(StatusCode::FORBIDDEN)
-    }
-}
-
-pub(crate) async fn authorize(
-    State(app): State<AppState>,
-    mut request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    app.0.review_auth.check(request.headers())?;
-    request.headers_mut().remove(TOKEN_HEADER);
+    headers.remove(TOKEN_HEADER);
     Ok(next.run(request).await)
 }
 
@@ -248,7 +150,7 @@ pub(crate) async fn submit(
     review.validate()?;
     let mut tx = state.app.pool().begin().await.map_err(db_error)?;
     let (status, final_result): (String, Option<String>) =
-        sqlx::query_as("select status, final_result from runs where id = $1 for update")
+        sqlx::query_as("select status, final_result from runs where id = $1 and kind = 'case' for update")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
@@ -359,10 +261,8 @@ pub(crate) async fn stats(State(state): State<ApiState>) -> Result<Json<Stats>, 
     .fetch_all(state.app.pool())
     .await
     .map_err(db_error)?;
-    if let Some(token) = state.app.0.review_auth.token_text() {
-        for (code, _, _) in &mut rows {
-            *code = public_text(&code.replace(token, "（已脱敏）"));
-        }
+    for (code, _, _) in &mut rows {
+        *code = public_text(code);
     }
     Ok(Json(Stats::calculate(rows)))
 }
@@ -371,65 +271,6 @@ pub(crate) async fn stats(State(state): State<ApiState>) -> Result<Json<Stats>, 
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn 审核口令以定长摘要常量时间比较且不接受前后缀() {
-        let auth = ReviewAuth::new(Some("0123456789abcdef".into()));
-        let token = auth.token.unwrap();
-        assert_eq!(token.digest.len(), 32);
-        assert!(token.matches(b"0123456789abcdef"));
-        for other in [
-            "X123456789abcdef",
-            "0123456789abcdeX",
-            "0123456789abcde",
-            "0123456789abcdefX",
-            "",
-        ] {
-            assert!(!token.matches(other.as_bytes()));
-        }
-    }
-
-    #[test]
-    fn 审核口令缺失或短于最短长度时禁用提交() {
-        let too_short = "密".repeat(MIN_TOKEN_CHARS - 1);
-        for configured in [None, Some(String::new()), Some(too_short), Some("123".into())] {
-            let auth = ReviewAuth::new(configured);
-            assert!(auth.token.is_none());
-            let mut headers = HeaderMap::new();
-            headers.insert(TOKEN_HEADER, "123".parse().unwrap());
-            assert_eq!(auth.check(&headers), Err(StatusCode::FORBIDDEN));
-        }
-        // 刚好最短长度就启用；中文按字符数算，不按字节
-        assert!(ReviewAuth::new(Some("9527".into())).token.is_some());
-        assert!(ReviewAuth::new(Some("密".repeat(MIN_TOKEN_CHARS))).token.is_some());
-    }
-
-    #[test]
-    fn 审核口令错误按滑动窗口累计且锁定不会被请求延长() {
-        let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        let mut failures = Failures::default();
-        let wrong = Some(false);
-        assert_eq!(failures.check(at(0), wrong), Err(StatusCode::FORBIDDEN));
-        for _ in 0..9 {
-            assert_eq!(failures.check(at(45), wrong), Err(StatusCode::FORBIDDEN));
-        }
-        assert_eq!(failures.check(at(59), None), Err(StatusCode::FORBIDDEN));
-        assert_eq!(failures.check(at(60), wrong), Err(StatusCode::FORBIDDEN));
-        assert_eq!(failures.check(at(60), Some(true)), Ok(()));
-        assert_eq!(
-            failures.check(at(60), wrong),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        for attempt in [wrong, None, Some(true)] {
-            assert_eq!(
-                failures.check(at(119), attempt),
-                Err(StatusCode::TOO_MANY_REQUESTS)
-            );
-        }
-        assert_eq!(failures.check(at(120), Some(true)), Ok(()));
-        assert_eq!(failures.check(at(120), wrong), Err(StatusCode::FORBIDDEN));
-    }
 
     #[test]
     fn 审核校验标注和编号以及姓名备注的字符边界() {

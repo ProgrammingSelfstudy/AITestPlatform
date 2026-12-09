@@ -29,6 +29,11 @@ pub trait DeviceApi: Send + Sync {
         unsupported("shell")
     }
 
+    /// 用浏览器 `package` 打开网址。默认是安卓的 `am start`，iOS 模拟器覆盖成 `simctl openurl`。
+    async fn open_url(&self, package: &str, url: &str) -> Result<()> {
+        self.shell(&crate::open_url_command(package, url)).await.map(|_| ())
+    }
+
     /// 往聚焦的输入框输入文字。
     async fn input_text(&self, _text: &str, _clear: bool) -> Result<()> {
         unsupported("输入文字")

@@ -4,13 +4,19 @@
 
 mod account_api;
 pub mod accounts;
-mod admin;
 mod api;
 pub mod cases;
+pub mod project_docs;
+mod projects;
+pub mod doc_summary;
+pub mod groups;
 mod configs;
 mod evidence_sign;
 mod files;
 pub mod modules;
+pub mod openai;
+pub mod openai_proxy;
+mod openai_routes;
 pub mod recording_retention;
 pub mod regress_requests;
 mod reviews;
@@ -19,6 +25,9 @@ pub mod runs;
 pub mod scripts;
 mod scripts_api;
 pub mod triage;
+pub mod trials;
+pub mod script_accounts;
+mod trials_api;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
@@ -26,7 +35,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use std::net::SocketAddr;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
@@ -63,8 +74,6 @@ pub struct NodeView {
     pub caps: Caps,
     pub devices: Vec<DeviceInfo>,
     pub last_seen: DateTime<Utc>,
-    /// 节点主人的名字；还没有属主（没带 NODE_USER_NAME 的节点）为空
-    pub owner: Option<String>,
 }
 
 /// 一个节点当前的连接：服务端要主动给节点发消息（派发、取消）时，往发件箱里放。
@@ -80,7 +89,6 @@ struct Inner {
     cfg: Config,
     pool: PgPool,
     accounts: Option<accounts::AccountPool>,
-    review_auth: reviews::ReviewAuth,
     password_auth: users::PasswordAuth,
     /// 每个节点当前有效的连接（连接 id + 发件箱）。同一节点重连时，旧连接的收尾不能把新连接标成离线。
     /// 只在本进程内有效（单实例）；多实例部署时要换成共享的租约。
@@ -89,8 +97,10 @@ struct Inner {
     roles: std::sync::Mutex<HashMap<Uuid, protocol::RolesReport>>,
     /// 各节点最近一次本机应用环境检查的结果（按来源保存最新一条）。只在内存里。
     apps: std::sync::Mutex<HashMap<Uuid, HashMap<protocol::ModelSource, protocol::AppScan>>>,
-    /// 还没回答的管理员提问（问出去、节点还没回）。只在内存里
-    admin_asks: admin::PendingAsks,
+    /// 正在进行中的群发言。只在内存里
+    group_turns: groups::engine::Turns,
+    /// OpenAI 接口地址和 Key 文件位置（不含 Key 本身）
+    openai: std::sync::RwLock<openai::OpenAiSettings>,
 }
 
 #[derive(Clone)]
@@ -142,18 +152,32 @@ impl AppState {
         runs::all_nodes_lost(&mut tx).await.map_err(run_err)?;
         // 服务重启前领走的回归请求，结果已经无从得知（节点回报时会被拒），不能让它们一直占着设备
         regress_requests::fail_running(&mut tx, None, None, "服务重启，这次回归的结果没有回报").await?;
+        // 试跑同理：结果已经无从得知，放回占着的账号和手机
+        trials::fail_running(&mut tx, None, "服务重启，这次试跑的结果没有回报").await?;
+        // 脚本自检、回归领的账号同理：节点之后取凭证、放回都会被拒，先全部放回
+        script_accounts::release_all(&mut tx).await?;
         tx.commit().await?;
         Ok(Self(Arc::new(Inner {
             cfg,
             pool,
             accounts,
-            review_auth: reviews::ReviewAuth::from_env(),
             password_auth: Default::default(),
             conns: Mutex::new(HashMap::new()),
             roles: Default::default(),
             apps: Default::default(),
-            admin_asks: Default::default(),
+            group_turns: Default::default(),
+            openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
         })))
+    }
+
+    pub(crate) fn openai_settings(&self) -> openai::OpenAiSettings {
+        self.0.openai.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 测试里指向假的接口和临时 Key 文件。
+    #[cfg(test)]
+    pub(crate) fn set_openai_settings(&self, settings: openai::OpenAiSettings) {
+        *self.0.openai.write().unwrap_or_else(|e| e.into_inner()) = settings;
     }
 
     /// 把节点上报的设备同步进库：上报的 upsert；这次没报的（拔了）置离线。
@@ -171,6 +195,7 @@ impl AppState {
                      when excluded.status = 'offline' then 'offline'
                      when exists (select 1 from runs r where r.device_id = devices.id and r.status in ('assigned','running','judging','node_lost')) then 'busy'
                      when exists (select 1 from regression_requests q where q.node_id = devices.node_id and q.serial = devices.serial and q.status = 'running') then 'busy'
+                     when exists (select 1 from trial_runs t where t.node_id = devices.node_id and t.serial = devices.serial and t.status = 'running') then 'busy'
                      else excluded.status end,
                    last_seen = now()",
             )
@@ -214,32 +239,14 @@ impl AppState {
             }
             Some(None) | None => Some(new_node_secret()),
         };
-        // 节点属主：带了个人令牌就必须有效；节点已有属主时必须是同一个人；还没有属主就绑定
-        // 名字优先（只记名字、靠自觉）；老节点仍可带个人令牌（令牌必须有效）
-        let presented = match (hello.user_name.as_deref(), hello.user_token.as_deref()) {
-            (Some(name), _) => {
-                let name = users::clean_name(name).ok_or(RegisterError::Unauthorized)?;
-                Some(users::ensure_user(&mut *tx, &name).await?)
-            }
-            (None, Some(token)) => Some(users::user_by_token(&mut *tx, token).await?.ok_or(RegisterError::Unauthorized)?),
-            (None, None) => None,
-        };
-        let current_owner: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node_id).fetch_optional(&mut *tx).await?.flatten();
-        let new_owner = match (current_owner, presented) {
-            (Some(owner), Some(who)) if owner != who => return Err(RegisterError::Unauthorized),
-            (None, Some(who)) => Some(who),
-            _ => None,
-        };
         sqlx::query(
-            "insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, $2, true, now(), $3, $4)
+            "insert into nodes (id, caps, online, last_seen, secret_hash) values ($1, $2, true, now(), $3)
              on conflict (id) do update set caps = excluded.caps, online = true, last_seen = now(),
-                 secret_hash = coalesce($3, nodes.secret_hash),
-                 owner_user_id = coalesce($4, nodes.owner_user_id)",
+                 secret_hash = coalesce($3, nodes.secret_hash)",
         )
         .bind(node_id)
         .bind(caps)
         .bind(issued.as_deref().map(secret_hash))
-        .bind(new_owner)
         .execute(&mut *tx)
         .await?;
         if conns.contains_key(&node_id) {
@@ -286,16 +293,14 @@ impl AppState {
         runs::node_lost(&mut tx, node_id).await.map_err(run_err)?;
         tx.commit().await?;
         conns.remove(&node_id);
+        drop(conns);
+        groups::engine::node_gone(self, node_id).await?;
         Ok(())
     }
 
     /// 节点最近一次上报的角色摘要；从没上报过（旧版节点）返回 `None`。
     pub fn roles_report(&self, node_id: Uuid) -> Option<protocol::RolesReport> {
         self.0.roles.lock().unwrap().get(&node_id).cloned()
-    }
-
-    pub(crate) fn admin_asks(&self) -> &admin::PendingAsks {
-        &self.0.admin_asks
     }
 
     /// 节点最近一次对各应用的环境检查结果。
@@ -309,12 +314,6 @@ impl AppState {
         let (tx, rx) = mpsc::unbounded_channel();
         self.0.conns.lock().await.insert(node_id, Conn { conn_id: Uuid::new_v4(), tx });
         rx
-    }
-
-    /// 仅测试：假装节点断线了。
-    #[cfg(test)]
-    pub(crate) async fn disconnect_fake_node_for_test(&self, node_id: Uuid) {
-        self.0.conns.lock().await.remove(&node_id);
     }
 
     /// 仅测试：直接放一条应用检查结果。
@@ -361,15 +360,28 @@ impl AppState {
         if let Some(n) = node {
             self.send_to(n, ServerMsg::RunCancel { run_id }).await;
         }
+        if let Err(e) = groups::walkthrough::report_finished(self).await {
+            tracing::error!("走查记录发回群里失败：{e}");
+        }
         Ok(())
     }
 
     /// 后台定时处理掉线 run 与到期租约。进程里只需要起一个。
     pub fn spawn_housekeeping(&self, every: Duration) -> tokio::task::JoinHandle<()> {
         let (pool, grace) = (self.0.pool.clone(), self.0.cfg.lost_grace);
+        let app = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
+                if let Err(e) = groups::walkthrough::report_finished(&app).await {
+                    tracing::error!("走查记录发回群里失败：{e}");
+                }
+                if let Err(e) = groups::tasks::progress(&app).await {
+                    tracing::error!("推进群里的任务失败：{e}");
+                }
+                if let Err(e) = groups::engine::expire_stale(&app, groups::engine::TURN_TIMEOUT).await {
+                    tracing::error!("清理超时的群发言失败：{e}");
+                }
                 match runs::expire_node_lost(&pool, grace).await {
                     Ok(n) if n > 0 => tracing::warn!("{n} 个 run 因节点掉线超过宽限期，已判受阻"),
                     Ok(_) => {}
@@ -379,6 +391,16 @@ impl AppState {
                     Ok(n) if n > 0 => tracing::warn!("{n} 个回归请求领走后超时没回报，已作废并释放设备"),
                     Ok(_) => {}
                     Err(e) => tracing::error!("清理超时的回归请求失败：{e}"),
+                }
+                match trials::expire_stale(&pool, None).await {
+                    Ok(n) if n > 0 => tracing::warn!("{n} 个试跑领走后超时没回报，已作废并放回账号和手机"),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("清理超时的试跑失败：{e}"),
+                }
+                match script_accounts::expire_stale(&pool).await {
+                    Ok(n) if n > 0 => tracing::warn!("{n} 个脚本自检或回归领的账号超时没放回，已自动放回"),
+                    Ok(_) => {}
+                    Err(_) => tracing::error!("放回超时的脚本账号时数据库操作失败"),
                 }
                 match accounts::expire_leases(&pool, grace).await {
                     Ok(n) if n > 0 => tracing::warn!("已回收 {n} 个到期账号租约"),
@@ -401,8 +423,22 @@ impl AppState {
             let Some(conn) = conns.get(&node_id).filter(|conn| conn.conn_id == conn_id) else { break };
             match self.claim_next(node_id).await {
                 Ok(Some(c)) => {
-                    let limits = limits_for(&c.case);
+                    let limits = if c.kind == protocol::RunKind::Walkthrough {
+                        protocol::Limits { max_steps: groups::walkthrough::MAX_STEPS, timeout_s: groups::walkthrough::TIMEOUT_S }
+                    } else {
+                        limits_for(&c.case)
+                    };
+                    let openai_grant = openai_proxy::grant_for_run(self.pool(), node_id, c.run_id, &c.executor, limits.timeout_s).await.unwrap_or_else(|e| {
+                        tracing::error!(run_id = %c.run_id, "发放 OpenAI 授权失败：{e}");
+                        None
+                    });
                     let assign = RunAssign {
+                        openai_grant,
+                        target: c.target,
+                        // 只有链接入口的执行带网址；装包只对跑 App（含内嵌网页）的执行有意义
+                        package: c.package_url.filter(|_| !c.target.is_ios() && c.web_url.is_none()).map(|url| protocol::AppPackage { task_id: c.task_id, url }),
+                        web_url: c.web_url,
+                        kind: c.kind, self_login: c.self_login,
                         run_id: c.run_id, case: c.case, device_serial: c.device_serial, executor: c.executor, judge: c.judge, extra_judges: c.extra_judges,
                         lease_id: c.lease_id, needs_cleanup: c.needs_cleanup, limits,
                     };
@@ -467,7 +503,7 @@ impl AppState {
                 tracing::warn!(%node_id, run_id = %n.run_id, kind = ?n.kind, "run 需要人工：{}", n.reason);
                 Ok(())
             }
-            NodeMsg::AdminAnswer(answer) => admin::on_answer(pool, &self.0.admin_asks, node_id, answer).await.map_err(Into::into),
+            NodeMsg::GroupTurnDone(done) => groups::engine::on_node_done(self, node_id, done).await.map_err(Into::into),
             NodeMsg::AppsReport(report) => {
                 let mut all = self.0.apps.lock().unwrap();
                 let node = all.entry(node_id).or_default();
@@ -498,9 +534,17 @@ impl AppState {
             tracing::error!(%node_id, "刷新存活时间失败：{e}");
         }
         if freed {
+            if let Err(e) = groups::walkthrough::report_finished(self).await {
+                tracing::error!("走查记录发回群里失败：{e}");
+            }
             self.dispatch(node_id, conn_id).await; // 设备刚空出来，马上派下一个，不等下一轮轮询
         }
         Ok(response)
+    }
+
+    /// 账号加密密钥：没配置时为空（需要账号的 run 和试跑取不到凭证）。
+    pub(crate) fn account_key(&self) -> Option<&accounts::AccountKey> {
+        self.0.accounts.as_ref().map(|a| &a.key)
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -531,7 +575,7 @@ impl AppState {
             });
         }
         let mut out = Vec::new();
-        for r in sqlx::query("select n.id, n.caps, n.online, n.last_seen, u.name as owner from nodes n left join users u on u.id = n.owner_user_id order by n.id").fetch_all(&mut *tx).await? {
+        for r in sqlx::query("select n.id, n.caps, n.online, n.last_seen from nodes n order by n.id").fetch_all(&mut *tx).await? {
             let id: Uuid = r.get("id");
             let caps: serde_json::Value = r.get("caps");
             out.push(NodeView {
@@ -540,7 +584,6 @@ impl AppState {
                 caps: serde_json::from_value(caps).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
                 devices: devices.remove(&id).unwrap_or_default(),
                 last_seen: r.get("last_seen"),
-                owner: r.get("owner"),
             });
         }
         tx.commit().await?;
@@ -548,9 +591,11 @@ impl AppState {
     }
 }
 
-/// 一次执行的限制：最大步数 = 用例步骤数 × 3（至少 10），整体时限 900 秒。规则来自技术验证。
+/// 一次执行的限制：最大步数 = 用例步骤数 × 3（至少 10）；整体时限 = 步骤数 × 60 秒，
+/// 至少 900 秒（技术验证的值）、至多 3600 秒。真机实测约 23 秒一步，长用例不能再被固定 900 秒卡死。
 pub fn limits_for(case: &protocol::CaseSpec) -> protocol::Limits {
-    protocol::Limits { max_steps: (case.steps.len() as u32 * 3).max(10), timeout_s: 900 }
+    let steps = case.steps.len() as u32;
+    protocol::Limits { max_steps: (steps * 3).max(10), timeout_s: (steps * 60).clamp(900, 3600) }
 }
 
 pub fn app(state: AppState) -> Router {
@@ -569,6 +614,7 @@ fn app_with_paths(state: AppState, paths: api::Paths, lan: bool) -> Router {
         .route("/api/projects", get(api_projects))
         .route("/api/projects/{project}/cases", get(api_cases))
         .route("/api/projects/{project}/cases/{code}", get(api_case))
+        .route("/api/node/openai/responses", axum::routing::put(openai_proxy::api_responses).layer(axum::extract::DefaultBodyLimit::max(openai_proxy::MAX_BODY)))
         .route("/api/leases/{lease_id}/credentials", get(api_lease_credentials).head(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .route("/ws/node", get(ws_node))
         .with_state(state.clone())
@@ -705,8 +751,28 @@ async fn api_case(
     }
 }
 
-async fn ws_node(ws: WebSocketUpgrade, State(st): State<AppState>) -> impl IntoResponse {
+/// 单机部署：执行节点只在起服务的这台电脑上。没有连接地址信息（测试里直接调路由）时放行。
+fn from_this_machine(extensions: &axum::http::Extensions) -> bool {
+    extensions.get::<ConnectInfo<SocketAddr>>().is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback())
+}
+
+async fn ws_node(extensions: axum::http::Extensions, ws: WebSocketUpgrade, State(st): State<AppState>) -> axum::response::Response {
+    if !from_this_machine(&extensions) {
+        tracing::warn!("拒绝了从别的电脑连来的执行节点");
+        return (StatusCode::FORBIDDEN, "执行节点只能在起服务的这台电脑上运行").into_response();
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, st))
+}
+
+#[cfg(test)]
+#[test]
+fn 只有本机地址能连节点() {
+    for (peer, ok) in [("127.0.0.1:5", true), ("[::1]:5", true), ("[::ffff:127.0.0.1]:5", true), ("192.168.1.20:5", false), ("10.0.0.3:5", false)] {
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        assert_eq!(from_this_machine(&ext), ok, "{peer}");
+    }
+    assert!(from_this_machine(&axum::http::Extensions::new()));
 }
 
 enum Recv {
@@ -862,12 +928,12 @@ mod credential_auth_tests {
             },
             pool: PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new()),
             accounts: None,
-            review_auth: reviews::ReviewAuth::new(None),
             password_auth: Default::default(),
             conns: Mutex::new(HashMap::new()),
             roles: Default::default(),
             apps: Default::default(),
-            admin_asks: Default::default(),
+            group_turns: Default::default(),
+            openai: std::sync::RwLock::new(openai::OpenAiSettings::configured()),
         }));
         let lease = Uuid::new_v4().to_string();
         for (authorization, status) in [
@@ -902,5 +968,23 @@ mod node_secret_tests {
         assert!(!secret_matches("别的密钥", &hash));
         assert!(!secret_matches("", &hash));
         assert_ne!(new_node_secret(), secret, "每次生成都不同");
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use super::limits_for;
+
+    fn case(steps: usize) -> protocol::CaseSpec {
+        protocol::CaseSpec { code: "C".into(), title: "t".into(), preconditions: vec![], steps: vec!["点".into(); steps], expected: vec![], data: serde_json::json!({}) }
+    }
+
+    #[test]
+    fn 执行时限随步数放大_至少900秒_至多3600秒() {
+        assert_eq!(limits_for(&case(6)).timeout_s, 900);
+        assert_eq!(limits_for(&case(15)).timeout_s, 900);
+        assert_eq!(limits_for(&case(30)).timeout_s, 1800);
+        assert_eq!(limits_for(&case(100)).timeout_s, 3600);
+        assert_eq!((limits_for(&case(2)).max_steps, limits_for(&case(42)).max_steps), (10, 126), "步数上限的规则不变");
     }
 }

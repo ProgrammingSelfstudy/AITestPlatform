@@ -8,7 +8,7 @@
 //! - 节点只能操作自己的 run；非法状态流转明确报错，不静默忽略。
 
 use chrono::{DateTime, Utc};
-use protocol::{
+use protocol::{Target, 
     BlockedReason, CaseSpec, ExecutorDone, FinalResult, JudgeDone, JudgeItem, JudgeOpinions, JudgeStatus, ModelSource, ResumeDecision, ResumeItem, RoleModel, RunBlocked, Step, Verdict,
 };
 use serde_json::Value;
@@ -98,6 +98,7 @@ fn src_str(s: ModelSource) -> &'static str {
         ModelSource::CodexExec => "codex_exec",
         ModelSource::Agy => "agy",
         ModelSource::DeepSeek => "deepseek",
+        ModelSource::OpenAiApi => "openai_api",
     }
 }
 
@@ -147,23 +148,55 @@ pub struct SkippedCase {
     pub reason: String,
 }
 
-/// 条件不足就不跑：返回跳过的原因（中文，直接给人看）。`platforms` 是用例的运行平台，`node_platforms` 是这个节点上登记过的设备平台。
-/// - 运行环境是 h5 / 浏览器：平台还没有这两种执行器，一律跳过；
-/// - 运行环境是 app：节点上一台对应平台的设备都没登记过，跳过（设备只是暂时离线、忙着的不算，会排队等）。
-pub(crate) fn skip_reason(platforms: &[String], node_platforms: &[String]) -> Option<String> {
-    match crate::modules::assets::run_env_of(platforms) {
-        "browser" => return Some("这条用例要在浏览器里跑，平台还没有浏览器执行器，已跳过".into()),
-        "h5" => return Some("这条用例是 H5 页面，平台还没有 H5 执行器，已跳过".into()),
-        _ => {}
+/// 发任务时的选项
+#[derive(Debug, Clone, Default)]
+pub struct TaskOptions {
+    /// 在哪些端跑；空 = 默认（安卓两端，用例没勾安卓就按它自己勾的端）
+    pub targets: Vec<Target>,
+    /// 本次任务用的 web 测试链接；没填用项目配置的
+    pub web_url: Option<String>,
+    /// 本次要装的安卓测试包（APK 直链）；没填不装包
+    pub package_url: Option<String>,
+}
+
+/// 一条用例这次要跑哪些端。
+pub(crate) fn chosen_targets(case: &[Target], wanted: &[Target]) -> Vec<Target> {
+    if !wanted.is_empty() {
+        return case.iter().copied().filter(|t| wanted.contains(t)).collect();
     }
-    let wanted: Vec<String> = platforms.iter().map(|p| p.to_lowercase()).filter(|p| p == "android" || p == "ios").collect();
-    let usable = |p: &str| node_platforms.iter().any(|n| n.eq_ignore_ascii_case(p));
-    let ok = if wanted.is_empty() { !node_platforms.is_empty() } else { wanted.iter().any(|p| usable(p)) };
-    if ok {
-        return None;
+    let android: Vec<Target> = case.iter().copied().filter(|t| !t.is_ios()).collect();
+    if android.is_empty() { case.to_vec() } else { android }
+}
+
+/// 这一端要用哪种设备跑：iOS 两端用节点登记的 iOS 模拟器（`ios`），其余用 Android 设备（`android`）。
+pub(crate) fn device_platform(target: Target) -> &'static str {
+    if target.is_ios() { "ios" } else { "android" }
+}
+
+/// 条件不足就不跑：返回跳过的原因（中文，直接给人看）。
+/// `url` 是这条网页执行实际要打开的地址（只有链接入口才有），`node_platforms` 是这个节点上登记过的设备平台。
+pub(crate) fn skip_reason(target: Target, entry: Option<&str>, url: Option<&str>, needs_account: bool, node_platforms: &[String]) -> Option<String> {
+    if target == Target::IosApp {
+        return Some("iOS App 还没接入，目前只支持 iOS 网页（在 iOS 模拟器的 Safari 里跑），已跳过".into());
     }
-    let need = if wanted.is_empty() { "手机".to_string() } else { wanted.iter().map(|p| if p == "ios" { "iOS" } else { "Android" }).collect::<Vec<_>>().join(" / ") };
-    Some(format!("这条用例要在 {need} 设备上跑，这个节点上还没有登记过这样的设备，已跳过"))
+    let platform = device_platform(target);
+    if !node_platforms.iter().any(|n| n.eq_ignore_ascii_case(platform)) {
+        return Some(if target.is_ios() {
+            "这条用例要在 iOS 模拟器上跑，这个节点上还没有登记过已启动的模拟器，已跳过".into()
+        } else {
+            "这条用例要在 Android 设备上跑，这个节点上还没有登记过这样的设备，已跳过".into()
+        });
+    }
+    if target.is_web() && entry == Some(protocol::targets::WEB_URL) {
+        if url.is_none() {
+            return Some("这条网页用例要打开链接，但项目没配测试链接、发任务时也没填，已跳过".into());
+        }
+        // iOS 模拟器的 Safari 每条用例前会清掉登录状态，可以用平台账号池里的账号；安卓浏览器还不行
+        if needs_account && !target.is_ios() {
+            return Some("安卓手机浏览器里的网页用例暂不支持需要账号的（浏览器里的登录态没法自动清理），已跳过".into());
+        }
+    }
+    None
 }
 
 /// 创建任务：每个用例一个 run（排队），并把用例内容快照进 run。
@@ -174,6 +207,11 @@ pub async fn create_task(pool: &PgPool, t: &NewTask) -> Res<TaskCreated> {
 
 /// 同 `create_task`，另外带「其他判定员」：它们和主判定员同时评审同一份证据，和任务在同一个事务里写入（不会出现被领取了才补上的空档）。
 pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &[RoleModel]) -> Res<TaskCreated> {
+    create_task_by(pool, t, extra_judges, None, &TaskOptions::default()).await
+}
+
+/// 记下发起人（OpenAI 按发起人记账）。
+pub async fn create_task_by(pool: &PgPool, t: &NewTask, extra_judges: &[RoleModel], created_by: Option<Uuid>, options: &TaskOptions) -> Res<TaskCreated> {
     if t.case_codes.is_empty() {
         return Err(RunError::Invalid("至少要选一个用例".into()));
     }
@@ -186,15 +224,20 @@ pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &
             return Err(RunError::Invalid(format!("该节点没有可用的 {}，不能用作{role}（节点现有：{}）", src_str(r.source), have.join("、"))));
         }
     }
-    let project_id: Option<Uuid> = sqlx::query_scalar("select id from projects where name = $1").bind(&t.project).fetch_optional(&mut *tx).await?;
-    let Some(project_id) = project_id else { return Err(RunError::Invalid(format!("没有这个项目：{}", t.project))) };
+    let project: Option<(Uuid, Option<String>)> = sqlx::query_as("select id, web_url from projects where name = $1").bind(&t.project).fetch_optional(&mut *tx).await?;
+    let Some((project_id, project_url)) = project else { return Err(RunError::Invalid(format!("没有这个项目：{}", t.project))) };
+    let web_base = options.web_url.clone().or(project_url);
 
-    let task_id: Uuid = sqlx::query_scalar("insert into tasks (project_id, node_id, executor, judge, extra_judges) values ($1,$2,$3,$4,$5) returning id")
+    let task_id: Uuid = sqlx::query_scalar("insert into tasks (project_id, node_id, executor, judge, extra_judges, created_by, targets, web_url, package_url) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id")
         .bind(project_id)
         .bind(t.node_id)
         .bind(serde_json::to_value(&t.executor).expect("可序列化"))
         .bind(serde_json::to_value(&t.judge).expect("可序列化"))
         .bind(serde_json::to_value(extra_judges).expect("可序列化"))
+        .bind(created_by)
+        .bind(protocol::targets::codes(&options.targets))
+        .bind(&web_base)
+        .bind(&options.package_url)
         .fetch_one(&mut *tx)
         .await?;
     let mut run_ids = vec![];
@@ -203,7 +246,7 @@ pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &
     // 这个节点上登记过的设备平台（不管现在在线还是忙）：判断用例要的设备有没有
     let node_platforms: Vec<String> = sqlx::query_scalar("select distinct platform from devices where node_id = $1").bind(t.node_id).fetch_all(&mut *tx).await?;
     for code in &t.case_codes {
-        let Some(r) = sqlx::query("select id, status, blocked_reason, version, review_status, platforms, account_identity from test_cases where project_id = $1 and code = $2").bind(project_id).bind(code).fetch_optional(&mut *tx).await? else {
+        let Some(r) = sqlx::query("select id, status, blocked_reason, version, review_status, platforms, web_entry, web_url, account_identity from test_cases where project_id = $1 and code = $2").bind(project_id).bind(code).fetch_optional(&mut *tx).await? else {
             problems.push(format!("{code} 不存在"));
             continue;
         };
@@ -219,10 +262,10 @@ pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &
             problems.push(format!("{code} 还没有通过复核和人工确认（当前：{review}）"));
             continue;
         }
-        // 用例指定了账号身份：账号池里至少要有一个这个身份的账号，否则永远领不到，不如创建时就说清楚
+        // 用例指定了用户类型：账号池里至少要有一个这个身份的账号，否则永远领不到，不如创建时就说清楚
         let account_identity: Option<String> = r.get("account_identity");
         if let Some(identity) = &account_identity {
-            let has: bool = sqlx::query_scalar("select exists(select 1 from test_accounts where project_id = $1 and identity = $2)")
+            let has: bool = sqlx::query_scalar("select exists(select 1 from test_accounts where project_id = $1 and $2 = any(identities))")
                 .bind(project_id)
                 .bind(identity)
                 .fetch_one(&mut *tx)
@@ -234,38 +277,61 @@ pub async fn create_task_with_judges(pool: &PgPool, t: &NewTask, extra_judges: &
         }
         let case_id: Uuid = r.get("id");
         let (spec, version) = crate::cases::spec_by_id(&mut tx, case_id).await?;
-        // 条件不足：不派发，记一条已结束的「已跳过」run，原因写清楚
-        if let Some(reason) = skip_reason(&r.get::<Vec<String>, _>("platforms"), &node_platforms) {
-            let id: Uuid = sqlx::query_scalar(
-                "insert into runs (task_id, case_id, case_version, case_spec, node_id, status, final_result, blocked_reason, executor_reason, finished_at)
-                 values ($1,$2,$3,$4,$5,'blocked','blocked','skipped',$6,now()) returning id",
-            )
-            .bind(task_id)
-            .bind(case_id)
-            .bind(version)
-            .bind(serde_json::to_value(&spec).expect("可序列化"))
-            .bind(t.node_id)
-            .bind(&reason)
-            .fetch_one(&mut *tx)
-            .await?;
-            run_ids.push(id);
-            skipped.push(SkippedCase { code: code.clone(), reason });
+        let platforms: Vec<String> = r.get("platforms");
+        let case_targets = protocol::targets::targets_of(&platforms);
+        let targets = chosen_targets(&case_targets, &options.targets);
+        if targets.is_empty() {
+            skipped.push(SkippedCase { code: code.clone(), reason: format!("用例没勾所选的端（用例的端：{}），没有执行", protocol::targets::labels(&case_targets)) });
             continue;
         }
-        let id: Uuid = sqlx::query_scalar("insert into runs (task_id, case_id, case_version, case_spec, node_id, account_identity) values ($1,$2,$3,$4,$5,$6) returning id")
-            .bind(task_id)
-            .bind(case_id)
-            .bind(version)
-            .bind(serde_json::to_value(&spec).expect("可序列化"))
-            .bind(t.node_id)
-            .bind(&account_identity)
-            .fetch_one(&mut *tx)
-            .await?;
-        run_ids.push(id);
+        let entry: Option<String> = r.get::<Option<String>, _>("web_entry").or_else(|| protocol::targets::implied_entry(&platforms).map(str::to_string));
+        let case_url: Option<String> = r.get("web_url");
+        let needs_account = account_identity.is_some() || serde_json::to_string(&spec).expect("可序列化").contains("{{account.");
+        for target in targets {
+            // 只有「链接」入口的网页执行才带网址
+            let url = (target.is_web() && entry.as_deref() == Some(protocol::targets::WEB_URL))
+                .then(|| crate::cases::resolve_web_url(case_url.as_deref(), web_base.as_deref()))
+                .flatten();
+            // 条件不足：不派发，记一条已结束的「已跳过」run，原因写清楚
+            if let Some(reason) = skip_reason(target, entry.as_deref(), url.as_deref(), needs_account, &node_platforms) {
+                let id: Uuid = sqlx::query_scalar(
+                    "insert into runs (task_id, case_id, case_version, case_spec, node_id, status, final_result, blocked_reason, executor_reason, finished_at, target, web_url)
+                     values ($1,$2,$3,$4,$5,'blocked','blocked','skipped',$6,now(),$7,$8) returning id",
+                )
+                .bind(task_id)
+                .bind(case_id)
+                .bind(version)
+                .bind(serde_json::to_value(&spec).expect("可序列化"))
+                .bind(t.node_id)
+                .bind(&reason)
+                .bind(target.code())
+                .bind(&url)
+                .fetch_one(&mut *tx)
+                .await?;
+                run_ids.push(id);
+                skipped.push(SkippedCase { code: code.clone(), reason: format!("{}：{reason}", target.label()) });
+                continue;
+            }
+            let id: Uuid = sqlx::query_scalar("insert into runs (task_id, case_id, case_version, case_spec, node_id, account_identity, target, web_url) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id")
+                .bind(task_id)
+                .bind(case_id)
+                .bind(version)
+                .bind(serde_json::to_value(&spec).expect("可序列化"))
+                .bind(t.node_id)
+                .bind(&account_identity)
+                .bind(target.code())
+                .bind(&url)
+                .fetch_one(&mut *tx)
+                .await?;
+            run_ids.push(id);
+        }
     }
     if !problems.is_empty() {
         // 任何一个用例有问题就整个任务不创建（事务回滚）
         return Err(RunError::Invalid(format!("不能创建任务：{}", problems.join("；"))));
+    }
+    if run_ids.is_empty() {
+        return Err(RunError::Invalid("所选的端和这些用例对不上，没有可执行的内容".into()));
     }
     tx.commit().await?;
     Ok(TaskCreated { task_id, run_ids, skipped })
@@ -296,6 +362,9 @@ pub async fn skip_account_runs(pool: &PgPool, task_id: Uuid) -> Res<Vec<SkippedC
 pub struct Claimed {
     pub run_id: Uuid,
     pub task_id: Uuid,
+    pub target: Target,
+    pub web_url: Option<String>,
+    pub package_url: Option<String>,
     pub device_id: Uuid,
     pub device_serial: String,
     pub case: CaseSpec,
@@ -306,6 +375,9 @@ pub struct Claimed {
     pub extra_judges: Vec<RoleModel>,
     pub lease_id: Option<Uuid>,
     pub needs_cleanup: bool,
+    pub kind: protocol::RunKind,
+    /// 走查时由执行员自己登录，setup 不代劳
+    pub self_login: bool,
 }
 
 /// 给节点领取最早可派发的 run，设备和所需的账号一起分配。
@@ -319,7 +391,10 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
     'queued: loop {
         let mut tx = pool.begin().await?;
         let run = sqlx::query(
-            "select r.id, r.task_id, r.case_version, r.case_spec, r.seq, t.executor, t.judge, t.extra_judges,
+            "select r.id, r.task_id, r.case_version, r.case_spec, r.seq, t.executor, t.judge, t.extra_judges, r.kind, r.target, r.web_url, t.package_url,
+                    -- 走查自己摸登录；登录类用例（起始状态 logged_out）也从未登录开始，账号交给执行员自己输入
+                    coalesce((select w.self_login from walkthroughs w where w.run_id = r.id),
+                             (select c.start_state = 'logged_out' from test_cases c where c.id = r.case_id), false) as self_login,
                     (strpos(r.case_spec::text, '{{account.') > 0 or r.account_identity is not null) as needs_account
              from runs r join tasks t on t.id = r.task_id
              where r.node_id = $1 and r.status = 'queued' and r.seq > $2
@@ -330,6 +405,9 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
         let Some(run) = run else { return Ok(None) };
         let run_id: Uuid = run.get("id");
         let accounts = accounts.filter(|_| run.get("needs_account"));
+        // 只派给这一端对应平台的设备：iOS 端用 iOS 模拟器，其余用 Android 设备
+        let run_target = Target::parse(&run.get::<String, _>("target")).map_or(Target::AndroidApp, |t| t.0);
+        let platform = device_platform(run_target);
         let mut after_serial: Option<String> = None;
         let (device_id, device_serial, lease) = loop {
             // 每次只锁一台设备。借不到账号就回滚到保存点，并发领取可继续使用这台设备。
@@ -338,20 +416,21 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
                 "select d.id, d.serial from devices d join nodes n on n.id = d.node_id
                  where d.node_id = $1 and n.online and d.status = 'idle'
                    and ($2::text is null or d.serial > $2)
+                   and lower(d.platform) = $3
                    and not exists (select 1 from runs x where x.device_id = d.id and x.status in ('assigned','running','judging','node_lost'))
                    and not exists (select 1 from regression_requests q where q.node_id = d.node_id and q.serial = d.serial and q.status = 'running')
+                   and not exists (select 1 from trial_runs t where t.node_id = d.node_id and t.serial = d.serial and t.status = 'running')
                  order by d.serial for update of d skip locked limit 1",
             )
             .bind(node_id)
             .bind(after_serial.as_deref())
+            .bind(platform)
             .fetch_optional(&mut *attempt)
             .await?;
             let Some((device_id, serial)) = device else {
                 attempt.rollback().await?;
-                if after_serial.is_none() {
-                    return Ok(None);
-                }
-                // 这些设备都借不到账号，跳过这个 run 并继续检查队列。
+                // 这个平台的设备都忙（或都借不到账号）：跳过这个 run，继续看队列里后面的，
+                // 免得排在前面的 iOS 用例挡住空着的 Android 手机（反过来也一样）。
                 after_seq = run.get("seq");
                 tx.rollback().await?;
                 continue 'queued;
@@ -385,6 +464,9 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
         let claimed = Claimed {
             run_id,
             task_id: run.get("task_id"),
+            target: run_target,
+            web_url: run.get("web_url"),
+            package_url: run.get("package_url"),
             device_id,
             device_serial,
             case: serde_json::from_value(run.get::<Value, _>("case_spec")).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
@@ -394,6 +476,8 @@ pub(crate) async fn claim_next_with_accounts(pool: &PgPool, node_id: Uuid, accou
             extra_judges: serde_json::from_value(run.get::<Value, _>("extra_judges")).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
             lease_id,
             needs_cleanup: lease.is_some_and(|l| l.needs_cleanup),
+            kind: if run.get::<String, _>("kind") == "walkthrough" { protocol::RunKind::Walkthrough } else { protocol::RunKind::Case },
+            self_login: run.get("self_login"),
         };
         tx.commit().await?;
         return Ok(Some(claimed));
@@ -678,7 +762,7 @@ pub async fn judge_done(pool: &PgPool, node_id: Uuid, j: &JudgeDone) -> Res<Judg
         .bind(final_str(computed))
         .execute(&mut *tx)
         .await?;
-    release_resources(&mut tx, j.run_id, false).await?;
+    release_resources(&mut tx, j.run_id, j.cleanup_failed).await?;
     tx.commit().await?;
     Ok(JudgeOutcome { final_result: computed, overridden })
 }
@@ -823,17 +907,26 @@ pub struct RunView {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub device_serial: Option<String>,
+    /// 这次执行跑的端
+    pub target: String,
+    /// 链接入口打开的网址（给页面的是去掉查询串的）
+    pub web_url: Option<String>,
 }
 
 pub async fn task_runs(pool: &PgPool, task_id: Uuid) -> Result<Vec<RunView>, sqlx::Error> {
-    sqlx::query_as(
+    let mut runs: Vec<RunView> = sqlx::query_as(
         "select r.id as run_id, r.case_spec->>'code' as code, r.status, r.executor_result, r.judge_status,
-                r.final_result, r.blocked_reason, r.case_version, r.queued_at, r.started_at, r.finished_at, d.serial as device_serial
+                r.final_result, r.blocked_reason, r.case_version, r.queued_at, r.started_at, r.finished_at, d.serial as device_serial,
+                r.target, r.web_url
          from runs r left join devices d on d.id = r.device_id where r.task_id = $1 order by r.seq",
     )
     .bind(task_id)
     .fetch_all(pool)
-    .await
+    .await?;
+    for run in &mut runs {
+        run.web_url = run.web_url.as_deref().map(crate::cases::shown_url);
+    }
+    Ok(runs)
 }
 
 #[cfg(test)]

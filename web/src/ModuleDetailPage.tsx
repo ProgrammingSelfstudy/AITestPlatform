@@ -1,4 +1,5 @@
 import { Alert, Button, Empty, Input, Modal, Skeleton, Tabs } from "antd";
+import { currentProject } from "./project";
 import type { ComponentType } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -6,11 +7,13 @@ import {
   decideCase,
   fetchModuleCases,
   fetchModules,
+  resumeCasegenRequest,
   type LatestRun,
   type ModuleCase,
   type ModuleView,
   type ReviewStatus,
 } from "./api";
+import GroupChat from "./GroupChat";
 import ModuleCases from "./ModuleCases";
 import ModuleRecordings from "./ModuleRecordings";
 import ModuleResults from "./ModuleResults";
@@ -20,16 +23,16 @@ import { readReviewToken, rememberReviewToken, writeTokenAction } from "./review
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { formatDate, formatTime, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
-import IdentityHint from "./IdentityHint";
 import { useRememberedUserName } from "./identity";
+import type { Target } from "./targets";
 import "./modules.css";
 
-const project = "hafa";
 
 // NewTaskDialog 将新增 initialCases?: string[] 属性；利用函数参数逆变保持严格模式兼容
 const TaskDialogWithCases: ComponentType<{
   onClose: () => void;
   initialCases?: string[];
+  initialTargets?: Target[];
 }> = NewTaskDialog;
 
 type BadgeTone = "pass" | "fail" | "unc" | "blk" | "run" | "que" | "can" | "lost" | "reviewed";
@@ -190,6 +193,20 @@ function getCaseRunDisplay(run: LatestRun | null): {
   };
 }
 
+/** 生成倒计时：从当前这一步开始计时起，到时限还剩多久；一条用例入库后下一条重新计时 */
+function StepCountdown({ startedAt, timeoutS }: { startedAt: string; timeoutS: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const left = Math.floor(timeoutS - (now - new Date(startedAt).getTime()) / 1000);
+  if (left <= 0) return <span className="mod-step-detail">本步已超过时限，等待节点回报</span>;
+  const mm = String(Math.floor(left / 60)).padStart(2, "0");
+  const ss = String(left % 60).padStart(2, "0");
+  return <span className="mod-step-detail" data-testid="casegen-countdown">本步剩余 {mm}:{ss}</span>;
+}
+
 type StepVisual = "done" | "active" | "error" | "pending";
 
 interface FlowStepItem {
@@ -199,12 +216,18 @@ interface FlowStepItem {
   state: StepVisual;
   stateText: string;
   errorDetail?: string;
+  /** 生成中：当前这一步的开始时间和时限（秒），用来显示倒计时 */
+  countdown?: { startedAt: string; timeoutS: number };
+  /** 生成没做完（部分完成或失败）：可以点「继续生成」，已生成的保留 */
+  resumeRequestId?: string;
 }
 
 function buildFlowSteps(mod: ModuleView, cases: ModuleCase[]): FlowStepItem[] {
   const req = mod.latest_request;
   const reqFailed = req?.status === "failed";
+  const reqPartial = req?.status === "partial";
   const reqRunning = req?.status === "queued" || req?.status === "running";
+  const progress = req && (req.total ?? 0) > 0 ? ` ${req.done ?? 0}/${req.total}` : "";
   const reqCancelled = req?.status === "cancelled";
 
   const hasCases = mod.case_count > 0 || cases.length > 0;
@@ -233,6 +256,17 @@ function buildFlowSteps(mod: ModuleView, cases: ModuleCase[]): FlowStepItem[] {
       state: "error",
       stateText: "生成失败",
       errorDetail: req?.detail || "服务端未返回失败原因",
+      resumeRequestId: req?.id,
+    };
+  } else if (reqPartial) {
+    step2 = {
+      key: "generate",
+      num: 2,
+      label: "生成",
+      state: "error",
+      stateText: `生成未完成${progress}`,
+      errorDetail: req?.detail || "有用例没有生成完",
+      resumeRequestId: req?.id,
     };
   } else if (reqRunning) {
     step2 = {
@@ -240,7 +274,11 @@ function buildFlowSteps(mod: ModuleView, cases: ModuleCase[]): FlowStepItem[] {
       num: 2,
       label: "生成",
       state: "active",
-      stateText: req?.status === "queued" ? "排队中" : "生成中",
+      stateText: req?.status === "queued" ? "排队中" : `生成中${progress}`,
+      countdown:
+        req?.status === "running" && req.step_started_at && req.step_timeout_s
+          ? { startedAt: req.step_started_at, timeoutS: req.step_timeout_s }
+          : undefined,
     };
   } else if (hasCases || req?.status === "finished") {
     step2 = {
@@ -447,7 +485,8 @@ function PipeArrow({ lit }: { lit: boolean }) {
 
 type WriteIntent =
   | { kind: "decide"; code: string; decision: "approve" | "reject"; note: string }
-  | { kind: "bulk_approve" };
+  | { kind: "bulk_approve" }
+  | { kind: "resume_generate"; requestId: string };
 
 type ReviewFilter = "all" | ReviewStatus;
 
@@ -458,8 +497,8 @@ interface DecisionModalState {
 }
 
 export default function ModuleDetailPage({ id }: { id: string }) {
-  // 「我是谁」在本浏览器记 30 天。
-  const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();
+  // 当前登录的账号（右上角切换）。
+  const { name: userName } = useRememberedUserName();
   const trimmedName = userName.trim();
   // 页面分区：概览与复核（原来的内容）/ UI 图 / 测试用例 / 录屏 / 测试结果
   const [tab, setTab] = useState("overview");
@@ -467,7 +506,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
   // 轮询模块列表（找到当前 id），防闪烁缓存
   const modsCacheRef = useRef<{ sig: string; data: ModuleView[] } | null>(null);
   const loadModules = useCallback(async (signal: AbortSignal): Promise<ModuleView[]> => {
-    const next = await fetchModules(project, signal);
+    const next = await fetchModules(currentProject(), signal);
     const sig = JSON.stringify(next);
     if (modsCacheRef.current && modsCacheRef.current.sig === sig) {
       return modsCacheRef.current.data;
@@ -517,6 +556,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
   const [reviewPanelExpanded, setReviewPanelExpanded] = useState(false);
   const [taskDialogOpen, setTaskDialogOpen] = useState(false);
   const [taskInitialCases, setTaskInitialCases] = useState<string[] | null>(null);
+  const [taskTargets, setTaskTargets] = useState<Target[] | undefined>(undefined);
 
   // 批准（needs_human 必填备注）/ 拒绝（可选备注）弹窗
   const [decisionModal, setDecisionModal] = useState<DecisionModalState | null>(null);
@@ -648,7 +688,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
   async function executeWrite(intent: WriteIntent, enteredToken?: string) {
     if (submitLock.current || (pendingWrite && enteredToken === undefined)) return;
     if (!trimmedName) {
-      setActionError("请先填「我是谁」（只有发起该模块生成请求的人才能批准或拒绝）");
+      setActionError("请先在右上角登录（只有发起该模块生成请求的人才能批准或拒绝）");
       return;
     }
 
@@ -667,13 +707,16 @@ export default function ModuleDetailPage({ id }: { id: string }) {
 
     submitLock.current = true;
     setPendingWrite(null);
-    setBusyKey(intent.kind === "bulk_approve" ? "bulk_approve" : `${intent.decision}:${intent.code}`);
+    setBusyKey(intent.kind === "bulk_approve" ? "bulk_approve" : intent.kind === "resume_generate" ? "resume_generate" : `${intent.decision}:${intent.code}`);
     setActionNotice(null);
 
     try {
       if (intent.kind === "bulk_approve") {
         const count = await approveReviewed(id, token, trimmedName);
         setActionNotice(`已一键批准 ${count} 条评审员认为没问题的用例。`);
+      } else if (intent.kind === "resume_generate") {
+        await resumeCasegenRequest(intent.requestId, token, trimmedName);
+        setActionNotice("已重新排队：只生成还没生成的用例，已经生成的不会重复生成。");
       } else {
         await decideCase(id, intent.code, intent.decision, intent.note, token, trimmedName);
         setActionNotice(
@@ -696,7 +739,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
     setActionError(null);
     setActionNotice(null);
     if (!trimmedName) {
-      setActionError("请先填「我是谁」再批准用例");
+      setActionError("请先在右上角登录再批准用例");
       return;
     }
     if (caseItem.review_status === "needs_human") {
@@ -712,7 +755,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
     setActionError(null);
     setActionNotice(null);
     if (!trimmedName) {
-      setActionError("请先填「我是谁」再拒绝用例");
+      setActionError("请先在右上角登录再拒绝用例");
       return;
     }
     setDecisionModal({ caseItem, decision: "reject", requireNote: false });
@@ -743,7 +786,7 @@ export default function ModuleDetailPage({ id }: { id: string }) {
     setActionError(null);
     setActionNotice(null);
     if (!trimmedName) {
-      setActionError("请先填「我是谁」再一键批准");
+      setActionError("请先在右上角登录再一键批准");
       return;
     }
     if (reviewCounts.reviewed_ok === 0) return;
@@ -792,36 +835,6 @@ export default function ModuleDetailPage({ id }: { id: string }) {
 
   const isTesting = currentModule.active_runs > 0;
   const flowSteps = buildFlowSteps(currentModule, cases);
-
-  // 共用的「我是谁」输入块
-  const tokenBar = (
-    <div className="mod-token-bar">
-      <div className="mod-token-field">
-        <label className="mod-token-label" htmlFor="mod-detail-user-token">
-          我是谁
-        </label>
-        <Input
-          id="mod-detail-user-token"
-          aria-label="我是谁"
-          autoComplete="off"
-          maxLength={40}
-          allowClear
-          disabled={busy}
-          value={userName}
-          placeholder="你的名字（批准或拒绝用例要用）"
-          onChange={(event) => {
-            setUserName(event.target.value);
-            if (actionError) setActionError(null);
-          }}
-        />
-      </div>
-      <div className="mod-token-note">
-        <IdentityHint userName={userName} expiresAt={nameExpiresAt} nameProblem={actionError} onForget={forgetName}
-          onCreated={setUserName} onLogin={() => setActionError(null)} />{" "}
-        数据大家都能看；批准或拒绝用例只有发起这个模块生成请求的人能做。
-      </div>
-    </div>
-  );
 
   // 共用的用例复核列表（普通布局直接渲染，指挥台布局放在下方可折叠区确保不丢失功能）
   const reviewContent = (
@@ -1038,8 +1051,20 @@ export default function ModuleDetailPage({ id }: { id: string }) {
             </div>
             <span className="mod-step-state">{step.stateText}</span>
           </div>
+          {step.countdown && <StepCountdown {...step.countdown} />}
           {step.errorDetail && (
             <div className="mod-step-detail mod-wrap-text">{step.errorDetail}</div>
+          )}
+          {step.resumeRequestId && (
+            <Button
+              size="small"
+              type="primary"
+              style={{ marginTop: 8 }}
+              disabled={busy}
+              onClick={() => void executeWrite({ kind: "resume_generate", requestId: step.resumeRequestId! })}
+            >
+              继续生成（只生成没生成的）
+            </Button>
           )}
         </div>
       ))}
@@ -1088,16 +1113,19 @@ export default function ModuleDetailPage({ id }: { id: string }) {
           { key: "cases", label: `测试用例（${cases.length}）` },
           { key: "recordings", label: "录屏" },
           { key: "results", label: "测试结果" },
+          { key: "admin", label: "模块群" },
         ]}
       />
-      {tab === "shots" && <>{tokenBar}<ModuleShots moduleId={id} userName={userName} /></>}
-      {tab === "cases" && <>{tokenBar}<ModuleCases moduleId={id} cases={cases} userName={userName} onChanged={reloadAll} /></>}
+      {tab === "shots" && <><ModuleShots moduleId={id} userName={userName} /></>}
+      {tab === "cases" && <><ModuleCases moduleId={id} cases={cases} userName={userName} onChanged={reloadAll} /></>}
       {tab === "recordings" && <ModuleRecordings moduleId={id} />}
+      {tab === "admin" && <GroupChat key={id} moduleId={id} />}
       {tab === "results" && (
         <ModuleResults
           cases={cases}
-          onRerun={(codes) => {
+          onRerun={(codes, targets) => {
             setTaskInitialCases(codes);
+            setTaskTargets(targets);
             setTaskDialogOpen(true);
           }}
         />
@@ -1462,7 +1490,6 @@ export default function ModuleDetailPage({ id }: { id: string }) {
             {reviewPanelExpanded && (
               <div style={{ borderTop: "1px solid var(--border-hairline)" }}>
                 <div style={{ padding: "12px 20px", borderBottom: "1px solid var(--border-hairline)" }}>
-                  {tokenBar}
                 </div>
                 {reviewContent}
               </div>
@@ -1484,6 +1511,11 @@ export default function ModuleDetailPage({ id }: { id: string }) {
                     <span className="mod-badge mod-tone-fail">
                       <span className="mod-badge-dot" aria-hidden="true" />
                       生成失败
+                    </span>
+                  ) : currentModule.latest_request?.status === "partial" ? (
+                    <span className="mod-badge mod-tone-unc">
+                      <span className="mod-badge-dot" aria-hidden="true" />
+                      生成未完成
                     </span>
                   ) : currentModule.latest_request?.status === "queued" ||
                     currentModule.latest_request?.status === "running" ? (
@@ -1545,7 +1577,6 @@ export default function ModuleDetailPage({ id }: { id: string }) {
 
           {alertsBlock}
 
-          {tokenBar}
 
           <section className="mod-panel" aria-label="用例复核列表">
             <div className="mod-panel-head">
@@ -1625,7 +1656,9 @@ export default function ModuleDetailPage({ id }: { id: string }) {
       {taskDialogOpen && (
         <TaskDialogWithCases
           initialCases={taskInitialCases ?? approvedCodes}
+          initialTargets={taskTargets}
           onClose={() => {
+            setTaskTargets(undefined);
             setTaskDialogOpen(false);
             setTaskInitialCases(null);
             reloadAll();

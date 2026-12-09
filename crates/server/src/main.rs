@@ -85,6 +85,8 @@ async fn import_accounts(args: &[String]) -> anyhow::Result<()> {
 async fn create_task(args: &[String]) -> anyhow::Result<()> {
     use protocol::{ModelSource, RoleModel};
     let (mut node, mut cases, mut project, mut model, mut effort, mut judge_model, mut user) = (None, None, "hafa".to_string(), None, None, None, None);
+    // 执行员来源（默认 agy）和要跑的端（默认按用例），用 JSON 里的写法：openai_api、ios_web
+    let (mut source, mut targets) = (ModelSource::Agy, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} 后面要跟一个值"));
@@ -96,7 +98,13 @@ async fn create_task(args: &[String]) -> anyhow::Result<()> {
             "--effort" => effort = Some(val("--effort")?),
             "--judge-model" => judge_model = Some(val("--judge-model")?),
             "--user" => user = Some(val("--user")?),
-            other => bail!("不认识的参数 {other}。用法：server create-task --user <用户名> --node <id> --cases TC-04,TC-05 [--project 名] [--executor-model 模型] [--effort 强度]"),
+            "--executor-source" => source = serde_json::from_value(serde_json::Value::String(val("--executor-source")?)).context("--executor-source 不认识")?,
+            "--targets" => {
+                for code in val("--targets")?.split(',') {
+                    targets.push(serde_json::from_value(serde_json::Value::String(code.trim().into())).with_context(|| format!("不认识的端 {code}"))?);
+                }
+            }
+            other => bail!("不认识的参数 {other}。用法：server create-task --user <用户名> --node <id> --cases TC-04,TC-05 [--project 名] [--executor-source openai_api] [--executor-model 模型] [--effort 强度] [--judge-model 模型] [--targets ios_web]"),
         }
     }
     let node_id: uuid::Uuid = node.context("缺少 --node")?.parse().context("--node 不是合法的 id")?;
@@ -104,25 +112,72 @@ async fn create_task(args: &[String]) -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL").context("请设置 DATABASE_URL")?;
     let pool = PgPoolOptions::new().max_connections(2).connect(&database_url).await.context("连接数据库失败")?;
     server::migrate(&pool).await.context("跑迁移失败")?;
-    // 规则 9：任务只能发到发起人自己的节点
-    let user_name = user.context("缺少 --user <用户名>（任务只能发到发起人自己的节点）")?;
+    let user_name = user.context("缺少 --user <用户名>")?;
     let user_id = server::users::user_by_name(&pool, &user_name).await?.with_context(|| format!("没有这个用户：{user_name}（先用 server create-user 创建）"))?;
-    if server::users::check_node_owner(&pool, node_id, user_id).await? == server::users::NodeOwner::NotYours {
-        bail!("节点 {node_id} 不属于用户 {user_name}，不能用它的节点发起任务");
-    }
-    let t = server::runs::create_task(
+    let mut t = server::runs::create_task_by(
         &pool,
         &server::runs::NewTask {
             project,
             node_id,
             case_codes,
-            executor: RoleModel { source: ModelSource::CodexExec, model, effort },
+            executor: RoleModel { source, model, effort },
             judge: RoleModel { source: ModelSource::ClaudeCli, model: judge_model, effort: None },
         },
+        &[],
+        // 记发起人：OpenAI 调用按发起人记账，页面上也显示是谁发起的
+        Some(user_id),
+        &server::runs::TaskOptions { targets, ..Default::default() },
     )
     .await?;
+    t.skipped.extend(server::runs::skip_account_runs(&pool, t.task_id).await?);
+    for s in &t.skipped {
+        println!("跳过：{s:?}");
+    }
     println!("任务 {} 已创建，{} 个 run：{:?}", t.task_id, t.run_ids.len(), t.run_ids);
     Ok(())
+}
+
+/// `server create-admin --name <名字>`：在服务器上建一个管理员账号（页面建账号要先有管理员）。
+/// 密码从标准输入读一行，终端里输入时不回显；不接受命令行参数传密码，免得进命令历史。
+async fn create_admin(args: &[String]) -> anyhow::Result<()> {
+    let name = match args {
+        [flag, name] if flag == "--name" => server::users::clean_name(name).context("名字要 1 到 40 个字，不能有换行等控制字符")?,
+        _ => bail!("用法：server create-admin --name <名字>"),
+    };
+    let database_url = std::env::var("DATABASE_URL").context("请设置 DATABASE_URL")?;
+    let pool = PgPoolOptions::new().max_connections(2).connect(&database_url).await.context("连接数据库失败")?;
+    server::migrate(&pool).await.context("跑迁移失败")?;
+    let password = read_password()?;
+    let (min, max) = (server::users::MIN_PASSWORD_CHARS, server::users::MAX_PASSWORD_CHARS);
+    if !(min..=max).contains(&password.chars().count()) {
+        bail!("密码要 {min} 到 {max} 个字符");
+    }
+    if !server::users::create_admin(&pool, &name, &password).await? {
+        bail!("「{name}」已经有人用了，换一个名字");
+    }
+    println!("管理员账号「{name}」已创建");
+    Ok(())
+}
+
+fn read_password() -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    let echo = |flag: &str| std::process::Command::new("stty").arg(flag).status().is_ok_and(|s| s.success());
+    if terminal {
+        eprint!("密码：");
+        if !echo("-echo") {
+            bail!("关不掉终端回显，没有读密码");
+        }
+    }
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    if terminal {
+        echo("echo");
+        eprintln!();
+    }
+    read.context("读密码失败")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// `server create-user --name <名字>`：创建用户并打印个人令牌（只显示这一次，库里只存摘要）。
@@ -211,6 +266,10 @@ async fn main() -> anyhow::Result<()> {
         return create_task(&args[1..]).await;
     }
 
+    if args.first().map(String::as_str) == Some("create-admin") {
+        return create_admin(&args[1..]).await;
+    }
+
     if args.first().map(String::as_str) == Some("create-user") {
         return create_user(&args[1..]).await;
     }
@@ -248,7 +307,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("无法监听 {bind}"))?;
     tracing::info!("平台服务端已启动：http://{bind}");
     state.spawn_housekeeping(Duration::from_secs(30));
-    axum::serve(listener, if allow_lan { server::app_lan(state) } else { app(state) }).await?;
+    // 需求文档摘要：没选摘要角色就只是空转
+    server::doc_summary::spawn(state.clone());
+    let router = if allow_lan { server::app_lan(state) } else { app(state) };
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 

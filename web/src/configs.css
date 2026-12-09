@@ -17,3 +17,4 @@
 .flow-editor-meta { font-size: 12px; color: var(--text-secondary); }
 .flow-editor-hint { font-size: 12px; color: var(--text-secondary); }
 .flow-editor-switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+.config-switch { display: flex; align-items: center; gap: 8px; }

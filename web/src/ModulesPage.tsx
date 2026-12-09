@@ -1,12 +1,15 @@
 import { Button, Skeleton } from "antd";
+import { currentProject } from "./project";
 import { useCallback, useRef, useState } from "react";
 import { fetchModules, type ModuleView } from "./api";
+import Decisions from "./Decisions";
 import GenerateDialog from "./GenerateDialog";
+import ProjectDocsDialog from "./ProjectDocsDialog";
+import ProjectSettingsDialog from "./ProjectSettingsDialog";
 import { formatDate, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
 import "./modules.css";
 
-const project = "hafa";
 
 type StageTone = "pass" | "fail" | "unc" | "run" | "que" | "can";
 
@@ -28,12 +31,22 @@ function deriveModuleStage(mod: ModuleView): ModuleStageInfo {
     };
   }
   const reqStatus = mod.latest_request?.status;
+  const req = mod.latest_request;
+  const progress = req && (req.total ?? 0) > 0 ? `已生成 ${req.done ?? 0}/${req.total} 条` : undefined;
   if (reqStatus === "queued" || reqStatus === "running") {
     return {
       text: "生成中",
       tone: "run",
       pulse: true,
-      subHint: reqStatus === "queued" ? "生成任务排队中" : "正在生成与复核用例",
+      subHint: progress ?? (reqStatus === "queued" ? "生成任务排队中" : "正在生成与复核用例"),
+    };
+  }
+  if (reqStatus === "partial") {
+    return {
+      text: "生成未完成",
+      tone: "unc",
+      pulse: false,
+      subHint: `${progress ?? "部分已生成"}，进模块可继续生成`,
     };
   }
   if (reqStatus === "failed") {
@@ -77,11 +90,13 @@ function deriveModuleStage(mod: ModuleView): ModuleStageInfo {
 
 export default function ModulesPage() {
   const [showGenerate, setShowGenerate] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showDocs, setShowDocs] = useState(false);
 
   // 防闪烁轮询：数据未变化时复用旧数组引用，避免骨架屏或列表重绘闪动
   const cacheRef = useRef<{ sig: string; data: ModuleView[] } | null>(null);
   const loadModules = useCallback(async (signal: AbortSignal): Promise<ModuleView[]> => {
-    const next = await fetchModules(project, signal);
+    const next = await fetchModules(currentProject(), signal);
     const sig = JSON.stringify(next);
     if (cacheRef.current && cacheRef.current.sig === sig) {
       return cacheRef.current.data;
@@ -94,13 +109,20 @@ export default function ModulesPage() {
 
   return (
     <div className="mod-page">
+      <Decisions />
+      {showSettings && <ProjectSettingsDialog project={currentProject()} onClose={() => setShowSettings(false)} />}
+      {showDocs && <ProjectDocsDialog project={currentProject()} onClose={() => { setShowDocs(false); reload(); }} />}
       <header className="mod-list-header">
         <div className="mod-list-title-group">
           <h1 className="mod-list-title">模块</h1>
         </div>
-        <Button type="primary" onClick={() => setShowGenerate(true)}>
-          新建任务（生成用例）
-        </Button>
+        <div style={{ display: "flex", gap: 8 }}>
+          <Button onClick={() => setShowDocs(true)}>需求文档</Button>
+          <Button onClick={() => setShowSettings(true)}>项目配置</Button>
+          <Button type="primary" onClick={() => setShowGenerate(true)}>
+            新建任务（生成用例）
+          </Button>
+        </div>
       </header>
 
       <div className="mod-flow-banner" role="note" aria-label="用例生成与测试流程说明">

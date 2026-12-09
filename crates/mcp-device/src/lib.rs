@@ -47,6 +47,8 @@ pub struct ServerConfig {
     /// 被测应用的包名 / 启动 Activity；没配置时 `launch_app` / `restart_app` 明确报错
     pub package: Option<String>,
     pub activity: Option<String>,
+    /// 手机浏览器里的网页执行：`launch_app` / `restart_app` 改为用 `package` 打开这个网址
+    pub url: Option<String>,
     /// `need_human` 最多等多久
     pub human_timeout: Duration,
     /// 动作后等页面稳定的时间
@@ -77,6 +79,7 @@ impl ServerConfig {
             stuck_keep: num("HAFA_STUCK_KEEP", guard::DEFAULT_KEEP as u64) as usize,
             package: get("HAFA_APP_PACKAGE"),
             activity: get("HAFA_APP_ACTIVITY"),
+            url: get("HAFA_APP_URL"),
             human_timeout: Duration::from_secs(num("HAFA_HUMAN_TIMEOUT", 1800)),
             settle: Duration::from_millis(600),
             secrets,
@@ -223,6 +226,11 @@ impl State {
 
     fn block_risk(&mut self, labels: &str) -> Option<Refusal> {
         let keyword = self.trace.redact(self.guard.risk(labels)?);
+        // 高危拦截在轨迹里留一步：上层（比如群里的走查记录）要能看到并叫人，不能只靠模型自己说
+        let step = TraceStep { action: "risk_blocked".into(), at_ms: now_ms(), value: Some(keyword.clone()), ..Default::default() };
+        if let Err(e) = self.trace.add_step(step) {
+            tracing::warn!("记录高危拦截失败：{e}");
+        }
         Some(self.guard.block_for_human(&keyword))
     }
 
@@ -286,6 +294,14 @@ impl Inner {
         let s = self.dev.screen_size().await.map_err(|e| st.device_err(e))?;
         st.screen = Some(s);
         Ok(s)
+    }
+
+    /// 前台不在被测 App（浏览器、桌面、最近任务）就拒绝触摸类动作并转人工。
+    /// 设备不支持 shell 或取不到前台窗口时不拦（拦不准比不拦更糟），只在能确认离开时拦。
+    async fn check_off_app(&self, st: &mut State) -> Option<Refusal> {
+        let win = self.dev.shell("dumpsys window").await.ok()?;
+        let reason = guard::off_app_reason(&guard::focus_package(&win)?, self.cfg.package.as_deref())?;
+        Some(st.guard.block_off_app(&reason))
     }
 
     async fn page_elements(&self) -> device::Result<Vec<Element>> {
@@ -405,6 +421,12 @@ impl DeviceServer {
         } else {
             let listing = observe::render_listing(&els, screen_w);
             let shot = st.trace.save_shot(next, "observe", &observe::to_png(&annotated)).map_err(io_err)?;
+            // 每次观察的完整元素列表（含没有文字的按钮和坐标）也落一份，整理界面元素表、排查脚本时用；
+            // 放在单独的 pages/ 目录，不混进截图证据。写失败不影响执行
+            let pages = st.trace.dir().join("pages");
+            if std::fs::create_dir_all(&pages).is_ok() {
+                let _ = std::fs::write(pages.join(format!("{next:02}_observe.txt")), st.trace.redact(&listing));
+            }
             let head = format!("步骤 {}/{}。元素数 {}。截图: {shot}\n{}", st.guard.steps(), st.guard.max_steps(), els.len(), st.trace.redact(&listing));
             st.last_elements = els;
             head
@@ -424,6 +446,9 @@ impl DeviceServer {
         if let Err(r) = st.guard.begin() {
             return st.refuse(r);
         }
+        if let Some(r) = me.check_off_app(&mut st).await {
+            return st.refuse(r);
+        }
         let n = st.last_elements.len();
         let Some(el) = (a.element_id as usize).checked_sub(1).and_then(|i| st.last_elements.get(i)).cloned() else {
             return text(format!("element_id 越界：{}，当前只有 {n} 个元素，请先 observe。", a.element_id));
@@ -433,8 +458,9 @@ impl DeviceServer {
             return text(format!("元素 {} 没有有效坐标，请改用 tap_xy。", a.element_id));
         }
         let label = observe::label(&el);
+        let limit = { let (w, h) = me.screen(&mut st).await.unwrap_or((720, 1600)); guard::touch_area_limit(w, h) };
         let before = me.tree_before_touch(&st).await?;
-        if let Some(r) = st.block_risk(&guard::labels_at(&before, cx, cy)).or_else(|| st.block_risk(&label)) {
+        if let Some(r) = st.block_risk(&guard::labels_at(&before, cx, cy, limit)).or_else(|| st.block_risk(&label)) {
             return st.refuse(r);
         }
         let Some(index) = before.iter().position(|current| current == &el) else {
@@ -455,12 +481,16 @@ impl DeviceServer {
         if let Err(r) = st.guard.begin() {
             return st.refuse(r);
         }
-        let (w, h) = me.screen(&mut st).await.unwrap_or((720, 1600));
-        let before = me.tree_before_touch(&st).await?;
-        if let Some(r) = st.block_risk(&guard::labels_at(&before, a.x, a.y)) {
+        if let Some(r) = me.check_off_app(&mut st).await {
             return st.refuse(r);
         }
-        let target = guard::element_at(&before, a.x, a.y, i64::from(w) * i64::from(h) * 4 / 10).map(|e| e.label().to_string());
+        let (w, h) = me.screen(&mut st).await.unwrap_or((720, 1600));
+        let limit = guard::touch_area_limit(w, h);
+        let before = me.tree_before_touch(&st).await?;
+        if let Some(r) = st.block_risk(&guard::labels_at(&before, a.x, a.y, limit)) {
+            return st.refuse(r);
+        }
+        let target = guard::element_at(&before, a.x, a.y, limit).map(|e| e.label().to_string());
         let step = TraceStep { action: "tap_xy".into(), target, ..Default::default() };
         let after = me.do_tap(&mut st, &before, (a.x, a.y), format!("tap_xy:{},{}", a.x, a.y), step).await?;
         text(me.compose(format!("已点击坐标 ({}, {})", a.x, a.y), &after, true))
@@ -471,6 +501,9 @@ impl DeviceServer {
         let me = &self.0;
         let mut st = me.st.lock().await;
         if let Err(r) = st.guard.begin() {
+            return st.refuse(r);
+        }
+        if let Some(r) = me.check_off_app(&mut st).await {
             return st.refuse(r);
         }
         let (w, h) = me.screen(&mut st).await?;
@@ -498,8 +531,12 @@ impl DeviceServer {
         if let Err(r) = st.guard.begin() {
             return st.refuse(r);
         }
+        if let Some(r) = me.check_off_app(&mut st).await {
+            return st.refuse(r);
+        }
+        let limit = { let (w, h) = me.screen(&mut st).await.unwrap_or((720, 1600)); guard::touch_area_limit(w, h) };
         let before = me.tree_before_touch(&st).await?;
-        if let Some(r) = st.block_risk(&guard::labels_at(&before, a.x1, a.y1)) {
+        if let Some(r) = st.block_risk(&guard::labels_at(&before, a.x1, a.y1, limit)) {
             return st.refuse(r);
         }
         let ms = a.duration_ms.unwrap_or(800).clamp(200, 5000);
@@ -519,11 +556,14 @@ impl DeviceServer {
         text(me.compose(format!("已拖动 ({}, {}) → ({}, {})", a.x1, a.y1, a.x2, a.y2), &after, true))
     }
 
-    #[tool(description = "往输入框输入文字（Android 默认支持不含 % 的 ASCII 可见字符）。可选 element_id 先点击聚焦输入框再输入，默认先清空原内容并自动收起键盘。账号凭证直接传占位符 {{account.username}} / {{account.password}}，由工具层在运行时注入。")]
+    #[tool(description = "往输入框输入文字（Android 默认支持不含 % 的 ASCII 可见字符；iOS 模拟器中英文都行）。可选 element_id 先点击聚焦输入框再输入，默认先清空原内容并自动收起键盘。账号凭证直接传占位符 {{account.username}} / {{account.password}}，由工具层在运行时注入。")]
     pub async fn input_text(&self, Parameters(a): Parameters<InputTextArgs>) -> ToolResult {
         let me = &self.0;
         let mut st = me.st.lock().await;
         if let Err(r) = st.guard.begin() {
+            return st.refuse(r);
+        }
+        if let Some(r) = me.check_off_app(&mut st).await {
             return st.refuse(r);
         }
         if a.text.is_empty() {
@@ -544,8 +584,9 @@ impl DeviceServer {
                 return text(format!("元素 {} 没有有效坐标，请先 tap_xy 点击输入框再调用 input_text。", element_id));
             }
             let label = observe::label(&el);
+            let limit = { let (w, h) = me.screen(&mut st).await.unwrap_or((720, 1600)); guard::touch_area_limit(w, h) };
             let before = me.tree_before_touch(&st).await?;
-            if let Some(r) = st.block_risk(&guard::labels_at(&before, cx, cy)).or_else(|| st.block_risk(&label)) {
+            if let Some(r) = st.block_risk(&guard::labels_at(&before, cx, cy, limit)).or_else(|| st.block_risk(&label)) {
                 return st.refuse(r);
             }
             let Some(index) = before.iter().position(|current| current == &el) else {
@@ -586,7 +627,7 @@ impl DeviceServer {
         text(me.compose(format!("已输入「{safe_display}」"), &after, false))
     }
 
-    #[tool(description = "按返回键。")]
+    #[tool(description = "返回上一页（Android 按返回键；iOS 从屏幕左边缘往右滑）。")]
     pub async fn back(&self) -> ToolResult {
         let me = &self.0;
         let mut st = me.st.lock().await;
@@ -733,8 +774,11 @@ impl DeviceServer {
         if let Err(r) = st.guard.begin() {
             return st.refuse(r);
         }
-        let (Some(pkg), Some(act)) = (me.cfg.package.clone(), me.cfg.activity.clone()) else {
-            return text("没有配置被测应用的包名 / Activity（HAFA_APP_PACKAGE / HAFA_APP_ACTIVITY），无法启动应用。");
+        // 启动方式：有网址就是用浏览器打开它，否则启动被测应用的 Activity
+        let (pkg, start) = match (me.cfg.package.clone(), me.cfg.url.clone(), me.cfg.activity.clone()) {
+            (Some(pkg), Some(url), _) => (pkg, Err(url)),
+            (Some(pkg), None, Some(act)) => (pkg, Ok(act)),
+            _ => return text("没有配置被测应用的包名 / Activity（HAFA_APP_PACKAGE / HAFA_APP_ACTIVITY），无法启动应用。"),
         };
         let before = st.last_elements.clone();
         let at_ms = now_ms();
@@ -742,7 +786,12 @@ impl DeviceServer {
         if stop_first {
             me.dev.stop_app(&pkg).await.map_err(|e| st.device_err(e))?;
         }
-        me.dev.launch_app(&pkg, &act).await.map_err(|e| st.device_err(e))?;
+        match start {
+            Ok(act) => me.dev.launch_app(&pkg, &act).await.map_err(|e| st.device_err(e))?,
+            Err(url) => {
+                me.dev.open_url(&pkg, &url).await.map_err(|e| st.device_err(e))?;
+            }
+        }
         let name = if stop_first { "restart_app" } else { "launch_app" };
         // 冷启动要几秒：多等一会儿再取页面
         tokio::time::sleep(me.cfg.settle * 8).await;

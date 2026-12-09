@@ -1,7 +1,11 @@
-import { Alert, Button, Empty, Form, Input, Modal, Segmented, Select, Skeleton } from "antd";
+import { Alert, AutoComplete, Button, Drawer, Empty, Form, Input, Modal, Segmented, Select, Skeleton, Table, Tooltip } from "antd";
+import type { TableColumnsType } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   checkNodeRole,
+  fetchNodeApps,
+  fetchServerRoles,
+  scanNodeApp,
   fetchNodeRoles,
   fetchNodes,
   initNodeRoles,
@@ -10,9 +14,7 @@ import {
   fetchRoleLimits,
   ROLE_SOURCES,
   saveNodeRoles,
-  releaseNode,
-  forceReleaseNode,
-  claimNode,
+  type AppModel,
   type CheckStatus,
   type ModelRole,
   type NodeRoles,
@@ -23,11 +25,11 @@ import {
 import { readReviewToken, rememberReviewToken, writeTokenAction } from "./reviewLogic";
 import { useUnsavedWarning } from "./unsavedWarning";
 import AppsPanel, { type AppRoleDraft } from "./AppsPanel";
-import IdentityHint from "./IdentityHint";
-import { NEED_LOGIN_MESSAGE, useRememberedUserName } from "./identity";
+import { useRememberedUserName } from "./identity";
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { formatDate, LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
+import "./configs.css";
 import "./roles.css";
 
 type StatusTone = "pass" | "run" | "que" | "unc" | "lost" | "fail";
@@ -81,18 +83,14 @@ const IDLE_POLL: RolesPollState = { status: "idle" };
 type WriteIntent =
   | { kind: "save"; payload: RoleInput[]; createdIds: string[] }
   | { kind: "init" }
-  | { kind: "release" }
   | { kind: "check"; roleId: string; roleName: string }
   | { kind: "delete"; roleId: string; roleName: string; payload: RoleInput[] };
-
-function isAbnormalStatus(status: CheckStatus): boolean {
-  return status === "failed" || status === "not_logged_in" || status === "quota_exhausted";
-}
 
 function allowedSlotsForSource(source: string): ModelRole["slot"][] {
   if (source === "codex_exec") return ["executor", "case_writer", "planner", "ui_review"];
   if (source === "claude_cli") return ["judge", "case_writer", "planner", "ui_review"];
-  if (source === "agy") return ["judge", "planner"];
+  if (source === "agy") return ["executor", "judge", "planner"];
+  if (source === "openai_api") return ["executor", "case_writer", "planner", "ui_review"];
   return ["executor", "judge"];
 }
 
@@ -211,54 +209,13 @@ function StatusBadge({ status }: { status: CheckStatus }) {
   );
 }
 
-function SlotIcon({ slot }: { slot: ModelRole["slot"] }) {
-  if (slot === "executor") {
-    return (
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path
-          d="M9.5 1.75L3.5 9h4.25L6.5 14.25 12.5 7H8.25L9.5 1.75z"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinejoin="round"
-        />
-      </svg>
-    );
-  }
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M8 1.75l5 2.1v3.9c0 3.15-2.1 5.65-5 6.5-2.9-.85-5-3.35-5-6.5v-3.9l5-2.1z"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M5.75 8.1l1.55 1.55 3.1-3.3"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
-function KeyIcon() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <circle cx="5.5" cy="8" r="3" stroke="currentColor" strokeWidth="1.5" />
-      <path d="M8.5 8H14.5M12 8v2.2M14 8v1.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-    </svg>
-  );
-}
-
 export default function RolesPage() {
   const [form] = Form.useForm<RoleFormValues>();
 
-  // 节点与「我是谁」（只记名字、靠自觉；在本浏览器记 30 天；API Key 仍不落本地存储）。
-  // 数据是公开的，谁都能看；只有节点主人能改、能检测（花他自己的额度）
+  // 身份跟右上角登录的账号走（换账号时整页会重新挂载）；API Key 仍不落本地存储。
+  // 数据是公开的，谁都能看；只有管理员能改角色、做检测
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
-  const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();
+  const { name: userName } = useRememberedUserName();
   const trimmedName = userName.trim();
 
   // 节点列表轮询：数据未变时复用旧引用，避免无意义重渲染
@@ -279,9 +236,9 @@ export default function RolesPage() {
     [nodes],
   );
 
-  // 首次检测到在线节点时默认选中第一个在线节点（不覆盖用户已选）
+  // 只有本机这一个节点：自动用在线的那个。它掉线时保留原值，好提示「节点离线」
   useEffect(() => {
-    if (!selectedNodeId && onlineNodes.length > 0) {
+    if (onlineNodes.length > 0 && !onlineNodes.some((n) => n.node_id === selectedNodeId)) {
       setSelectedNodeId(onlineNodes[0].node_id);
     }
   }, [onlineNodes, selectedNodeId]);
@@ -331,25 +288,29 @@ export default function RolesPage() {
     [loadedForNode, rolesPoll],
   );
   const isInitialLoading = canQueryRoles && !loadedForNode && !rolesError && !isNodeOffline;
-  // 名字变动时等这个名字的结果再判断是否是节点主人。
+  // 账号变动时等这个账号的结果再判断能不能改。
   const viewer = loadedForNode && rolesPoll.userName === trimmedName ? rolesPoll.payload : null;
-  const mine = viewer?.mine ?? null;
-  const canAct = Boolean(trimmedName) && mine === true && !isNodeOffline;
+  const canAct = Boolean(trimmedName) && viewer?.can_manage === true && !isNodeOffline;
   const readOnlyReason: string | undefined = !selectedNodeId
-    ? "先在上面选一个在线节点"
+    ? "节点没有在线"
     : canAct
       ? undefined
       : !trimmedName
-        ? "你现在是只读：在上面填「我是谁」（你的名字）后，才能检查本机环境、创建和修改角色（只能改自己的节点）"
+        ? "你现在是只读：点右上角登录管理员账号后，才能检查本机环境、创建和修改角色"
         : viewer?.mine === false
-          ? (viewer.name_problem ?? "这是别人的节点：你能看，但只能修改和使用自己的节点（用的是各人自己的额度）")
-          : undefined;
+          ? (viewer.name_problem ?? "请在右上角登录账号")
+          : viewer
+            ? "你现在是只读：只有管理员能检查本机环境、创建和修改角色；用这些角色发任务不受影响"
+            : undefined;
   const readOnly = !canAct;
 
   // 选中角色、本地未保存草稿、新增草稿
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
-  // 右侧「编辑角色 + 检测日志」默认收起；点角色卡展开，再点同一张卡收起
+  // 编辑角色的抽屉：点名称或「修改」打开
   const [editorOpen, setEditorOpen] = useState(false);
+  // 表格里勾选的那一行，工具栏的「修改」「删除」作用在它上面
+  const [checkedId, setCheckedId] = useState<string | null>(null);
+  const [showApps, setShowApps] = useState(false);
   // 新建但还没保存的角色可以同时有多个（比如先建执行员、再建判定员，一起保存）
   const [draftNewRoles, setDraftNewRoles] = useState<ModelRole[]>([]);
   // 每个岗位的角色数上限：来自参数配置，读不到时用默认值
@@ -368,50 +329,13 @@ export default function RolesPage() {
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string; isDraftNew: boolean } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [adminOpen, setAdminOpen] = useState(false);
-  const [adminName, setAdminName] = useState("");
-  const [adminPassword, setAdminPassword] = useState("");
-  const [adminBusy, setAdminBusy] = useState(false);
-
-  const [claimBusy, setClaimBusy] = useState(false);
-
-  async function claimThisNode() {
-    if (!selectedNodeId || claimBusy) return;
-    setClaimBusy(true);
-    setActionError(null);
-    try {
-      await claimNode(selectedNodeId, trimmedName);
-      setActionNotice("已认领这个节点：现在它是你的，可以选应用、创建和检测角色了（用的是你自己的额度）。");
-      reloadRoles();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setClaimBusy(false);
-    }
-  }
-
-  async function forceRelease() {
-    if (!selectedNodeId || adminBusy) return;
-    setAdminBusy(true);
-    setActionError(null);
-    try {
-      await forceReleaseNode(selectedNodeId, adminName.trim(), adminPassword);
-      setAdminOpen(false);
-      setAdminPassword("");
-      setActionNotice("管理员已强制解除绑定：这个节点现在没有主人，创建名字时可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
-      reloadRoles();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setAdminBusy(false);
-    }
-  }
-
   const busy = busyAction !== null;
 
   // 切换节点或换了名字时立即清理草稿与临时状态（避免残留任何未保存内容或 Key）
   useEffect(() => {
     setSelectedRoleId(null);
+    setCheckedId(null);
+    setEditorOpen(false);
     setDraftNewRoles([]);
     setDraftsById({});
     setPendingWrite(null);
@@ -503,9 +427,47 @@ export default function RolesPage() {
   }, [selectedRoleId, activeRoleForForm, activeConfigSig, draftsById, form]);
 
   // 监听表单字段，驱动岗位限制、默认模型/强度联动、API Key 条件显示
-  const watchedSource = Form.useWatch("source", form) ?? activeRoleForForm?.source ?? "codex_exec";
+  const watchedSource = Form.useWatch("source", form) ?? activeRoleForForm?.source ?? "openai_api";
   const watchedModels = Form.useWatch("models", form);
   const watchedDefaultModel = Form.useWatch("defaultModel", form) ?? "";
+
+  // 各来源在本机检测到的模型：模型名做成下拉，不用手输。节点上还没检查过这个来源，就自动检查一次（只跑本地命令，不调模型、不花额度）
+  const [detectedModels, setDetectedModels] = useState<Record<string, AppModel[]>>({});
+  const autoScanned = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!selectedNodeId) return;
+    const controller = new AbortController();
+    const pull = async () => {
+      try {
+        const apps = await fetchNodeApps(selectedNodeId, trimmedName, controller.signal);
+        const next: Record<string, AppModel[]> = {};
+        for (const app of apps.apps) if (app.scanned && app.models && app.models.length > 0) next[app.source] = app.models;
+        setDetectedModels((cur) => (JSON.stringify(cur) === JSON.stringify(next) ? cur : next));
+        const key = `${selectedNodeId}\0${watchedSource}`;
+        const view = apps.apps.find((a) => a.source === watchedSource);
+        if (apps.online && apps.mine && view && !view.scanned && watchedSource !== "deepseek" && watchedSource !== "openai_api" && !autoScanned.current.has(key)) {
+          autoScanned.current.add(key);
+          scanNodeApp(selectedNodeId, watchedSource, trimmedName).catch(() => autoScanned.current.delete(key));
+        }
+      } catch {
+        /* 读不到就保留上次的下拉选项，不影响手输 */
+      }
+    };
+    void pull();
+    const timer = window.setInterval(() => void pull(), 3000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [selectedNodeId, trimmedName, watchedSource]);
+  // OpenAI 的模型不在本机：列出参数配置里已经填过价格的
+  const [pricedModels, setPricedModels] = useState<AppModel[]>([]);
+  useEffect(() => {
+    if (watchedSource !== "openai_api") return;
+    const controller = new AbortController();
+    fetchServerRoles(controller.signal)
+      .then((roles) => setPricedModels([...new Set(roles.map((r) => r.model))].map((id) => ({ id, display: id, efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: null }))))
+      .catch(() => { /* 读不到就手输，保存时服务端会检查价格 */ });
+    return () => controller.abort();
+  }, [watchedSource]);
+  const sourceModels = watchedSource === "openai_api" ? pricedModels : (detectedModels[watchedSource] ?? []);
 
   // 操作失败的提示在页面顶部：用户常常已经滚到下面的编辑区，看不到就只看到「未保存」，所以出错时滚到提示处
   useEffect(() => {
@@ -535,68 +497,21 @@ export default function RolesPage() {
     return names;
   }, [watchedModels]);
 
+  // 默认模型的下拉：角色模型列表里已有的 + 本机检测到的（还没加进列表的，选中后自动加入）
+  const defaultModelOptions = useMemo(() => {
+    const listed = availableModelNames.map((name) => ({ value: name, label: name }));
+    const extra = sourceModels
+      .filter((m) => !availableModelNames.includes(m.id))
+      .map((m) => ({ value: m.id, label: `${m.id}（本机检测到，选中会加入模型列表）` }));
+    return [...listed, ...extra];
+  }, [availableModelNames, sourceModels]);
+
   const defaultModelEfforts = useMemo(() => {
     const target = watchedDefaultModel.trim();
     const matched = (watchedModels ?? []).find((row) => (row?.model ?? "").trim() === target);
     if (!matched) return [];
     return Array.from(new Set((matched.efforts ?? []).map((item) => item.trim()).filter(Boolean)));
   }, [watchedModels, watchedDefaultModel]);
-
-  // 统计数据（全部来自服务端真实 roles）
-  const stats = useMemo(() => {
-    let ok = 0;
-    let unchecked = 0;
-    let checking = 0;
-    let abnormal = 0;
-    let executors = 0;
-    let judges = 0;
-    let executorsOk = 0;
-    let judgesOk = 0;
-
-    for (const role of serverRoles) {
-      if (role.slot === "executor") {
-        executors += 1;
-        if (role.check.status === "ok") executorsOk += 1;
-      } else {
-        judges += 1;
-        if (role.check.status === "ok") judgesOk += 1;
-      }
-      if (role.check.status === "ok") ok += 1;
-      else if (role.check.status === "unchecked") unchecked += 1;
-      else if (role.check.status === "checking") checking += 1;
-      else if (isAbnormalStatus(role.check.status)) abnormal += 1;
-    }
-
-    return {
-      total: serverRoles.length,
-      ok,
-      unchecked,
-      checking,
-      abnormal,
-      executors,
-      judges,
-      executorsOk,
-      judgesOk,
-    };
-  }, [serverRoles]);
-
-  // 检测日志：只展示 roles 里真实有检测记录或正在检测的角色，绝不编造
-  const checkLogEntries = useMemo(() => {
-    return serverRoles
-      .filter(
-        (role) =>
-          role.check.status !== "unchecked" ||
-          role.check.checked_at !== null ||
-          Boolean(role.check.detail),
-      )
-      .sort((left, right) => {
-        if (left.check.status === "checking" && right.check.status !== "checking") return -1;
-        if (right.check.status === "checking" && left.check.status !== "checking") return 1;
-        const leftTs = left.check.checked_at ? Date.parse(left.check.checked_at) : 0;
-        const rightTs = right.check.checked_at ? Date.parse(right.check.checked_at) : 0;
-        return rightTs - leftTs;
-      });
-  }, [serverRoles]);
 
   const dirtyCount = Object.keys(draftsById).length + draftNewRoles.filter((draftRole) => !draftsById[draftRole.id]).length;
   // 有没保存的角色（API Key 也可能在里面，所以只提醒，不暂存到浏览器）：刷新或关页面前先问一声
@@ -654,7 +569,15 @@ export default function RolesPage() {
   }
 
   function handleDefaultModelChange(nextModel: string) {
-    const rows = (form.getFieldValue("models") as ModelRowField[] | undefined) ?? [];
+    let rows = (form.getFieldValue("models") as ModelRowField[] | undefined) ?? [];
+    // 从本机检测到的模型里选了一个还没在模型列表里的：自动加进列表（顺便带上它的推理档位），不用先去手动添加
+    if (nextModel && !rows.some((row) => (row?.model ?? "").trim() === nextModel)) {
+      const picked = sourceModels.find((m) => m.id === nextModel);
+      const added: ModelRowField = { model: nextModel, efforts: picked ? [...picked.efforts] : [] };
+      const lastEmpty = rows.length > 0 && !(rows[rows.length - 1]?.model ?? "").trim();
+      rows = lastEmpty ? [...rows.slice(0, -1), added] : [...rows, added];
+      form.setFieldValue("models", rows);
+    }
     const matched = rows.find((row) => (row?.model ?? "").trim() === nextModel);
     const nextEfforts = Array.from(
       new Set((matched?.efforts ?? []).map((item) => item.trim()).filter(Boolean)),
@@ -684,7 +607,6 @@ export default function RolesPage() {
   /** 环境检查通过后「用这些模型新增角色」：预填来源和模型，落到右边同一个编辑区里，由用户补全后保存 */
   function handleDraftFromApp(draft: AppRoleDraft) {
     addDraftRole(draft);
-    document.querySelector('[aria-label="角色配置编辑"]')?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function addDraftRole(prefill?: AppRoleDraft) {
@@ -693,7 +615,7 @@ export default function RolesPage() {
     setActionNotice(null);
     // 已有的和还没保存的新建角色 id 都要避开，不然两个草稿会撞 id
     const existingIds = new Set([...serverRoles.map((role) => role.id), ...draftNewRoles.map((draftRole) => draftRole.id)]);
-    const defaultSource = prefill?.source ?? ROLE_SOURCES.find((item) => item.available)?.value ?? "codex_exec";
+    const defaultSource = prefill?.source ?? ROLE_SOURCES.find((item) => item.available)?.value ?? "openai_api";
     const defaultSlot = prefill?.slot ?? allowedSlotsForSource(defaultSource)[0];
     const newId = generateRoleId(existingIds, defaultSource);
     const fresh: ModelRole = {
@@ -769,9 +691,6 @@ export default function RolesPage() {
         setDraftNewRoles(savedCreated);
         if (intent.createdIds.length > 0) setSelectedRoleId(intent.createdIds[0]);
         setActionNotice("角色配置已保存并下发到节点。");
-      } else if (intent.kind === "release") {
-        await releaseNode(selectedNodeId, token, trimmedName);
-        setActionNotice("已解除绑定：这个节点现在没有主人，创建名字时可以认领它。节点若仍用原来的 NODE_USER_NAME 启动，重启后会再绑回去。");
       } else if (intent.kind === "init") {
         await initNodeRoles(selectedNodeId, token, trimmedName);
         setActionNotice("已用平台模板初始化角色并下发到节点，请逐个检测后再使用。");
@@ -861,31 +780,41 @@ export default function RolesPage() {
     await executeWrite({ kind: "save", payload, createdIds });
   }
 
-  function handleCheckCurrent() {
-    if (!activeServerRole || isEditingNewDraft || isNodeOffline || busy) return;
+  function checkRole(roleId: string, roleName: string) {
+    if (isNodeOffline || busy) return;
     setActionError(null);
     setActionNotice(null);
-    void executeWrite({
-      kind: "check",
-      roleId: activeServerRole.id,
-      roleName: activeServerRole.name,
-    });
+    void executeWrite({ kind: "check", roleId, roleName });
+  }
+
+  function handleCheckCurrent() {
+    if (!activeServerRole || isEditingNewDraft) return;
+    checkRole(activeServerRole.id, activeServerRole.name);
+  }
+
+  function openDeleteConfirm(role: { id: string; name: string }) {
+    if (busy) return;
+    setActionError(null);
+    setDeleteTarget({ id: role.id, name: role.name || "未命名角色", isDraftNew: !serverRoles.some((item) => item.id === role.id) });
   }
 
   function handleOpenDeleteConfirm() {
-    if (!selectedRoleId || !activeRoleForForm || busy) return;
+    if (!selectedRoleId || !activeRoleForForm) return;
+    openDeleteConfirm({ id: selectedRoleId, name: (form.getFieldValue("name") as string | undefined)?.trim() || activeRoleForForm.name });
+  }
+
+  function openEditor(roleId: string) {
     setActionError(null);
-    setDeleteTarget({
-      id: selectedRoleId,
-      name: (form.getFieldValue("name") as string | undefined)?.trim() || activeRoleForForm.name || "未命名角色",
-      isDraftNew: isEditingNewDraft,
-    });
+    setSelectedRoleId(roleId);
+    setEditorOpen(true);
   }
 
   function handleConfirmDelete() {
     if (!deleteTarget) return;
     const target = deleteTarget;
     setDeleteTarget(null);
+    if (target.id === selectedRoleId) setEditorOpen(false);
+    if (target.id === checkedId) setCheckedId(null);
     if (target.isDraftNew) {
       setDraftNewRoles((prev) => prev.filter((draftRole) => draftRole.id !== target.id));
       setDraftsById((prev) => {
@@ -909,183 +838,72 @@ export default function RolesPage() {
     });
   }
 
-  // ---------------------------------------------------------------- 顶部运行态文案
-
-  const heroMode = isNodeOffline
-    ? "offline"
-    : !canQueryRoles
-      ? "idle"
-      : rolesError
-        ? "offline"
-        : "online";
-
-  const runtimeStatus: { tone: StatusTone; text: string } = isNodeOffline
-    ? { tone: "unc", text: "节点离线" }
-    : !selectedNodeId
-      ? { tone: "que", text: onlineNodes.length > 0 ? "请选择节点" : "暂无在线节点" }
-      : rolesError
-          ? { tone: "fail", text: "读取异常" }
-          : !loadedForNode
-            ? { tone: "run", text: "正在同步" }
-            : stats.abnormal > 0
-              ? { tone: "fail", text: "存在异常角色" }
-              : stats.checking > 0
-                ? { tone: "run", text: "检测进行中" }
-                : { tone: "pass", text: "在线同步中" };
-
   const activeRoleIsDirty = Boolean(selectedRoleId && draftsById[selectedRoleId]);
+
+  const checkedRole = allDisplayRoles.find((role) => role.id === checkedId) ?? null;
+  const columns: TableColumnsType<RoleView> = [
+    { title: "编号", width: 70, render: (_: unknown, __, index) => index + 1 },
+    { title: "名称", width: 160, render: (_: unknown, role) => <Button type="link" size="small" className="roles-name-link" onClick={() => openEditor(role.id)}>{role.name}</Button> },
+    { title: "值", render: (_: unknown, role) => <span className="mono">{role.default.model || "未设默认模型"}</span> },
+    { title: "标签", width: 80, render: (_: unknown, role) => role.default.effort ?? "—" },
+    { title: "编码", render: (_: unknown, role) => <span className="mono">{role.id}</span> },
+    { title: "分组", width: 90, render: (_: unknown, role) => SLOT_LABEL[role.slot] },
+    { title: "来源", render: (_: unknown, role) => sourceLabel(role.source) },
+    {
+      title: "备注信息",
+      render: (_: unknown, role) => (
+        <div className="roles-check-note">
+          {role.check.detail && <span>{role.check.detail}</span>}
+          <span className="roles-check-time">{role.check.checked_at ? formatDate(role.check.checked_at) : "尚未检测"}</span>
+        </div>
+      ),
+    },
+    {
+      title: "状态",
+      width: 120,
+      render: (_: unknown, role) => {
+        const isNew = !serverRoles.some((item) => item.id === role.id);
+        return (
+          <div className="roles-check-note">
+            <StatusBadge status={role.check.status} />
+            {role.key_configured && <span className="roles-key-pill">已配置 Key</span>}
+            {(isNew || draftsById[role.id]) && <span className="roles-dirty-pill">{isNew ? "新建未保存" : "未保存"}</span>}
+          </div>
+        );
+      },
+    },
+    {
+      title: "操作",
+      width: 180,
+      render: (_: unknown, role) => {
+        const isNew = !serverRoles.some((item) => item.id === role.id);
+        return (
+          <Tooltip title={readOnlyReason}>
+            <span>
+              <Button type="link" size="small" aria-label={`修改${role.name}`} onClick={() => openEditor(role.id)}>修改</Button>
+              <Button type="link" size="small" aria-label={`检测${role.name}`} disabled={busy || readOnly || isNew} onClick={() => checkRole(role.id, role.name)}>检测</Button>
+              <Button type="link" size="small" danger aria-label={`删除${role.name}`} disabled={busy || readOnly} onClick={() => openDeleteConfirm(role)}>删除</Button>
+            </span>
+          </Tooltip>
+        );
+      },
+    },
+  ];
 
   return (
     <div className="roles-page">
-      {/* 顶部通栏指挥带 */}
-      <header
-        className={`roles-hero${heroMode === "offline" ? " roles-hero-offline" : heroMode === "idle" ? " roles-hero-idle" : ""}`}
-      >
-        <div className="roles-hero-top">
-          <div className="roles-hero-brand">
-            <div className="roles-emblem" aria-hidden="true">&gt;_</div>
-            <div className="roles-hero-titles">
-              <div className="roles-hero-heading-row">
-                <h1 className="roles-hero-title">角色与模型指挥台</h1>
-                <span className="roles-hero-scope-tag">节点独立配置</span>
-              </div>
-              <div className="roles-hero-runtime">
-                <span className={`roles-status-badge roles-tone-${runtimeStatus.tone}`}>
-                  <span
-                    className={`roles-status-dot${runtimeStatus.tone === "run" ? " roles-checking-dot" : ""}`}
-                    aria-hidden="true"
-                  />
-                  {runtimeStatus.text}
-                </span>
-                {selectedNodeRecord && (
-                  <>
-                    <span className="roles-hero-sep" aria-hidden="true">·</span>
-                    <span className="roles-mono" title={selectedNodeRecord.node_id}>
-                      节点 {selectedNodeRecord.node_id.length > 12 ? `${selectedNodeRecord.node_id.slice(0, 12)}…` : selectedNodeRecord.node_id}
-                    </span>
-                    <span className="roles-hero-sep" aria-hidden="true">·</span>
-                    <span>{selectedNodeRecord.caps.os}</span>
-                    <span className="roles-hero-sep" aria-hidden="true">·</span>
-                    <span className="roles-mono">{selectedNodeRecord.devices.length} 台设备</span>
-                  </>
-                )}
-              </div>
-              <div className="roles-hero-subnote">
-                数据大家都能看，只有节点主人能改、能检测（用的是他自己的额度）；API Key 不回显、不落本地存储。
-              </div>
-            </div>
-          </div>
-
-          {/* 中央超大 KPI */}
-          <div className="roles-hero-kpi" aria-label="可用角色概览">
-            <div className="roles-kpi-main-row">
-              <span className="roles-kpi-prefix">可用</span>
-              <span className="roles-kpi-big">{loadedForNode && !isNodeOffline ? stats.ok : "—"}</span>
-              <span className="roles-kpi-denom">
-                / {loadedForNode && !isNodeOffline ? stats.total : "—"}
-              </span>
-            </div>
-            <div className="roles-kpi-caption">
-              {loadedForNode && !isNodeOffline
-                ? `执行员 ${stats.executorsOk}/${stats.executors} 就绪 · 判定员 ${stats.judgesOk}/${stats.judges} 就绪`
-                : "选择在线节点后显示"}
-            </div>
-          </div>
-
-          {/* 右侧副 KPI */}
-          <div className="roles-hero-side-kpis" aria-label="角色数量分布">
-            <div className="roles-side-kpi-row">
-              <span className="roles-side-kpi-label">执行员角色</span>
-              <span className="roles-side-kpi-val">
-                {loadedForNode && !isNodeOffline ? stats.executors : "—"}
-              </span>
-            </div>
-            <div className="roles-side-kpi-row">
-              <span className="roles-side-kpi-label">判定员角色</span>
-              <span className={`roles-side-kpi-val${loadedForNode && !isNodeOffline && stats.judgesOk > 0 ? " is-pass" : ""}`}>
-                {loadedForNode && !isNodeOffline ? stats.judges : "—"}
-              </span>
-            </div>
-            <div className="roles-side-kpi-row">
-              <span className="roles-side-kpi-label">异常角色</span>
-              <span
-                className={`roles-side-kpi-val${
-                  !loadedForNode || isNodeOffline
-                    ? " is-muted"
-                    : stats.abnormal > 0
-                      ? " is-fail"
-                      : " is-muted"
-                }`}
-              >
-                {loadedForNode && !isNodeOffline ? stats.abnormal : "—"}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* 节点选择 + 我是谁 */}
+      <header className="roles-hero">
+        <p className="roles-hero-subnote">角色配在起服务的这台电脑上，大家都能看、都能用；只有管理员能改、能检测。API Key 不回显、不落本地存储。</p>
+        {/* 节点选择 */}
         <div className="roles-hero-controls">
           <div className="roles-control-field">
-            <label className="roles-control-label" htmlFor="roles-node-select">
-              <span>在线节点</span>
-              <span className="roles-control-hint">
-                {nodes ? `共 ${onlineNodes.length} 个在线` : "正在加载节点…"}
-              </span>
-            </label>
-            <Select<string>
-              id="roles-node-select"
-              aria-label="选择在线节点"
-              value={selectedNodeId || undefined}
-              onChange={(value) => setSelectedNodeId(value)}
-              disabled={!nodes || onlineNodes.length === 0 || busy}
-              placeholder={nodes && onlineNodes.length === 0 ? "当前没有在线节点" : "选择你的在线节点"}
-              options={onlineNodes.map((candidate) => ({
-                value: candidate.node_id,
-                label: `${candidate.node_id} · ${candidate.caps.os} · ${candidate.devices.length} 台设备`,
-              }))}
-            />
-          </div>
-
-          <div className="roles-control-field">
-            <label className="roles-control-label" htmlFor="roles-user-name">
-              <span>我是谁</span>
-              <IdentityHint className="roles-control-hint" userName={userName} expiresAt={nameExpiresAt}
-                nameProblem={actionError === NEED_LOGIN_MESSAGE ? actionError : viewer?.name_problem}
-                onForget={forgetName} onCreated={setUserName} onLogin={() => { setActionError(null); reloadRoles(); }} />
-            </label>
-            <Input
-              id="roles-user-name"
-              aria-label="我是谁"
-              autoComplete="off"
-              allowClear
-              maxLength={40}
-              disabled={busy}
-              value={userName}
-              onChange={(event) => {
-                setUserName(event.target.value);
-                if (actionError === NEED_LOGIN_MESSAGE) setActionError(null);
-              }}
-              placeholder="你的名字（不填也能看，只是不能改）"
-            />
+            <span className="roles-control-hint">
+              {!nodes ? "正在加载节点…" : selectedNodeRecord ? `本机节点 ${selectedNodeId.slice(0, 8)} · ${selectedNodeRecord.caps.os} · ${selectedNodeRecord.devices.length} 台设备` : "节点没有在线"}
+            </span>
           </div>
 
           <div className="roles-control-meta">
             <span>自动轮询 {REFRESH_MS / 1000}s</span>
-            {canAct && (
-              <Button size="small" danger disabled={busy} loading={busyAction === "release"} onClick={() => void executeWrite({ kind: "release" })}>
-                解除节点绑定
-              </Button>
-            )}
-            {selectedNodeId && trimmedName && loadedForNode && rolesPoll.payload.unowned && (
-              <Button size="small" type="primary" loading={claimBusy} onClick={() => void claimThisNode()}>
-                认领这个节点
-              </Button>
-            )}
-            {selectedNodeId && !canAct && (
-              <Button size="small" danger disabled={busy} title="不是节点主人也能解除，要用管理员账号" onClick={() => setAdminOpen(true)}>
-                管理员强制解除
-              </Button>
-            )}
             {dirtyCount > 0 && (
               <span className="roles-dirty-pill">{dirtyCount} 项未保存</span>
             )}
@@ -1094,7 +912,7 @@ export default function RolesPage() {
       </header>
 
       {/* 错误与状态提示区域 */}
-      {(nodesError || rolesError || isNodeOffline || actionError || actionNotice) && (
+      {(nodesError || rolesError || isNodeOffline || (actionError && !editorOpen) || actionNotice) && (
         <div className="roles-alerts-stack">
           {nodesError && (
             <LoadError title="无法加载节点列表" error={nodesError} interval={REFRESH_MS} />
@@ -1104,13 +922,13 @@ export default function RolesPage() {
               type="warning"
               showIcon
               title="节点离线，无法读取和修改角色"
-              description="请确认该执行节点已启动并重新连上平台，或在顶部切换到其他在线节点。"
+              description="请确认本机的执行节点已启动并重新连上平台。"
             />
           )}
           {rolesError && !isNodeOffline && (
             <LoadError title="无法读取节点角色配置" error={rolesError} interval={REFRESH_MS} />
           )}
-          {actionError && (
+          {actionError && !editorOpen && (
             <Alert
               id="roles-action-alert"
               type="error"
@@ -1133,33 +951,18 @@ export default function RolesPage() {
         </div>
       )}
 
-      {/* 选应用 → 检查本机环境 → 选模型创建角色。一进页面就显示，所有人都能看；只有节点主人能点（只读时说明原因） */}
-      <AppsPanel
-        nodeId={selectedNodeId}
-        userName={trimmedName}
-        online={!isNodeOffline}
-        existingRoles={serverRoles}
-        busy={busy}
-        onDraftRole={handleDraftFromApp}
-        readOnlyReason={readOnlyReason}
-      />
+      {readOnlyReason && selectedNodeId && !isNodeOffline && <Alert type="info" showIcon title={readOnlyReason} />}
 
-      {/* 门禁态：未选节点 / 节点离线 / 首次加载中 */}
+      {/* 门禁态：没有在线节点 / 节点离线 / 首次加载中 */}
       {!selectedNodeId ? (
-        <section className="roles-gate-card" aria-label="等待选择在线节点">
-          <Empty
-            description={
-              nodes && onlineNodes.length === 0
-                ? "当前没有在线节点，请先启动自己的执行节点"
-                : "请先在顶部选择一个在线节点"
-            }
-          />
+        <section className="roles-gate-card" aria-label="节点没有在线">
+          <Empty description={nodes ? "节点没有在线，请先在这台电脑上启动执行节点" : "正在加载节点…"} />
         </section>
       ) : isNodeOffline ? (
         <section className="roles-gate-card" aria-label="节点离线">
           <h2 className="roles-gate-title">节点离线，无法读取和修改角色</h2>
           <p className="roles-gate-desc">
-            节点恢复在线后会自动同步角色配置，你也可以在顶部选择其他在线节点。
+            节点恢复在线后会自动同步角色配置。
           </p>
         </section>
       ) : isInitialLoading ? (
@@ -1169,126 +972,48 @@ export default function RolesPage() {
           </div>
         </section>
       ) : rolesError && !loadedForNode ? null : (
-        /* 主体左右两栏：左 28% 角色实体卡 / 右 72% 管线 + 统计 + 编辑 + 检测日志 */
-        <div className="roles-workspace">
-          {/* 左栏：角色实体卡列表 */}
-          <aside className="roles-sidebar" aria-label="角色列表">
-            <div className="roles-sidebar-head">
-              <span className="roles-section-kicker">角色实体</span>
-              <span className="roles-sidebar-count">{allDisplayRoles.length} 个角色</span>
-            </div>
+        <>
+          <div className="config-toolbar">
+            <Tooltip title={readOnlyReason}><span><Button type="primary" disabled={busy || readOnly} onClick={handleAddRole}>新增角色</Button></span></Tooltip>
+            <Button disabled={!checkedRole} onClick={() => checkedRole && openEditor(checkedRole.id)}>修改</Button>
+            <Button danger disabled={!checkedRole || busy || readOnly} onClick={() => checkedRole && openDeleteConfirm(checkedRole)}>删除</Button>
+            <Button aria-expanded={showApps} onClick={() => setShowApps((v) => !v)}>{showApps ? "收起本机应用" : "本机应用检查"}</Button>
+          </div>
 
-            {allDisplayRoles.length === 0 ? (
-              <div className="roles-empty-sidebar">
-                该节点还没有配置角色，可以用平台模板一键初始化（不含 Key，之后可修改），或点击下方「新增角色」自己添加。
-                <Button
-                  block
-                  disabled={busy || isNodeOffline || readOnly}
-                  loading={busyAction === "init"}
-                  onClick={() => void executeWrite({ kind: "init" })}
-                >
-                  用平台模板初始化
-                </Button>
-              </div>
-            ) : (
-              <div className="roles-card-list">
-                {allDisplayRoles.map((role) => {
-                  const isSelected = role.id === selectedRoleId;
-                  const isDirty = Boolean(draftsById[role.id]) || draftNewRoles.some((draftRole) => draftRole.id === role.id);
-                  const meta = CHECK_META[role.check.status];
-                  return (
-                    <button
-                      key={role.id}
-                      type="button"
-                      aria-pressed={isSelected}
-                      aria-expanded={isSelected && editorOpen}
-                      onClick={() => {
-                        setActionError(null);
-                        if (isSelected && editorOpen) {
-                          setEditorOpen(false);
-                          return;
-                        }
-                        setSelectedRoleId(role.id);
-                        setEditorOpen(true);
-                      }}
-                      className={`roles-entity-card${isSelected ? " is-selected" : ""}`}
-                    >
-                      <div className="roles-card-head">
-                        <div className="roles-card-identity">
-                          <span className={`roles-card-icon is-${role.slot}`}>
-                            <SlotIcon slot={role.slot} />
-                          </span>
-                          <div className="roles-card-name-wrap">
-                            <span className="roles-card-name" title={role.name}>
-                              {role.name}
-                            </span>
-                            <div className="roles-card-tags">
-                              <span className={`roles-slot-pill roles-slot-${role.slot}`}>
-                                {SLOT_LABEL[role.slot]}
-                              </span>
-                              {role.key_configured && (
-                                <span className="roles-key-pill">
-                                  <KeyIcon />
-                                  已配置 Key
-                                </span>
-                              )}
-                              {isDirty && (
-                                <span className="roles-dirty-pill">
-                                  {draftNewRoles.some((draftRole) => draftRole.id === role.id) ? "新建未保存" : "未保存"}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                        <StatusBadge status={role.check.status} />
-                      </div>
+          <Table<RoleView>
+            rowKey="id"
+            columns={columns}
+            dataSource={allDisplayRoles}
+            pagination={false}
+                        rowSelection={{ type: "radio", selectedRowKeys: checkedRole ? [checkedRole.id] : [], onChange: (keys) => setCheckedId(keys.length ? String(keys[0]) : null) }}
+            locale={{
+              emptyText: (
+                <div className="roles-empty-sidebar">
+                  该节点还没有配置角色，可以用平台模板一键初始化（不含 Key，之后可修改），或点击「新增角色」自己添加。
+                  <Button disabled={busy || readOnly} loading={busyAction === "init"} onClick={() => void executeWrite({ kind: "init" })}>
+                    用平台模板初始化
+                  </Button>
+                </div>
+              ),
+            }}
+          />
 
-                      <div className="roles-card-source" title={sourceLabel(role.source)}>
-                        {sourceLabel(role.source)}
-                      </div>
-
-                      <div className="roles-card-model-box">
-                        <span className="roles-card-model-name" title={role.default.model || "未设默认模型"}>
-                          {role.default.model || "未设默认模型"}
-                        </span>
-                        {role.default.effort && (
-                          <span className="roles-card-effort">{role.default.effort}</span>
-                        )}
-                      </div>
-
-                      <div className="roles-card-foot">
-                        <span className="roles-mono">{role.models.length} 个模型</span>
-                        <span className="roles-mono">
-                          {role.check.checked_at ? formatDate(role.check.checked_at) : "尚未检测"}
-                        </span>
-                      </div>
-
-                      <div className="roles-card-meter" aria-hidden="true">
-                        <div className={`roles-card-meter-fill roles-meter-${meta.tone}`} />
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="roles-add-btn"
-              disabled={busy || isNodeOffline || readOnly}
-              onClick={handleAddRole}
-            >
-              <span aria-hidden="true">+</span>
-              <span>新增角色</span>
-            </button>
-          </aside>
-
-          {/* 右栏：流程管线 + 统计块 + 编辑表单 + 类终端检测日志 */}
-          {!editorOpen && (
-            <div className="roles-collapsed-hint">点左边的角色卡，展开它的配置和检测日志；再点一次收起。</div>
+          {/* 选应用 → 检查本机环境 → 选模型创建角色；只有管理员能点（只读时说明原因） */}
+          {showApps && (
+            <AppsPanel
+              nodeId={selectedNodeId}
+              userName={trimmedName}
+              online={!isNodeOffline}
+              existingRoles={serverRoles}
+              busy={busy}
+              onDraftRole={handleDraftFromApp}
+              readOnlyReason={readOnlyReason}
+            />
           )}
-          <main className="roles-main" hidden={!editorOpen}>
-            {/* 右栏中部：选中角色编辑表单 */}
+
+          <Drawer title="角色配置" open={editorOpen} onClose={() => setEditorOpen(false)} size={760} forceRender>
+            <div className="roles-page roles-drawer">
+              {actionError && editorOpen && <Alert id="roles-action-alert" type="error" showIcon closable onClose={() => setActionError(null)} title="操作未能完成" description={actionError} />}
             <section className="roles-panel" aria-label="角色配置编辑">
               <div className="roles-panel-head">
                 <div className="roles-panel-title-wrap">
@@ -1353,7 +1078,6 @@ export default function RolesPage() {
                         </span>
                         {activeServerRole?.key_configured && (
                           <span className="roles-key-pill">
-                            <KeyIcon />
                             已配置 Key
                           </span>
                         )}
@@ -1430,7 +1154,7 @@ export default function RolesPage() {
                           label="模型来源"
                           className="roles-form-span-2"
                           rules={[{ required: true, message: "请选择模型来源" }]}
-                          extra={selectedSourceMeta?.hint}
+                          extra={<>{selectedSourceMeta?.hint}{watchedSource === "openai_api" && <div>价格和上限在 <a href="#/configs/openai">参数配置 / openai</a> 配。</div>}</>}
                         >
                           <Select<string, SourceOption>
                             onChange={handleSourceChange}
@@ -1476,9 +1200,23 @@ export default function RolesPage() {
                                     name={[field.name, "model"]}
                                     rules={[{ required: true, whitespace: true, message: "请输入模型名" }]}
                                   >
-                                    <Input
+                                    <AutoComplete
                                       aria-label="模型名称"
-                                      placeholder="例如：gpt-5.4 或 claude-opus-4-6"
+                                      allowClear
+                                      placeholder={sourceModels.length > 0 ? "从下拉里选一个模型（也可以手输）" : "正在检测本机模型…也可以直接手输，例如 gpt-5.4 或 claude-opus-4-6"}
+                                      options={sourceModels.map((m) => ({ value: m.id, label: m.display && m.display !== m.id ? `${m.id}（${m.display}）` : m.id }))}
+                                      filterOption={(input, option) => String(option?.value ?? "").toLowerCase().includes(input.toLowerCase())}
+                                      onSelect={(value: string) => {
+                                        // 选中带推理档位的模型时，档位为空就自动带上
+                                        const picked = sourceModels.find((m) => m.id === value);
+                                        const rows = form.getFieldValue("models") ?? [];
+                                        const row = rows[field.name];
+                                        if (picked && row && (!row.efforts || row.efforts.length === 0) && picked.efforts.length > 0) {
+                                          const copy = rows.slice();
+                                          copy[field.name] = { ...row, model: value, efforts: [...picked.efforts] };
+                                          form.setFieldValue("models", copy);
+                                        }
+                                      }}
                                     />
                                   </Form.Item>
 
@@ -1532,6 +1270,22 @@ export default function RolesPage() {
                                 >
                                   + 添加模型
                                 </Button>
+                                {sourceModels.some((m) => !availableModelNames.includes(m.id)) && (
+                                  <Button
+                                    size="small"
+                                    disabled={busy || isNodeOffline || readOnly}
+                                    onClick={() => {
+                                      // 把本机检测到的、还没在列表里的模型全部加进来（带上各自的推理档位）；空白的那一行先去掉
+                                      const rows = ((form.getFieldValue("models") as ModelRowField[] | undefined) ?? []).filter((row) => (row?.model ?? "").trim());
+                                      const have = new Set(rows.map((row) => row.model.trim()));
+                                      const more = sourceModels.filter((m) => !have.has(m.id)).map((m) => ({ model: m.id, efforts: [...m.efforts] }));
+                                      form.setFieldValue("models", [...rows, ...more]);
+                                      handleFormValuesChange({}, form.getFieldsValue(true) as RoleFormValues);
+                                    }}
+                                  >
+                                    加入本机检测到的全部模型（{sourceModels.filter((m) => !availableModelNames.includes(m.id)).length} 个）
+                                  </Button>
+                                )}
                                 <span className="roles-models-tip">
                                   推理强度已写进模型名的来源（如 agy）可直接留空档位。
                                 </span>
@@ -1549,16 +1303,14 @@ export default function RolesPage() {
                           rules={[{ required: true, message: "请选择默认模型" }]}
                         >
                           <Select<string>
+                            showSearch
                             placeholder={
-                              availableModelNames.length > 0
-                                ? "从上方模型列表中选择默认模型"
-                                : "请先在上方填写模型名称"
+                              defaultModelOptions.length > 0
+                                ? "从下拉里选默认模型（含本机检测到的全部模型）"
+                                : "请先在上方填写模型名称，或先检查本机环境"
                             }
                             onChange={handleDefaultModelChange}
-                            options={availableModelNames.map((name) => ({
-                              value: name,
-                              label: name,
-                            }))}
+                            options={defaultModelOptions}
                           />
                         </Form.Item>
 
@@ -1610,63 +1362,10 @@ export default function RolesPage() {
                 )}
               </div>
             </section>
-
-            {/* 右栏下方：类终端检测日志面板 */}
-            <section className="roles-terminal" aria-label="角色检测日志">
-              <div className="roles-terminal-bar">
-                <div className="roles-terminal-cmd">
-                  <span>$ role-check.log</span>
-                  <span className="roles-terminal-title">检测日志</span>
-                </div>
-                <span className="roles-terminal-count">
-                  {checkLogEntries.length} 条记录
-                </span>
-              </div>
-
-              <div className="roles-terminal-body">
-                {checkLogEntries.length === 0 ? (
-                  <div className="roles-terminal-empty">还没有检测记录</div>
-                ) : (
-                  checkLogEntries.map((role) => (
-                    <div key={role.id} className="roles-log-entry">
-                      <div className="roles-log-line">
-                        <span className="roles-log-time">
-                          {role.check.checked_at ? formatDate(role.check.checked_at) : "检测进行中"}
-                        </span>
-                        <span className="roles-log-role">{role.name}</span>
-                        <span className={`roles-slot-pill roles-slot-${role.slot}`}>
-                          {SLOT_LABEL[role.slot]}
-                        </span>
-                        <StatusBadge status={role.check.status} />
-                      </div>
-                      {role.check.detail && (
-                        <pre className="roles-log-detail">{role.check.detail}</pre>
-                      )}
-                    </div>
-                  ))
-                )}
-              </div>
-            </section>
-          </main>
-        </div>
+            </div>
+          </Drawer>
+        </>
       )}
-
-      {/* 管理员强制解除节点绑定 */}
-      <Modal
-        open={adminOpen}
-        title="管理员强制解除节点绑定"
-        okText="解除"
-        cancelText="取消"
-        okButtonProps={{ danger: true, loading: adminBusy, disabled: !adminName.trim() || !adminPassword }}
-        onOk={() => void forceRelease()}
-        onCancel={() => setAdminOpen(false)}
-        destroyOnHidden
-      >
-        <div style={{ display: "grid", gap: 12 }}>
-          <Input aria-label="管理员账号" placeholder="管理员账号" value={adminName} onChange={(e) => setAdminName(e.target.value)} autoComplete="off" />
-          <Input.Password aria-label="管理员密码" placeholder="管理员密码" value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} onPressEnter={() => void forceRelease()} autoComplete="new-password" />
-        </div>
-      </Modal>
 
       {/* 删除角色二次确认弹窗 */}
       {deleteTarget && (

@@ -365,6 +365,131 @@ async fn 同一用例只能有一个获准版本_先下线才能获准新版本(
 }
 
 #[tokio::test]
+async fn 每个端各有一个获准版本_按端取获准脚本_网页脚本带链接() {
+    let world = World::new().await;
+    let android = world.run().await;
+    let ios = world.run().await;
+    sqlx::query("update runs set target = 'ios_web', web_url = 'https://web.example/' where id = $1").bind(ios).execute(world.state.pool()).await.unwrap();
+    let a = archived(&world, android).await;
+    let i = archived(&world, ios).await;
+    assert_ne!(a, i, "同样的内容在不同端也要分开存");
+    let target: String = sqlx::query_scalar("select target from scripts where id = $1").bind(i).fetch_one(world.state.pool()).await.unwrap();
+    assert_eq!(target, "ios_web", "端取自来源执行");
+    self_check_passed(&world, a, "ok").await;
+    self_check_passed(&world, i, "ok").await;
+    assert_eq!(human(&world, a, "approve", None, Some(REVIEW_TOKEN)).await.0, StatusCode::OK);
+    assert_eq!(human(&world, i, "approve", None, Some(REVIEW_TOKEN)).await.0, StatusCode::OK, "另一端的获准版本不冲突");
+
+    let project = project_of(&world, android).await;
+    let route = format!("/api/projects/{project}/cases/TC-04/approved-script");
+    let (_, body) = send(&world.app, Method::GET, &route, &node_headers(world.node), "").await;
+    let got = json_body(&body);
+    assert_eq!((got["id"].as_str(), got["target"].as_str()), (Some(a.to_string().as_str()), Some("android_app")), "不给端就是安卓 App");
+    let (_, body) = send(&world.app, Method::GET, &format!("{route}?target=ios_web"), &node_headers(world.node), "").await;
+    let got = json_body(&body);
+    assert_eq!((got["id"].as_str(), got["web_url"].as_str()), (Some(i.to_string().as_str()), Some("https://web.example/")));
+    assert_eq!(send(&world.app, Method::GET, &format!("{route}?target=ios_app"), &node_headers(world.node), "").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&world.app, Method::GET, &format!("{route}?target=x"), &node_headers(world.node), "").await.0, StatusCode::BAD_REQUEST);
+
+    let (_, body) = send(&world.app, Method::GET, &format!("/api/scripts/{i}/files"), &node_headers(world.node), "").await;
+    let got = json_body(&body);
+    assert_eq!((got["target"].as_str(), got["web_url"].as_str()), (Some("ios_web"), Some("https://web.example/")), "自检也要知道端和链接");
+}
+
+#[tokio::test]
+async fn 回归请求只派给能跑这一端的设备() {
+    let world = World::new().await;
+    let run = world.run().await;
+    sqlx::query("update runs set target = 'ios_web', web_url = 'https://web.example/' where id = $1").bind(run).execute(world.state.pool()).await.unwrap();
+    let script = archived(&world, run).await;
+    self_check_passed(&world, script, "ok").await;
+    assert_eq!(human(&world, script, "approve", None, Some(REVIEW_TOKEN)).await.0, StatusCode::OK);
+    let pool = world.state.pool();
+    // 「测试设备」是安卓手机；再登记一台 iOS 模拟器
+    sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'SIM-1', 'ios', 'idle')").bind(world.node).execute(pool).await.unwrap();
+    sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'SIM-2', 'ios', 'idle')").bind(world.node).execute(pool).await.unwrap();
+
+    // 指定设备：必须是这个节点上、平台对得上的设备
+    let err = crate::regress_requests::create(pool, script, world.node, Some("测试设备")).await.unwrap_err();
+    assert!(err.to_string().contains("iOS的脚本") && err.to_string().contains("安卓设备"), "{err}");
+    assert!(crate::regress_requests::create(pool, script, world.node, Some("没有这台")).await.is_err());
+
+    // 指定了 SIM-2：别的设备（哪怕也是 iOS）都领不到
+    crate::regress_requests::create(pool, script, world.node, Some("SIM-2")).await.unwrap();
+    assert!(crate::regress_requests::claim(pool, world.node, "测试设备").await.unwrap().is_none(), "iOS 网页脚本不能派给安卓手机");
+    assert!(crate::regress_requests::claim(pool, world.node, "SIM-1").await.unwrap().is_none(), "指定了别的设备");
+    let claimed = crate::regress_requests::claim(pool, world.node, "SIM-2").await.unwrap().expect("指定的模拟器能领到");
+    assert_eq!((claimed.script_id, claimed.target.as_str()), (script, "ios_web"));
+    crate::regress_requests::finish(pool, world.node, claimed.id, true, "ok").await.unwrap();
+
+    // 不指定：任意一台 iOS 设备都能领，安卓手机仍然不行
+    crate::regress_requests::create(pool, script, world.node, None).await.unwrap();
+    assert!(crate::regress_requests::claim(pool, world.node, "测试设备").await.unwrap().is_none());
+    assert!(crate::regress_requests::claim(pool, world.node, "SIM-1").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn 自检回归按用例要求领账号_明文只给一次_用完放回() {
+    let world = World::new().await;
+    let run = world.run().await;
+    let script = archived(&world, run).await;
+    let pool = world.state.pool();
+    let route = format!("/api/node/scripts/{script}/account-hold");
+    let body = json!({"serial": "测试设备", "purpose": "self_check"}).to_string();
+
+    // 用例不要求账号：不领
+    assert_eq!(send(&world.app, Method::PUT, &route, &node_headers(world.node), body.clone()).await.0, StatusCode::NO_CONTENT);
+
+    // 用例要求主播账号，池里有一个
+    sqlx::query("update test_cases set account_identity = 'host' where id = $1").bind(case_of(&world, run).await).execute(pool).await.unwrap();
+    let project = project_of(&world, run).await;
+    let key = crate::accounts::AccountKey::from_hex(&"cd".repeat(32)).unwrap();
+    crate::accounts::import_accounts(
+        pool, &key, &project, "debug",
+        &[crate::accounts::NewAccount { username: "synthetic-host@x.invalid".into(), password: "synthetic-pass-7!".into(), nickname: "合成主播".into(), tags: vec![], device_serial: None, identities: vec![] }],
+    )
+    .await
+    .unwrap();
+    sqlx::query("update test_accounts set identities = '{host}'").execute(pool).await.unwrap();
+
+    let (status, bytes) = send(&world.app, Method::PUT, &route, &node_headers(world.node), body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
+    let hold: Uuid = json_body(&bytes)["hold_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(json_body(&bytes)["start_state"], "logged_in", "没标起始状态：要账号就由前置准备登录好");
+    let status: String = sqlx::query_scalar("select status from test_accounts").fetch_one(pool).await.unwrap();
+    assert_eq!(status, "leased", "领走的账号别的执行和试跑不能再挑");
+    let (status, bytes) = send(&world.app, Method::PUT, &route, &node_headers(world.node), body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "唯一的账号已被占着");
+    assert!(text(&bytes).contains("host"), "{}", text(&bytes));
+
+    // 明文只给领走它的节点、只给一次
+    let other = Uuid::new_v4();
+    assert!(matches!(crate::script_accounts::take_credentials(pool, Some(&key), hold, other).await, Err(crate::trials::CredentialError::Forbidden)));
+    let credentials = crate::script_accounts::take_credentials(pool, Some(&key), hold, world.node).await.ok().unwrap();
+    assert_eq!((credentials.username.as_str(), credentials.password.as_str()), ("synthetic-host@x.invalid", "synthetic-pass-7!"));
+    assert!(matches!(crate::script_accounts::take_credentials(pool, Some(&key), hold, world.node).await, Err(crate::trials::CredentialError::Gone)));
+
+    // 放回后账号空闲，可以再领
+    let release = format!("/api/node/account-holds/{hold}/release");
+    assert_eq!(send(&world.app, Method::PUT, &release, &node_headers(world.node), "").await.0, StatusCode::NO_CONTENT);
+    let status: String = sqlx::query_scalar("select status from test_accounts").fetch_one(pool).await.unwrap();
+    assert_eq!(status, "idle");
+    assert!(matches!(crate::script_accounts::take_credentials(pool, Some(&key), hold, world.node).await, Err(crate::trials::CredentialError::Gone)), "放回后不能再取明文");
+    // 登录类用例：照样领账号（脚本自己输入），起始状态是未登录
+    sqlx::query("update test_cases set start_state = 'logged_out' where id = $1").bind(case_of(&world, run).await).execute(pool).await.unwrap();
+    let (status, bytes) = send(&world.app, Method::PUT, &route, &node_headers(world.node), body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(json_body(&bytes)["start_state"], "logged_out");
+
+    // 服务重启时全部放回
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(crate::script_accounts::release_all(&mut conn).await.unwrap(), 1);
+    let status: String = sqlx::query_scalar("select status from test_accounts").fetch_one(pool).await.unwrap();
+    assert_eq!(status, "idle");
+    assert_eq!(send(&world.app, Method::PUT, &route, &[], json!({"serial": "x", "purpose": "self_check"}).to_string()).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn 用例内容变过的旧脚本不能获准() {
     let world = World::new().await;
     let run = world.run().await;
@@ -394,16 +519,11 @@ async fn 人工拒绝要写原因_候选和自检通过都可拒绝_获准后不
 }
 
 #[tokio::test]
-async fn 人工操作要审核令牌_节点令牌不行_未知脚本404() {
+async fn 节点令牌不能替人决定_未知脚本404() {
     let world = World::new().await;
     let run = world.run().await;
     let script = archived(&world, run).await;
     self_check_passed(&world, script, "ok").await;
-    for token in [None, Some("wrong-token-0123456789")] {
-        for action in ["approve", "retire", "reject"] {
-            assert_eq!(human(&world, script, action, Some("x"), token).await.0, StatusCode::FORBIDDEN, "{action} {token:?}");
-        }
-    }
     // 节点令牌和节点编号不是人的授权。
     let mut headers = WRITE_HEADERS.to_vec();
     let bearer = format!("Bearer {TOKEN}");
@@ -440,7 +560,7 @@ async fn 状态说明不超过库里的上限_自检输出长也能获准() {
 }
 
 #[tokio::test]
-async fn 按项目列出所有脚本_带用例编号和标题_不带源码() {
+async fn 按项目列出所有脚本_带用例编号标题模块和端_不带源码() {
     let world = World::new().await;
     let run = world.run().await;
     let first = archived(&world, run).await;
@@ -456,6 +576,15 @@ async fn 按项目列出所有脚本_带用例编号和标题_不带源码() {
     assert_eq!((rows[0]["version"].as_i64(), rows[1]["version"].as_i64()), (Some(2), Some(1)), "同一用例新版本在前");
     assert_eq!(rows[1]["id"].as_str(), Some(first.to_string().as_str()));
     assert!(rows.iter().all(|r| r.get("files").is_none()), "不带源码");
+    assert_eq!((rows[0]["module_id"].clone(), rows[0]["module_name"].clone()), (json!(null), json!(null)), "用例还没分模块");
+    assert!(rows[0]["target"].as_str().is_some(), "带上脚本来自哪一端");
+    // 用例挂到模块下以后，脚本库能按模块分组
+    let case = case_of(&world, run).await;
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) select project_id, '房间激励' from test_cases where id = $1 returning id").bind(case).fetch_one(world.state.pool()).await.unwrap();
+    sqlx::query("update test_cases set module_id = $1 where id = $2").bind(module).bind(case).execute(world.state.pool()).await.unwrap();
+    let (_, body) = send(&world.app, Method::GET, &format!("/api/projects/{project}/scripts"), &[], "").await;
+    let rows = json_body(&body);
+    assert!(rows.as_array().unwrap().iter().all(|r| r["module_id"] == json!(module.to_string()) && r["module_name"] == "房间激励"));
     let (status, body) = send(&world.app, Method::GET, "/api/projects/不存在的项目/scripts", &[], "").await;
     assert_eq!((status, json_body(&body)), (StatusCode::OK, json!([])));
 }
@@ -561,4 +690,44 @@ async fn 回归回报的格式和认证() {
     assert_eq!(send(&world.app, Method::PUT, &route, &node_headers(other), regression_body(true, "ok")).await.0, StatusCode::CREATED);
     let owner: Uuid = sqlx::query_scalar("select node_id from script_regressions").fetch_one(world.state.pool()).await.unwrap();
     assert_eq!(owner, other);
+}
+
+#[tokio::test]
+async fn 公共流程脚本_按脚本或执行所在项目和端给已获准版本_没获准不给() {
+    let world = World::new().await;
+    let run = world.run().await;
+    let script = archived(&world, run).await;
+    let pool = world.state.pool();
+    let get_shared = |query: String| {
+        let app = world.app.clone();
+        let headers = node_headers(world.node);
+        async move { send(&app, Method::GET, &format!("/api/node/shared-scripts?{query}"), &headers, "").await }
+    };
+
+    // 用例不是公共流程：什么都不给
+    let (status, bytes) = get_shared(format!("script_id={script}")).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
+    assert_eq!(json_body(&bytes), json!({}));
+
+    // 标成公共登录，但脚本还只是候选：仍然不给（前置准备用手写流程兜底）
+    let case = case_of(&world, run).await;
+    sqlx::query("update test_cases set shared_flow = 'login' where id = $1").bind(case).execute(pool).await.unwrap();
+    assert_eq!(json_body(&get_shared(format!("run_id={run}")).await.1), json!({}));
+
+    // 获准后按脚本和按执行都能取到，带文件和版本
+    sqlx::query("update scripts set status = 'approved' where id = $1").bind(script).execute(pool).await.unwrap();
+    for query in [format!("script_id={script}"), format!("run_id={run}")] {
+        let body = json_body(&get_shared(query).await.1);
+        assert_eq!(body["login"]["id"], json!(script));
+        assert!(body["login"]["files"].as_object().is_some_and(|f| !f.is_empty()), "{body}");
+        assert!(body.get("logout").is_none());
+    }
+
+    // 同一项目每种公共流程只能有一条用例
+    let project: Uuid = sqlx::query_scalar("select project_id from test_cases where id = $1").bind(case).fetch_one(pool).await.unwrap();
+    let dup = sqlx::query("insert into test_cases (project_id, code, title, shared_flow) values ($1, 'DUP-LOGIN', '另一个登录', 'login')").bind(project).execute(pool).await;
+    assert!(dup.is_err(), "第二条公共登录用例应被唯一约束拒绝");
+
+    assert_eq!(get_shared(format!("script_id={script}&run_id={run}")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&world.app, Method::GET, &format!("/api/node/shared-scripts?script_id={script}"), &[], "").await.0, StatusCode::UNAUTHORIZED);
 }

@@ -162,9 +162,13 @@ pub struct CasegenInput {
     pub writer_role: Option<String>,
     #[serde(default)]
     pub reviewer_role: Option<String>,
+    /// 要覆盖的端；空 = 安卓 App 和 iOS App
+    #[serde(default)]
+    pub targets: Vec<protocol::Target>,
 }
 
 pub struct Validated {
+    pub targets: Vec<protocol::Target>,
     pub module: String,
     pub doc: String,
     pub links: Vec<String>,
@@ -191,7 +195,13 @@ pub fn validate(input: &CasegenInput) -> Res<Validated> {
     if total > MAX_TOTAL_SHOT_BYTES {
         return invalid(format!("截图合计 {} MB，超过 {} MB 的上限，请少传几张或裁小一点", total.div_ceil(1024 * 1024), MAX_TOTAL_SHOT_BYTES / 1024 / 1024));
     }
-    Ok(Validated { module, doc, links, shots })
+    let mut targets = input.targets.clone();
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        targets = vec![protocol::Target::AndroidApp, protocol::Target::IosApp];
+    }
+    Ok(Validated { targets, module, doc, links, shots })
 }
 
 // ---------------------------------------------------------------- 数据库
@@ -202,6 +212,13 @@ pub struct RequestView {
     pub status: String,
     pub detail: String,
     pub requested_at: DateTime<Utc>,
+    /// 大纲里已经生成的条数 / 大纲总条数（还没出大纲都是 0）
+    pub done: i64,
+    pub total: i64,
+    /// 当前这一步（出大纲或生成一条用例）开始计时的时间；只有「生成中」才有
+    pub step_started_at: Option<DateTime<Utc>>,
+    /// 每一步的时限（秒），来自参数配置，前端据此显示倒计时
+    pub step_timeout_s: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -234,7 +251,10 @@ pub async fn list(pool: &PgPool, project: &str) -> Res<Vec<ModuleView>> {
                 (select count(*) from test_cases c where c.module_id = m.id and c.status != 'archived' and c.review_status = 'needs_human') as needs_human_count,
                 (select count(*) from runs x join test_cases c on c.id = x.case_id
                   where c.module_id = m.id and x.status in ('queued','assigned','running','judging')) as active_runs,
-                r.id as req_id, r.status as req_status, r.detail as req_detail, r.requested_at as req_at
+                r.id as req_id, r.status as req_status, r.detail as req_detail, r.requested_at as req_at,
+                (select count(*) from jsonb_array_elements(coalesce(r.outline, '[]'::jsonb)) e where e->>'status' = 'done') as req_done,
+                coalesce(jsonb_array_length(r.outline), 0)::bigint as req_total,
+                case when r.status = 'running' then coalesce(r.progress_at, r.claimed_at) end as req_step_at
          from modules m
          left join lateral (select * from casegen_requests q where q.module_id = m.id order by q.requested_at desc limit 1) r on true
          where m.project_id = $1 order by m.created_at, m.name",
@@ -242,6 +262,7 @@ pub async fn list(pool: &PgPool, project: &str) -> Res<Vec<ModuleView>> {
     .bind(project_id)
     .fetch_all(pool)
     .await?;
+    let step_timeout_s = crate::configs::runtime_params(pool).await.casegen_timeout_s;
     Ok(rows
         .iter()
         .map(|row| ModuleView {
@@ -257,6 +278,10 @@ pub async fn list(pool: &PgPool, project: &str) -> Res<Vec<ModuleView>> {
                 status: row.get("req_status"),
                 detail: row.get("req_detail"),
                 requested_at: row.get("req_at"),
+                done: row.get("req_done"),
+                total: row.get("req_total"),
+                step_started_at: row.get("req_step_at"),
+                step_timeout_s,
             }),
         })
         .collect())
@@ -295,17 +320,21 @@ pub async fn create_request(pool: &PgPool, project: &str, user: Uuid, input: &Ca
     let module_id = upsert_module(&mut tx, project_id, &v.module).await?;
     let sha = hex::encode(Sha256::digest(v.doc.as_bytes()));
     let doc_id: Uuid = sqlx::query_scalar(
-        "insert into project_docs (project_id, sha256, content) values ($1, $2, $3)
-         on conflict (project_id, sha256) do update set sha256 = excluded.sha256 returning id",
+        "insert into project_docs (project_id, sha256, content, module_id, title, uploaded_by, summary_status) values ($1, $2, $3, $4, $5, $6, 'pending')
+         on conflict (project_id, sha256) do update set module_id = coalesce(project_docs.module_id, excluded.module_id) returning id",
     )
     .bind(project_id)
     .bind(&sha)
     .bind(&v.doc)
+    .bind(module_id)
+    .bind(crate::project_docs::title_of(&v.doc))
+    .bind(user)
     .fetch_one(&mut *tx)
     .await?;
+    crate::groups::requirements::ensure(&mut tx, doc_id).await?;
     let inserted: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
-        "insert into casegen_requests (project_id, module_id, doc_id, node_id, requested_by, ui_links, writer_role, reviewer_role)
-         values ($1,$2,$3,$4,$5,$6,$7,$8) returning id",
+        "insert into casegen_requests (project_id, module_id, doc_id, node_id, requested_by, ui_links, writer_role, reviewer_role, targets)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id",
     )
     .bind(project_id)
     .bind(module_id)
@@ -315,6 +344,7 @@ pub async fn create_request(pool: &PgPool, project: &str, user: Uuid, input: &Ca
     .bind(serde_json::json!(v.links))
     .bind(&input.writer_role)
     .bind(&input.reviewer_role)
+    .bind(protocol::targets::codes(&v.targets))
     .fetch_one(&mut *tx)
     .await;
     let request_id = match inserted {
@@ -361,11 +391,15 @@ pub struct RequestDetail {
     pub screenshot_count: i64,
     pub doc_sha256: String,
     pub requested_at: DateTime<Utc>,
+    /// 大纲：每一条的状态（pending / done / failed）和失败原因；还没出大纲是空
+    pub outline: Vec<serde_json::Value>,
+    pub done: usize,
+    pub total: usize,
 }
 
 pub async fn request_detail(pool: &PgPool, id: Uuid) -> Res<RequestDetail> {
     let row = sqlx::query(
-        "select r.id, m.name as module, r.status, r.detail, r.ui_links, d.sha256, r.requested_at,
+        "select r.id, m.name as module, r.status, r.detail, r.ui_links, d.sha256, r.requested_at, r.outline,
                 (select count(*) from casegen_screenshots s where s.request_id = r.id) as shots
          from casegen_requests r join modules m on m.id = r.module_id join project_docs d on d.id = r.doc_id where r.id = $1",
     )
@@ -374,6 +408,7 @@ pub async fn request_detail(pool: &PgPool, id: Uuid) -> Res<RequestDetail> {
     .await?
     .ok_or_else(|| ModuleError::NotFound("没有这个生成请求".into()))?;
     let links: serde_json::Value = row.get("ui_links");
+    let outline: Vec<serde_json::Value> = row.get::<Option<serde_json::Value>, _>("outline").and_then(|v| v.as_array().cloned()).unwrap_or_default();
     Ok(RequestDetail {
         id: row.get("id"),
         module: row.get("module"),
@@ -383,6 +418,9 @@ pub async fn request_detail(pool: &PgPool, id: Uuid) -> Res<RequestDetail> {
         screenshot_count: row.get("shots"),
         doc_sha256: row.get("sha256"),
         requested_at: row.get("requested_at"),
+        done: outline.iter().filter(|i| i["status"] == "done").count(),
+        total: outline.len(),
+        outline,
     })
 }
 
@@ -429,7 +467,7 @@ pub(crate) async fn api_create_request(
     let Json(mut input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式无效，或内容太大（截图合计不要超过约 18MB）".to_string()))?;
     // 先校验必填和格式，再校验身份和节点属主：缺项的提示不依赖库
     let validated = validate(&input).map_err(|e| api_error(e, "校验失败"))?;
-    let user = crate::api::owner_check(&state, &headers, input.node_id).await?;
+    let user = crate::api::require_browser_user(&state, &headers).await?;
     if !state.app.node_exists(input.node_id).await.map_err(|e| internal("查询节点失败", e))? {
         return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
     }
@@ -463,14 +501,26 @@ pub(crate) async fn api_request_detail(State(state): State<ApiState>, Path(id): 
 
 // ---------------------------------------------------------------- 节点侧：领取、回报生成结果
 
-/// 领取后超过这么久还没回报，当作节点没有回报。
-pub const CLAIM_TIMEOUT_MINUTES: i32 = 30;
+/// 领取后超过这么久没有任何进度回报（出大纲、每生成一条用例都算进度），当作节点没有回报。
+/// 要比「用例生成单步时限」的上限（2 小时以内的单步）更宽松一点，免得一步正常慢就被判失败。
+pub const CLAIM_TIMEOUT_MINUTES: i32 = 150;
 pub const MAX_CASES: usize = 40;
+/// 生成的单条用例步骤数：超过「建议拆分」线只在备注里提醒，超过「上限」按没通过校验处理（可继续生成重做）。
+/// 真机执行约 23 秒一步，步骤太多单条跑不完，评审和判定也会又慢又贵。
+pub const CASE_STEPS_WARN: usize = 25;
+pub const CASE_STEPS_MAX: usize = 40;
 
 #[derive(Debug, Serialize)]
 pub struct ClaimedShot {
     pub content_type: String,
     pub data_b64: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClaimedReq {
+    pub code: String,
+    pub title: String,
+    pub body: String,
 }
 
 /// 节点领到的生成任务。文档和截图随请求一起给，节点不需要再来取。
@@ -484,20 +534,33 @@ pub struct Claimed {
     pub screenshots: Vec<ClaimedShot>,
     pub writer_role: Option<String>,
     pub reviewer_role: Option<String>,
+    /// 群里分工出用例时的范围和档案事实；页面发起的请求为空
+    pub focus: String,
+    /// 文档按标题拆出的需求条目；节点生成单条用例时只带用到的几条
+    pub reqs: Vec<ClaimedReq>,
+    /// 这次生成要覆盖的端
+    pub targets: Vec<protocol::Target>,
+    /// 已有的大纲（继续生成时带着，节点只生成 pending 的几条）；还没出大纲是 null
+    pub outline: Option<serde_json::Value>,
+    /// 测试用例角色是 OpenAI API 时的调用授权
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai_grant: Option<Uuid>,
 }
 
 pub async fn claim(pool: &PgPool, node_id: Uuid) -> Res<Option<Claimed>> {
     let mut tx = pool.begin().await?;
     // 领走太久没回报的请求转失败，免得一直占着「同模块只能有一个未结束请求」
     sqlx::query(
-        "update casegen_requests set status = 'failed', detail = '节点没有回报生成结果（超时）', finished_at = now()
-         where status = 'running' and claimed_at < now() - make_interval(mins => $1)",
+        "update casegen_requests set
+           status = case when exists (select 1 from jsonb_array_elements(coalesce(outline, '[]'::jsonb)) e where e->>'status' = 'done') then 'partial' else 'failed' end,
+           detail = '节点没有回报生成进度（超时）', finished_at = now()
+         where status = 'running' and coalesce(progress_at, claimed_at) < now() - make_interval(mins => $1)",
     )
     .bind(CLAIM_TIMEOUT_MINUTES)
     .execute(&mut *tx)
     .await?;
     let Some(row) = sqlx::query(
-        "select r.id, r.ui_links, r.writer_role, r.reviewer_role, m.name as module, p.name as project, d.content
+        "select r.id, r.doc_id, r.targets, r.ui_links, r.writer_role, r.reviewer_role, r.outline, r.focus, m.name as module, p.name as project, d.content
          from casegen_requests r
          join modules m on m.id = r.module_id join projects p on p.id = r.project_id join project_docs d on d.id = r.doc_id
          where r.node_id = $1 and r.status = 'queued' order by r.requested_at limit 1 for update of r skip locked",
@@ -510,11 +573,15 @@ pub async fn claim(pool: &PgPool, node_id: Uuid) -> Res<Option<Claimed>> {
         return Ok(None);
     };
     let id: Uuid = row.get("id");
-    sqlx::query("update casegen_requests set status = 'running', claimed_at = now() where id = $1").bind(id).execute(&mut *tx).await?;
+    sqlx::query("update casegen_requests set status = 'running', claimed_at = now(), progress_at = now() where id = $1").bind(id).execute(&mut *tx).await?;
     let shots = sqlx::query("select content_type, bytes from casegen_screenshots where request_id = $1 order by seq")
         .bind(id)
         .fetch_all(&mut *tx)
         .await?;
+    let doc_id: Uuid = row.get("doc_id");
+    // 老请求的文档可能还没拆过条目
+    crate::groups::requirements::ensure(&mut tx, doc_id).await?;
+    let reqs = sqlx::query("select code, title, body from requirement_items where doc_id = $1 order by seq").bind(doc_id).fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let links: serde_json::Value = row.get("ui_links");
     Ok(Some(Claimed {
@@ -532,6 +599,11 @@ pub async fn claim(pool: &PgPool, node_id: Uuid) -> Res<Option<Claimed>> {
             .collect(),
         writer_role: row.get("writer_role"),
         reviewer_role: row.get("reviewer_role"),
+        targets: protocol::targets::targets_of(&row.get::<Vec<String>, _>("targets")),
+        reqs: reqs.iter().map(|r| ClaimedReq { code: r.get("code"), title: r.get("title"), body: r.get("body") }).collect(),
+        outline: row.get("outline"),
+        focus: row.get("focus"),
+        openai_grant: None,
     }))
 }
 
@@ -555,8 +627,51 @@ pub fn split_case_docs(text: &str) -> Vec<String> {
     docs
 }
 
-/// 解析并校验生成的用例：和导入用例同一套规则（`parse_case`），再加几条对「模型写的」更严的：
-/// 编号由平台分配（不信模型给的，免得覆盖已有用例）、不能是「故意失败」级别、文字里不能有明文密码。
+/// 对「模型写的」用例比导入更严的几条检查：编号由平台分配（不信模型给的，免得覆盖已有用例）、
+/// 不能是「故意失败」级别、文字里不能有明文密码。通过返回改好编号的用例，不通过返回原因（不回显值）。
+fn check_generated(request_id: Uuid, no: usize, source: &str, mut case: crate::cases::NewCase) -> Result<crate::cases::NewCase, String> {
+    if case.should_fail {
+        return Err(format!("{source}：生成的用例不能是「{}」级别", crate::cases::NEGATIVE_LEVEL));
+    }
+    let joined = format!("{}\n{}\n{}\n{}\n{}", case.title, case.preconditions.join("\n"), case.steps.join("\n"), case.expected.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n"), case.note);
+    if plain_password_line(&joined).is_some() {
+        return Err(format!("{source}：文字里疑似有明文密码（值未显示），账号密码只能用 {{{{account.xxx}}}} 占位符"));
+    }
+    let short = &request_id.simple().to_string()[..6];
+    case.code = format!("GEN-{short}-{no:02}");
+    Ok(case)
+}
+
+/// 模型写的端只能在本次请求的范围里；网址必须照抄自需求文档或 UI 链接，编的一律丢掉（改成 App 内入口并写备注）。
+pub fn fit_targets(case: &mut crate::cases::NewCase, wanted: &[protocol::Target], sources: &str) {
+    let mut targets: Vec<protocol::Target> = protocol::targets::targets_of(&case.platforms).into_iter().filter(|t| wanted.contains(t)).collect();
+    if targets.is_empty() {
+        targets = wanted.to_vec();
+    }
+    case.platforms = protocol::targets::codes(&targets);
+    if !targets.iter().any(|t| t.is_web()) {
+        case.web_entry = None;
+        case.web_url = None;
+        return;
+    }
+    if case.web_url.as_ref().is_some_and(|u| !sources.contains(u.as_str())) {
+        case.web_url = None;
+        case.web_entry = Some(protocol::targets::WEB_IN_APP.into());
+        let tip = "模型写的网址不在需求文档里，已改成 App 内入口，请核对";
+        case.note = if case.note.is_empty() { tip.into() } else { format!("{}；{tip}", case.note) };
+    }
+    if case.web_entry.is_none() {
+        case.web_entry = Some(protocol::targets::WEB_IN_APP.into());
+    }
+}
+
+/// 本次生成请求要覆盖的端，以及能照抄网址的出处（需求文档和 UI 链接）。
+async fn request_scope(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<(Vec<protocol::Target>, String), sqlx::Error> {
+    let (targets, sources): (Vec<String>, String) = sqlx::query_as("select r.targets, d.content || E'\\n' || r.ui_links::text from casegen_requests r join project_docs d on d.id = r.doc_id where r.id = $1").bind(id).fetch_one(tx).await?;
+    Ok((protocol::targets::targets_of(&targets), sources))
+}
+
+/// 解析并校验一次性生成的一批用例（老流程）：和导入用例同一套规则（`parse_case`），再加 `check_generated`。
 /// **任何一条不合格整批拒收**，错误里不回显值。
 pub fn parse_generated(request_id: Uuid, text: &str) -> Result<Vec<crate::cases::NewCase>, String> {
     let docs = split_case_docs(text);
@@ -566,29 +681,28 @@ pub fn parse_generated(request_id: Uuid, text: &str) -> Result<Vec<crate::cases:
     if docs.len() > MAX_CASES {
         return Err(format!("模型输出了 {} 条用例，超过上限 {MAX_CASES}，整批拒收", docs.len()));
     }
-    let short = &request_id.simple().to_string()[..6];
     let mut cases = vec![];
     let mut errors = vec![];
     for (i, doc) in docs.iter().enumerate() {
         let source = format!("第 {} 条用例", i + 1);
-        match crate::cases::parse_case(doc, &source) {
+        match crate::cases::parse_case(doc, &source).and_then(|c| check_generated(request_id, i + 1, &source, c)) {
+            Ok(case) => cases.push(case),
             Err(e) => errors.push(e),
-            Ok(mut case) => {
-                if case.should_fail {
-                    errors.push(format!("{source}：生成的用例不能是「{}」级别", crate::cases::NEGATIVE_LEVEL));
-                    continue;
-                }
-                let joined = format!("{}\n{}\n{}\n{}\n{}", case.title, case.preconditions.join("\n"), case.steps.join("\n"), case.expected.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n"), case.note);
-                if plain_password_line(&joined).is_some() {
-                    errors.push(format!("{source}：文字里疑似有明文密码（值未显示），账号密码只能用 {{{{account.xxx}}}} 占位符"));
-                    continue;
-                }
-                case.code = format!("GEN-{short}-{:02}", i + 1);
-                cases.push(case);
-            }
         }
     }
     if errors.is_empty() { Ok(cases) } else { Err(errors.join("；")) }
+}
+
+/// 解析逐条生成的一条用例（大纲里的第 `no` 条）：必须恰好一条。
+pub fn parse_one_generated(request_id: Uuid, no: usize, text: &str) -> Result<crate::cases::NewCase, String> {
+    let docs = split_case_docs(text);
+    let source = format!("第 {no} 条用例");
+    match docs.len() {
+        0 => return Err(format!("{source}：模型没有输出用例")),
+        1 => {}
+        n => return Err(format!("{source}：模型一次输出了 {n} 条，这里只要一条")),
+    }
+    crate::cases::parse_case(&docs[0], &source).and_then(|c| check_generated(request_id, no, &source, c))
 }
 
 #[derive(Debug, Deserialize)]
@@ -613,6 +727,34 @@ pub struct CaseBrief {
     pub expected: Vec<String>,
 }
 
+async fn insert_generated_case(tx: &mut sqlx::PgConnection, project_id: Uuid, module_id: Uuid, c: &crate::cases::NewCase) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, data, refs, note, should_fail, status, module_id, origin, review_status, web_entry, web_url)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,false,'active',$12,'generated','draft',$13,$14)",
+    )
+    .bind(project_id)
+    .bind(&c.code)
+    .bind(&c.title)
+    .bind(&c.level)
+    .bind(&c.platforms)
+    .bind(serde_json::json!(c.preconditions))
+    .bind(serde_json::json!(c.steps))
+    .bind(serde_json::to_value(&c.expected).expect("可序列化"))
+    .bind(&c.data)
+    .bind(serde_json::json!(c.refs))
+    .bind(&c.note)
+    .bind(module_id)
+    .bind(&c.web_entry)
+    .bind(&c.web_url)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+fn brief_of(c: &crate::cases::NewCase) -> CaseBrief {
+    CaseBrief { code: c.code.clone(), title: c.title.clone(), preconditions: c.preconditions.clone(), steps: c.steps.clone(), expected: c.expected.iter().map(|e| e.text.clone()).collect() }
+}
+
 pub struct Finished {
     pub status: &'static str,
     pub detail: String,
@@ -624,7 +766,7 @@ pub struct Finished {
 pub async fn finish(pool: &PgPool, node_id: Uuid, id: Uuid, input: &FinishInput) -> Res<Finished> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "select r.node_id, r.status, r.project_id, r.module_id from casegen_requests r where r.id = $1 for update",
+        "select r.node_id, r.status, r.project_id, r.module_id, r.outline from casegen_requests r where r.id = $1 for update",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -637,45 +779,40 @@ pub async fn finish(pool: &PgPool, node_id: Uuid, id: Uuid, input: &FinishInput)
         return Err(ModuleError::Conflict("这个生成请求已经不在运行中".into()));
     }
     let detail: String = input.detail.chars().take(1800).collect();
+    // 逐条生成的请求（有大纲、回报里没有整批文本）：用例已经一条一条入库了，这里只按大纲里的完成情况定最终状态
+    if let (Some(items), None) = (row.get::<Option<serde_json::Value>, _>("outline").and_then(|v| v.as_array().cloned()), &input.cases_text) {
+        let total = items.len();
+        let done = items.iter().filter(|i| i["status"] == "done").count();
+        let failed: Vec<String> = items.iter().filter(|i| i["status"] == "failed").map(|i| format!("第 {} 条：{}", i["no"], i["reason"].as_str().unwrap_or(""))).collect();
+        let (status, detail) = if input.ok && done == total {
+            ("finished", format!("生成了 {done} 条用例（草稿，待复核）。{detail}"))
+        } else if done == 0 {
+            ("failed", if input.ok { "没有生成出任何用例".to_string() } else { detail })
+        } else if input.ok {
+            ("partial", format!("已生成 {done}/{total} 条，有 {} 条没通过校验：{}", failed.len(), failed.join("；").chars().take(1500).collect::<String>()))
+        } else {
+            ("partial", format!("已生成 {done}/{total} 条，剩下的没有生成：{detail}"))
+        };
+        let detail: String = detail.chars().take(1900).collect();
+        sqlx::query("update casegen_requests set status = $2, detail = $3, finished_at = now() where id = $1").bind(id).bind(status).bind(&detail).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(Finished { status, detail, codes: items.iter().filter_map(|i| i["code"].as_str().map(str::to_string)).collect(), cases: vec![] });
+    }
     let (status, detail, codes, briefs) = if !input.ok {
         ("failed", detail, vec![], vec![])
     } else {
+        let (wanted, sources) = request_scope(&mut tx, id).await?;
         match parse_generated(id, input.cases_text.as_deref().unwrap_or("")) {
             Err(why) => ("failed", format!("生成的用例没有通过校验，整批没有入库：{}", why.chars().take(1700).collect::<String>()), vec![], vec![]),
-            Ok(cases) => {
+            Ok(mut cases) => {
+                cases.iter_mut().for_each(|c| fit_targets(c, &wanted, &sources));
                 let project_id: Uuid = row.get("project_id");
                 let module_id: Uuid = row.get("module_id");
                 for c in &cases {
-                    sqlx::query(
-                        "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, data, refs, note, should_fail, status, module_id, origin, review_status)
-                         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,false,'active',$12,'generated','draft')",
-                    )
-                    .bind(project_id)
-                    .bind(&c.code)
-                    .bind(&c.title)
-                    .bind(&c.level)
-                    .bind(&c.platforms)
-                    .bind(serde_json::json!(c.preconditions))
-                    .bind(serde_json::json!(c.steps))
-                    .bind(serde_json::to_value(&c.expected).expect("可序列化"))
-                    .bind(&c.data)
-                    .bind(serde_json::json!(c.refs))
-                    .bind(&c.note)
-                    .bind(module_id)
-                    .execute(&mut *tx)
-                    .await?;
+                    insert_generated_case(&mut tx, project_id, module_id, c).await?;
                 }
                 let codes: Vec<String> = cases.iter().map(|c| c.code.clone()).collect();
-                let briefs = cases
-                    .iter()
-                    .map(|c| CaseBrief {
-                        code: c.code.clone(),
-                        title: c.title.clone(),
-                        preconditions: c.preconditions.clone(),
-                        steps: c.steps.clone(),
-                        expected: c.expected.iter().map(|e| e.text.clone()).collect(),
-                    })
-                    .collect();
+                let briefs = cases.iter().map(brief_of).collect();
                 ("finished", format!("生成了 {} 条用例（草稿，待复核）", codes.len()), codes, briefs)
             }
         }
@@ -690,11 +827,37 @@ pub async fn finish(pool: &PgPool, node_id: Uuid, id: Uuid, input: &FinishInput)
     Ok(Finished { status, detail, codes, cases: briefs })
 }
 
+/// 生成请求可能是群里派的：结果发回群里。失败只记日志，节点的回报已经存下了，后台定时还会再试。
+async fn progress_groups(state: &ApiState) {
+    if let Err(e) = crate::groups::tasks::progress(&state.app).await {
+        tracing::error!("推进群里的任务失败：{e}");
+    }
+}
+
+/// 一次生成可能要很久：授权给 12 小时。记在发起人名下；群里派的同时受群上限约束。
+async fn writer_grant(state: &ApiState, node: Uuid, claimed: &Claimed) -> Result<Option<Uuid>, sqlx::Error> {
+    let writer = state.app.roles_report(node).and_then(|r| {
+        r.roles.into_iter().map(|r| r.config).find(|r| r.slot == protocol::RoleSlot::CaseWriter && claimed.writer_role.as_deref().is_none_or(|id| r.id == id))
+    });
+    let Some(writer) = writer else { return Ok(None) };
+    let pool = state.app.pool();
+    let user: Option<Uuid> = sqlx::query_scalar("select requested_by from casegen_requests where id = $1").bind(claimed.id).fetch_one(pool).await?;
+    let Some(user) = user else { return Ok(None) };
+    let group: Option<Uuid> = sqlx::query_scalar("select group_id from group_tasks where request_id = $1 limit 1").bind(claimed.id).fetch_optional(pool).await?;
+    crate::openai_proxy::grant_for_role(pool, node, user, &writer, group, 12 * 3600).await
+}
+
 pub(crate) async fn api_claim(State(state): State<ApiState>, headers: HeaderMap) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     let node_id = crate::node_identity(&state.app, &headers).await.map_err(|status| (status, String::new()))?;
     match claim(state.app.pool(), node_id).await.map_err(|e| api_error(e, "领取生成请求失败"))? {
-        Some(claimed) => Ok(Json(claimed).into_response()),
+        Some(mut claimed) => {
+            claimed.openai_grant = writer_grant(&state, node_id, &claimed).await.unwrap_or_else(|e| {
+                tracing::error!("给用例生成发 OpenAI 授权失败：{e}");
+                None
+            });
+            Ok(Json(claimed).into_response())
+        }
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }
@@ -709,7 +872,227 @@ pub(crate) async fn api_finish(
     let id: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个生成请求".to_string()))?;
     let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式不对，或内容太大".to_string()))?;
     let done = finish(state.app.pool(), node_id, id, &input).await.map_err(|e| api_error(e, "回报生成结果失败"))?;
+    progress_groups(&state).await;
     Ok(Json(serde_json::json!({ "status": done.status, "detail": done.detail, "codes": done.codes, "cases": done.cases })))
+}
+
+// ---------------------------------------------------------------- 逐条生成：大纲、一条一条入库、继续生成
+
+#[derive(Debug, Deserialize)]
+pub struct OutlineItemInput {
+    pub title: String,
+    #[serde(default)]
+    pub scope: String,
+    /// 这条用例主要对应哪几张 UI 截图（上传顺序的编号，从 1 起）
+    #[serde(default)]
+    pub shots: Vec<u32>,
+    /// 这条用例依据的需求条目编号
+    #[serde(default)]
+    pub reqs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineInput {
+    pub items: Vec<OutlineItemInput>,
+}
+
+fn clip(text: &str, max: usize) -> String {
+    text.trim().chars().take(max).collect()
+}
+
+fn outline_of(row: &sqlx::postgres::PgRow) -> Option<Vec<serde_json::Value>> {
+    row.get::<Option<serde_json::Value>, _>("outline").and_then(|v| v.as_array().cloned())
+}
+
+/// 节点回报大纲：只有领走请求的节点、请求在运行中、且还没有大纲才能存。大纲存下来之后，
+/// 每条用例各自生成、各自入库；失败了也不会丢已经生成的。
+pub async fn save_outline(pool: &PgPool, node_id: Uuid, id: Uuid, input: &OutlineInput) -> Res<usize> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query("select node_id, status, outline, doc_id, (select count(*) from casegen_screenshots s where s.request_id = r.id) as shots from casegen_requests r where r.id = $1 for update")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ModuleError::NotFound("没有这个生成请求".into()))?;
+    if row.get::<Uuid, _>("node_id") != node_id {
+        return Err(ModuleError::Conflict("这个生成请求不是你的节点领走的".into()));
+    }
+    if row.get::<String, _>("status") != "running" {
+        return Err(ModuleError::Conflict("这个生成请求已经不在运行中".into()));
+    }
+    if outline_of(&row).is_some() {
+        return Err(ModuleError::Conflict("这个生成请求已经有大纲了".into()));
+    }
+    if input.items.is_empty() || input.items.len() > MAX_CASES {
+        return Err(ModuleError::Invalid(format!("大纲要有 1 到 {MAX_CASES} 条用例，这次有 {} 条", input.items.len())));
+    }
+    let shots: i64 = row.get("shots");
+    let known: Vec<(String, String, String)> = sqlx::query_as("select code, title, body from requirement_items where doc_id = $1 order by seq").bind(row.get::<Uuid, _>("doc_id")).fetch_all(&mut *tx).await?;
+    let known: Vec<agent::casegen::ReqItem> = known.into_iter().map(|(code, title, body)| agent::casegen::ReqItem { code, title, body }).collect();
+    let mut items = vec![];
+    for (i, item) in input.items.iter().enumerate() {
+        let title = clip(&item.title, 200);
+        if title.is_empty() {
+            return Err(ModuleError::Invalid(format!("大纲第 {} 条没有标题", i + 1)));
+        }
+        let valid_shots: Vec<u32> = item.shots.iter().copied().filter(|n| *n >= 1 && i64::from(*n) <= shots).collect();
+        let reqs: Vec<&str> = agent::casegen::pick_reqs(&item.reqs, &known).into_iter().map(|r| r.code.as_str()).collect();
+        items.push(serde_json::json!({ "no": i + 1, "title": title, "scope": clip(&item.scope, 600), "shots": valid_shots, "reqs": reqs, "status": "pending", "code": null, "reason": "" }));
+    }
+    let count = items.len();
+    sqlx::query("update casegen_requests set outline = $2, progress_at = now() where id = $1").bind(id).bind(serde_json::Value::Array(items)).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(count)
+}
+
+pub enum CaseSaved {
+    Saved(CaseBrief),
+    /// 这一条没通过校验：已经记在大纲里（failed + 原因），其它条不受影响
+    Rejected(String),
+}
+
+/// 节点回报大纲里第 `no` 条用例：校验通过就**立刻入库**（草稿，等复核），大纲里标 done；
+/// 不通过只标这一条 failed 和原因，不影响别的条。
+pub async fn save_case(pool: &PgPool, node_id: Uuid, id: Uuid, no: usize, text: &str) -> Res<CaseSaved> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query("select node_id, status, project_id, module_id, outline from casegen_requests where id = $1 for update")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ModuleError::NotFound("没有这个生成请求".into()))?;
+    if row.get::<Uuid, _>("node_id") != node_id {
+        return Err(ModuleError::Conflict("这个生成请求不是你的节点领走的".into()));
+    }
+    if row.get::<String, _>("status") != "running" {
+        return Err(ModuleError::Conflict("这个生成请求已经不在运行中".into()));
+    }
+    let mut outline = outline_of(&row).ok_or_else(|| ModuleError::Conflict("还没有大纲，不能提交用例".into()))?;
+    let Some(item) = outline.iter_mut().find(|i| i["no"] == no) else {
+        return Err(ModuleError::NotFound(format!("大纲里没有第 {no} 条")));
+    };
+    if item["status"] == "done" {
+        return Err(ModuleError::Conflict(format!("大纲第 {no} 条已经生成过了")));
+    }
+    let (wanted, sources) = request_scope(&mut tx, id).await?;
+    let outcome = match parse_one_generated(id, no, text) {
+        Err(why) => {
+            item["status"] = "failed".into();
+            item["reason"] = clip(&why, 300).into();
+            CaseSaved::Rejected(why)
+        }
+        Ok(case) if case.steps.len() > CASE_STEPS_MAX => {
+            let why = format!("步骤太多（{} 步，上限 {CASE_STEPS_MAX}）：一条用例只该验证一个场景，请拆成几条", case.steps.len());
+            item["status"] = "failed".into();
+            item["reason"] = why.clone().into();
+            CaseSaved::Rejected(why)
+        }
+        Ok(mut case) => {
+            fit_targets(&mut case, &wanted, &sources);
+            if case.steps.len() > CASE_STEPS_WARN {
+                let tip = format!("步骤过多（{} 步），建议拆成几条再测", case.steps.len());
+                case.note = if case.note.is_empty() { tip } else { format!("{}；{tip}", case.note) };
+            }
+            insert_generated_case(&mut tx, row.get("project_id"), row.get("module_id"), &case).await?;
+            let reqs: Vec<String> = item["reqs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            sqlx::query("update test_cases set req_codes = $3 where project_id = $1 and code = $2").bind(row.get::<Uuid, _>("project_id")).bind(&case.code).bind(reqs).execute(&mut *tx).await?;
+            item["status"] = "done".into();
+            item["code"] = case.code.clone().into();
+            item["reason"] = "".into();
+            CaseSaved::Saved(brief_of(&case))
+        }
+    };
+    sqlx::query("update casegen_requests set outline = $2, progress_at = now() where id = $1").bind(id).bind(serde_json::Value::Array(outline)).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// 继续生成：只有发起请求的人能点；只对「部分完成」或「失败」的请求有效。没通过校验的几条改回待生成，
+/// 已经生成的不动，也不会再生成。请求重新排队，由节点领走后只做 pending 的几条。
+pub async fn resume(pool: &PgPool, user: Uuid, id: Uuid) -> Res<()> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query("select requested_by, status, outline from casegen_requests where id = $1 for update")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ModuleError::NotFound("没有这个生成请求".into()))?;
+    if row.get::<Uuid, _>("requested_by") != user {
+        return Err(ModuleError::Forbidden("只有发起这个生成请求的人能继续生成".into()));
+    }
+    if !matches!(row.get::<String, _>("status").as_str(), "partial" | "failed") {
+        return Err(ModuleError::Conflict("这个生成请求不在可以继续的状态（只有「部分完成」或「失败」的才能继续）".into()));
+    }
+    let outline = outline_of(&row).map(|items| {
+        items
+            .into_iter()
+            .map(|mut i| {
+                if i["status"] == "failed" {
+                    i["status"] = "pending".into();
+                    i["reason"] = "".into();
+                }
+                i
+            })
+            .collect::<Vec<_>>()
+    });
+    if outline.as_ref().is_some_and(|items| items.iter().all(|i| i["status"] == "done")) {
+        return Err(ModuleError::Conflict("大纲里的用例都已经生成完了".into()));
+    }
+    let updated = sqlx::query("update casegen_requests set status = 'queued', detail = '', claimed_at = null, finished_at = null, progress_at = null, outline = $2 where id = $1")
+        .bind(id)
+        .bind(outline.map(serde_json::Value::Array))
+        .execute(&mut *tx)
+        .await;
+    match updated {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return Err(ModuleError::Conflict("这个模块在这个节点上已经有进行中的生成请求，等它结束再继续".into()));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn api_outline(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<OutlineInput>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let node_id = crate::node_identity(&state.app, &headers).await.map_err(|status| (status, String::new()))?;
+    let id: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个生成请求".to_string()))?;
+    let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式不对，或内容太大".to_string()))?;
+    let count = save_outline(state.app.pool(), node_id, id, &input).await.map_err(|e| api_error(e, "保存大纲失败"))?;
+    Ok(Json(serde_json::json!({ "total": count })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseTextInput {
+    pub text: String,
+}
+
+pub(crate) async fn api_save_case(
+    State(state): State<ApiState>,
+    Path((id, no)): Path<(String, usize)>,
+    headers: HeaderMap,
+    body: Result<Json<CaseTextInput>, JsonRejection>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let node_id = crate::node_identity(&state.app, &headers).await.map_err(|status| (status, String::new()))?;
+    let id: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个生成请求".to_string()))?;
+    let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式不对，或内容太大".to_string()))?;
+    match save_case(state.app.pool(), node_id, id, no, &input.text).await.map_err(|e| api_error(e, "保存用例失败"))? {
+        CaseSaved::Saved(brief) => Ok(Json(serde_json::json!({ "saved": true, "case": brief })).into_response()),
+        // 校验不通过不是服务出错：200 + saved=false，节点据此记一笔、继续下一条
+        CaseSaved::Rejected(reason) => Ok(Json(serde_json::json!({ "saved": false, "reason": reason })).into_response()),
+    }
+}
+
+pub(crate) async fn api_resume(State(state): State<ApiState>, Path(id): Path<String>, headers: HeaderMap) -> Result<StatusCode, ApiError> {
+    let user = crate::api::require_browser_user(&state, &headers).await?;
+    let id: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个生成请求".to_string()))?;
+    resume(state.app.pool(), user, id).await.map_err(|e| api_error(e, "继续生成失败"))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------- 复核：评审员给意见，人来确认
@@ -757,7 +1140,7 @@ pub async fn review(pool: &PgPool, node_id: Uuid, id: Uuid, input: &ReviewInput)
     if row.get::<Uuid, _>("node_id") != node_id {
         return Err(ModuleError::Conflict("这个生成请求不是你的节点领走的".into()));
     }
-    if row.get::<String, _>("status") != "finished" {
+    if !matches!(row.get::<String, _>("status").as_str(), "finished" | "partial") {
         return Err(ModuleError::Conflict("这个生成请求没有生成成功，没有可复核的用例".into()));
     }
     let project_id: Uuid = row.get("project_id");
@@ -805,6 +1188,7 @@ pub(crate) async fn api_review(
     let id: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个生成请求".to_string()))?;
     let Json(input) = body.map_err(|_| (StatusCode::BAD_REQUEST, "请求格式不对，或内容太大".to_string()))?;
     let done = review(state.app.pool(), node_id, id, &input).await.map_err(|e| api_error(e, "回报复核意见失败"))?;
+    progress_groups(&state).await;
     Ok(Json(serde_json::json!({ "reviewed_ok": done.reviewed_ok, "needs_human": done.needs_human })))
 }
 
@@ -812,8 +1196,16 @@ pub(crate) async fn api_review(
 pub struct ModuleCase {
     pub code: String,
     pub title: String,
-    /// 运行环境：app / h5 / browser（由 platforms 推导，和 CSV 里的「运行环境」一致）
-    pub run_env: String,
+    /// 用例勾选的端
+    pub targets: Vec<protocol::Target>,
+    /// 勾了网页端时的入口：`in_app` / `url`
+    pub web_entry: Option<String>,
+    /// 链接入口的网址或路径；空 = 用项目 / 任务的测试链接
+    pub web_url: Option<String>,
+    /// 每个端最近一次执行（没跑过的端不在里面）
+    pub latest_runs: Vec<TargetRun>,
+    /// 生成时依据的需求条目编号
+    pub req_codes: Vec<String>,
     pub level: String,
     pub preconditions: Vec<String>,
     pub origin: String,
@@ -823,6 +1215,10 @@ pub struct ModuleCase {
     pub expected: Vec<String>,
     /// 要用哪个身份的测试账号（null = 不限）
     pub account_identity: Option<String>,
+    /// 起始状态：null = 按账号要求；logged_out = 登录类用例，从未登录开始
+    pub start_state: Option<String>,
+    /// 公共流程：login / logout；null = 普通用例
+    pub shared_flow: Option<String>,
     /// 这条用例最近一次执行（还没执行过为 null）
     pub latest_run: Option<LatestRun>,
 }
@@ -839,13 +1235,49 @@ pub struct LatestRun {
     pub queued_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct TargetRun {
+    pub target: String,
+    #[serde(flatten)]
+    pub run: LatestRun,
+}
+
+fn latest_run_of(r: &sqlx::postgres::PgRow) -> LatestRun {
+    LatestRun {
+        run_id: r.get("run_id"),
+        task_id: r.get("task_id"),
+        status: r.get("run_status"),
+        final_result: r.get("final_result"),
+        blocked_reason: r.get("blocked_reason"),
+        skip_reason: r.get::<Option<String>, _>("blocked_reason").filter(|b| b == "skipped").and_then(|_| r.get("executor_reason")),
+        queued_at: r.get("queued_at"),
+    }
+}
+
+/// 模块里每条用例、每个端最近一次执行。
+pub(crate) async fn latest_runs_by_target(pool: &PgPool, module_id: Uuid) -> Result<std::collections::HashMap<Uuid, Vec<TargetRun>>, sqlx::Error> {
+    let rows = sqlx::query(
+        "select distinct on (r.case_id, r.target) r.case_id, r.target, r.id as run_id, r.task_id, r.status as run_status, r.final_result, r.blocked_reason, r.executor_reason, r.queued_at
+         from runs r join test_cases c on c.id = r.case_id
+         where c.module_id = $1 and c.status != 'archived' order by r.case_id, r.target, r.seq desc",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out: std::collections::HashMap<Uuid, Vec<TargetRun>> = Default::default();
+    for r in &rows {
+        out.entry(r.get("case_id")).or_default().push(TargetRun { target: r.get("target"), run: latest_run_of(r) });
+    }
+    Ok(out)
+}
+
 pub async fn module_cases(pool: &PgPool, module_id: Uuid) -> Res<Vec<ModuleCase>> {
     let exists: bool = sqlx::query_scalar("select exists(select 1 from modules where id = $1)").bind(module_id).fetch_one(pool).await?;
     if !exists {
         return Err(ModuleError::NotFound("没有这个模块".into()));
     }
     let rows = sqlx::query(
-        "select c.code, c.title, c.level, c.platforms, c.preconditions, c.origin, c.review_status, c.review_note, c.steps, c.expected, c.account_identity,
+        "select c.id as case_id, c.code, c.title, c.level, c.platforms, c.web_entry, c.web_url, c.req_codes, c.preconditions, c.origin, c.review_status, c.review_note, c.steps, c.expected, c.account_identity, c.start_state, c.shared_flow,
                 r.id as run_id, r.task_id, r.status as run_status, r.final_result, r.blocked_reason, r.executor_reason, r.queued_at
          from test_cases c
          left join lateral (select * from runs x where x.case_id = c.id order by x.seq desc limit 1) r on true
@@ -854,14 +1286,19 @@ pub async fn module_cases(pool: &PgPool, module_id: Uuid) -> Res<Vec<ModuleCase>
         .bind(module_id)
         .fetch_all(pool)
         .await?;
+    let mut per_target = latest_runs_by_target(pool, module_id).await?;
     let strings = |v: serde_json::Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default() };
     Ok(rows
         .iter()
         .map(|r| ModuleCase {
             code: r.get("code"),
             title: r.get("title"),
-            run_env: assets::run_env_of(&r.get::<Vec<String>, _>("platforms")).to_string(),
+            targets: protocol::targets::targets_of(&r.get::<Vec<String>, _>("platforms")),
+            web_entry: r.get("web_entry"),
+            web_url: r.get("web_url"),
+            latest_runs: per_target.remove(&r.get::<Uuid, _>("case_id")).unwrap_or_default(),
             level: r.get("level"),
+            req_codes: r.get("req_codes"),
             preconditions: strings(r.get("preconditions")),
             origin: r.get("origin"),
             review_status: r.get("review_status"),
@@ -869,15 +1306,9 @@ pub async fn module_cases(pool: &PgPool, module_id: Uuid) -> Res<Vec<ModuleCase>
             steps: strings(r.get("steps")),
             expected: r.get::<serde_json::Value, _>("expected").as_array().map(|a| a.iter().filter_map(|e| e["text"].as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             account_identity: r.get("account_identity"),
-            latest_run: r.get::<Option<Uuid>, _>("run_id").map(|run_id| LatestRun {
-                run_id,
-                task_id: r.get("task_id"),
-                status: r.get("run_status"),
-                final_result: r.get("final_result"),
-                blocked_reason: r.get("blocked_reason"),
-                skip_reason: r.get::<Option<String>, _>("blocked_reason").filter(|b| b == "skipped").and_then(|_| r.get("executor_reason")),
-                queued_at: r.get("queued_at"),
-            }),
+            start_state: r.get("start_state"),
+            shared_flow: r.get("shared_flow"),
+            latest_run: r.get::<Option<Uuid>, _>("run_id").map(|_| latest_run_of(r)),
         })
         .collect())
 }
@@ -983,12 +1414,28 @@ mod tests {
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nxxxx";
 
+    #[test]
+    fn 生成的端限定在请求范围_编出来的网址丢掉() {
+        use protocol::Target::{AndroidApp, AndroidWeb};
+        let yaml = "id: A-1\ntitle: 看活动\nplatform: [ios_app, android_web]\nweb_entry: url\nweb_url: https://made-up.example.com/x\nsteps: [打开活动]\nexpected: [看到活动]\n";
+        let mut case = crate::cases::parse_case(yaml, "t").unwrap();
+        fit_targets(&mut case, &[AndroidApp, AndroidWeb], "需求里没有网址");
+        assert_eq!((case.platforms.clone(), case.web_entry.as_deref(), case.web_url.clone()), (vec!["android_web".to_string()], Some("in_app"), None));
+        assert!(case.note.contains("网址不在需求文档里"));
+        let mut real = crate::cases::parse_case(yaml, "t").unwrap();
+        fit_targets(&mut real, &[AndroidWeb], "活动页 https://made-up.example.com/x 见上");
+        assert_eq!(real.web_url.as_deref(), Some("https://made-up.example.com/x"));
+        let mut app = crate::cases::parse_case(yaml, "t").unwrap();
+        fit_targets(&mut app, &[AndroidApp], "");
+        assert_eq!((app.platforms.clone(), app.web_entry.clone()), (vec!["android_app".to_string()], None));
+    }
+
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
     fn input() -> CasegenInput {
-        CasegenInput {
+        CasegenInput { targets: vec![],
             module: "语聊房".into(),
             doc: "# 需求\n用户可以进入语聊房。登录账号 {{account.username}}，密码 {{account.password}}。".into(),
             ui_links: vec!["https://example.com/design/abc?node=1".into()],

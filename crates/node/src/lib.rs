@@ -4,6 +4,7 @@
 //! 节点令牌从环境变量读取。测试账号凭证只走单独的本机 HTTP 接口，不经过 WebSocket。
 
 pub mod casegen_run;
+pub mod package;
 pub mod real;
 pub mod params;
 pub mod roles;
@@ -15,6 +16,7 @@ pub mod regress_poll;
 pub mod regress_run;
 pub mod selfcheck_run;
 pub mod setup_runner;
+pub mod trial_poll;
 mod uploader;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -115,7 +117,7 @@ impl<D: Devices> Devices for Only<D> {
     }
 }
 
-/// 经 adb 发现的 Android 设备。设备信息（型号、系统、分辨率）按序列号缓存，避免每次心跳都跑一遍 adb。
+/// 经 adb 发现的 Android 设备，加上本机已启动的 iOS 模拟器。设备信息（型号、系统、分辨率）按序列号缓存，避免每次心跳都跑一遍 adb。
 #[derive(Default)]
 pub struct AdbDevices {
     cache: Mutex<HashMap<String, Info>>,
@@ -126,9 +128,9 @@ impl Devices for AdbDevices {
         let entries = match device::list_devices().await {
             Ok(e) => e,
             Err(e) => {
-                // 设备命令失败：原始错误写日志，本轮当作没有设备，下一次心跳再试
+                // 设备命令失败：原始错误写日志，本轮当作没有安卓设备（模拟器照样登记），下一次心跳再试
                 tracing::warn!("列设备失败：{e}");
-                return vec![];
+                vec![]
             }
         };
         let mut out = Vec::new();
@@ -160,6 +162,18 @@ impl Devices for AdbDevices {
                 status: if online { DeviceStatus::Idle } else { DeviceStatus::Offline },
             });
         }
+        // 已启动的 iOS 模拟器（平台 ios，序列号是 udid）：经 Appium 跑 iOS 网页。屏幕尺寸要建了 Appium 会话才知道，这里不填
+        for sim in device::ios_sim::list_booted().await {
+            out.push(DeviceInfo {
+                serial: sim.udid,
+                platform: "ios".into(),
+                model: Some(format!("{}（模拟器）", sim.name)),
+                os_version: sim.os_version,
+                screen_w: None,
+                screen_h: None,
+                status: DeviceStatus::Idle,
+            });
+        }
         out
     }
 }
@@ -183,6 +197,8 @@ pub fn detect_caps(node_version: &str) -> Caps {
     if on_path("agy") {
         model_sources.push(ModelSourceCap { source: ModelSource::Agy, vision: true });
     }
+    // OpenAI API 由平台服务端转发，节点本身不需要装任何东西
+    model_sources.push(ModelSourceCap { source: ModelSource::OpenAiApi, vision: true });
     Caps { node_version: node_version.into(), os: std::env::consts::OS.into(), model_sources }
 }
 
@@ -225,6 +241,25 @@ fn save_node_secret(dir: &Path, secret: &str) -> std::io::Result<()> {
     std::fs::write(&path, secret)?;
     *NODE_SECRET.write().unwrap() = Some(secret.to_string());
     Ok(())
+}
+
+pub(crate) const NO_GRANT: &str = "没有拿到 OpenAI 调用授权：请检查「参数配置 / openai」里这个模型的价格和每月上限";
+
+/// 平台的 HTTP 地址：和节点连接用的 WebSocket 地址是同一个服务。
+fn platform_base(ws: &str) -> Option<reqwest::Url> {
+    let url = ws.strip_prefix("ws://").map(|rest| format!("http://{rest}")).or_else(|| ws.strip_prefix("wss://").map(|rest| format!("https://{rest}")))?;
+    reqwest::Url::parse(&url).ok()
+}
+
+/// 经平台服务端调用 OpenAI 的通道。节点上没有 Key，只带节点认证和服务端发的授权。
+pub(crate) fn openai_gateway(platform: &reqwest::Url, token: &str, node: Uuid, grant: Uuid) -> agent::openai_node::Gateway {
+    let (platform, token) = (platform.clone(), token.to_string());
+    let factory: agent::openai_node::RequestFactory = std::sync::Arc::new(move || {
+        let url = platform.join(agent::openai_node::PATH).map_err(|_| "平台接口地址无效".to_string())?;
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "无法初始化请求".to_string())?;
+        Ok(with_node_secret(client.put(url).bearer_auth(&token).header("X-Node-Id", node.to_string())))
+    });
+    agent::openai_node::Gateway::new(factory, grant)
 }
 
 /// 给节点发往平台的 HTTP 请求加上身份密钥。
@@ -483,14 +518,22 @@ async fn session<D: Devices, E: RunExecutor>(cfg: &NodeConfig, devices: &D, runn
                             let applied = params::apply(params);
                             tracing::info!(device_retry = applied.device_retry, stuck_n = applied.stuck_n, stuck_keep = applied.stuck_keep, "已更新运行参数");
                         }
-                        ServerMsg::CheckRole { role_id } => {
+                        ServerMsg::CheckRole { role_id, openai_grant } => {
                             if let Some((source, model)) = roles.begin_check(&role_id) {
                                 if let Err(e) = ws.send(envelope_text(&Envelope::new(NodeMsg::RolesReport(roles.report())))).await {
                                     return lost(true, format!("上报角色摘要失败：{e}"));
                                 }
                                 let (roles, tx) = (roles.clone(), role_tx.clone());
+                                let (cfg_url, cfg_token) = (cfg.url.clone(), cfg.token.clone());
                                 tokio::spawn(async move {
-                                    let result = roles.run_probe(source, model.clone()).await;
+                                    let result = match openai_grant.filter(|_| source == protocol::ModelSource::OpenAiApi) {
+                                        // OpenAI 的 Key 在服务端：经平台真实调用一次
+                                        Some(grant) => match platform_base(&cfg_url) {
+                                            Some(base) => openai_gateway(&base, &cfg_token, authenticated_node, grant).check().await,
+                                            None => agent::probe::Probe { status: protocol::CheckStatus::Failed, detail: "平台接口地址无效".into() },
+                                        },
+                                        None => roles.run_probe(source, model.clone()).await,
+                                    };
                                     roles.finish_check(&role_id, source, &model, result);
                                     // 连接若已断开，发不出去也没关系：重连后会重新上报
                                     let _ = tx.send(NodeMsg::RolesReport(roles.report()));
@@ -505,11 +548,12 @@ async fn session<D: Devices, E: RunExecutor>(cfg: &NodeConfig, devices: &D, runn
                                 let _ = tx.send(NodeMsg::AppsReport(protocol::AppsReport { apps: vec![scan] }));
                             });
                         }
-                        ServerMsg::AdminAsk(ask) => {
-                            // 在后台回答，不堵住这条连接。用本机的管理员角色、本机的模型和额度（规则 9）；没有这个角色就如实说没有
+                        ServerMsg::GroupTurn(turn) => {
+                            // 群成员发言：后台跑，用成员绑定的本机角色、本机模型和额度（规则 9）
                             let (roles, tx) = (roles.clone(), role_tx.clone());
+                            let gateway = turn.openai_grant.and_then(|g| platform_base(&cfg.url).map(|base| openai_gateway(&base, &cfg.token, authenticated_node, g)));
                             tokio::spawn(async move {
-                                let _ = tx.send(NodeMsg::AdminAnswer(admin_answer(&roles, ask).await));
+                                let _ = tx.send(NodeMsg::GroupTurnDone(group_turn_done(&roles, gateway, turn).await));
                             });
                         }
                         ServerMsg::Ping | ServerMsg::Welcome(_) => {}
@@ -525,22 +569,26 @@ async fn session<D: Devices, E: RunExecutor>(cfg: &NodeConfig, devices: &D, runn
     }
 }
 
-/// 管理员回答一句话：找本机的管理员角色（请求指定了就用它，没有就用第一个；一个都没有就如实说没有，不换别的角色）。
-/// 只是说话：没有任何工具，提议由服务端核对、人确认后才会执行。
-async fn admin_answer(roles: &roles::RoleStore, ask: protocol::AdminAsk) -> protocol::AdminAnswer {
-    let fail = |error: String| protocol::AdminAnswer { ask_id: ask.ask_id, ok: false, reply: String::new(), proposals: vec![], error };
+/// 群成员发一次言：用服务端指定的本机角色；角色不存在就如实说没有，不换别的角色（规则 1、9）。只是说话，没有任何工具。
+async fn group_turn_done(roles: &roles::RoleStore, gateway: Option<agent::openai_node::Gateway>, turn: protocol::GroupTurn) -> protocol::GroupTurnDone {
+    let fail = |error: String| protocol::GroupTurnDone { turn_id: turn.turn_id, ok: false, text: String::new(), mentions: vec![], actions: vec![], error };
     let configs = roles.configs();
-    let Some(role) = configs.iter().find(|r| r.slot == protocol::RoleSlot::Planner && ask.role_id.as_deref().is_none_or(|id| r.id == id)) else {
-        return fail("这个节点没有配置「管理员」角色（或指定的角色不存在），请先在「角色与模型」页配置并检测".into());
+    let Some(role) = configs.iter().find(|r| r.id == turn.role_id) else {
+        return fail(format!("这个节点没有角色「{}」，请先在「角色与模型」页配置并检测", turn.role_id));
     };
-    match agent::admin::answer(role.source, Some(role.default.model.clone()), role.default.effort.clone(), &ask).await {
-        Ok((reply, proposals, dropped)) => {
-            let reply = if dropped > 0 { format!("{reply}\n\n（管理员有 {dropped} 条提议格式不对或不在允许的范围内，已忽略。）") } else { reply };
-            protocol::AdminAnswer { ask_id: ask.ask_id, ok: true, reply, proposals, error: String::new() }
+    let answered = match (role.source, gateway) {
+        (ModelSource::OpenAiApi, Some(gateway)) => agent::group::take_turn_via(&gateway, &turn).await,
+        (ModelSource::OpenAiApi, None) => return fail(NO_GRANT.into()),
+        _ => agent::group::take_turn(role.source, Some(role.default.model.clone()), role.default.effort.clone(), &turn).await,
+    };
+    match answered {
+        Ok(p) => {
+            let text = if p.dropped > 0 { format!("{}\n\n（有 {} 处点名或动作格式不对、不在允许的范围内，已忽略。）", p.text, p.dropped) } else { p.text };
+            protocol::GroupTurnDone { turn_id: turn.turn_id, ok: true, text, mentions: p.mentions, actions: p.actions, error: String::new() }
         }
         Err((reason, quota)) => {
             if quota {
-                tracing::warn!("管理员角色额度用完，已停止，不换计费方式");
+                tracing::warn!("群成员的角色额度用完，已停止，不换计费方式");
             }
             fail(reason)
         }
@@ -620,32 +668,6 @@ mod tests {
         assert_eq!(load_node_id(&dir), Some(id));
         std::fs::write(node_id_path(&dir), "不是 uuid").unwrap();
         assert_eq!(load_node_id(&dir), None, "文件内容坏了要当作没有，而不是报错退出");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn 没有管理员角色时如实回答没有_不换别的角色() {
-        let dir = std::env::temp_dir().join(format!("node_admin_{}", Uuid::new_v4()));
-        let store = roles::RoleStore::open(&dir, roles::real_probe());
-        // 只配了一个判定员：不能拿来当管理员
-        store
-            .set(vec![protocol::RoleSet {
-                config: protocol::RoleConfig {
-                    id: "j".into(),
-                    slot: protocol::RoleSlot::Judge,
-                    name: "判定员".into(),
-                    source: ModelSource::ClaudeCli,
-                    default: protocol::RoleDefault { model: "m".into(), effort: None },
-                    models: vec![protocol::RoleModelOption { model: "m".into(), efforts: vec![] }],
-                },
-                api_key: None,
-            }])
-            .unwrap();
-        let ask = protocol::AdminAsk { ask_id: Uuid::new_v4(), role_id: None, context: "现状".into(), history: vec![], message: "你好".into() };
-        let answer = admin_answer(&store, ask.clone()).await;
-        assert!(!answer.ok && answer.proposals.is_empty());
-        assert!(answer.error.contains("没有配置「管理员」角色"), "{}", answer.error);
-        assert_eq!(answer.ask_id, ask.ask_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

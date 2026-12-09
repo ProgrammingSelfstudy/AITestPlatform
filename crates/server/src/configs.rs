@@ -134,7 +134,13 @@ pub(crate) async fn api_list_types(State(state): State<ApiState>, headers: Heade
         .fetch_all(pool)
         .await
         .map_err(|e| internal("查询配置类型失败", e))?;
-    let rows = rows.iter().map(type_from_row).collect();
+    let mut rows: Vec<ConfigType> = rows.iter().map(type_from_row).collect();
+    if let Some(row) = rows.iter_mut().find(|r| r.code == PROJECTS) {
+        row.item_count = sqlx::query_scalar("select count(*) from projects").fetch_one(pool).await.map_err(|e| internal("查询项目失败", e))?;
+    }
+    if let Some(row) = rows.iter_mut().find(|r| r.code == OPENAI) {
+        row.item_count = sqlx::query_scalar("select count(*) from server_roles where deleted_at is null").fetch_one(pool).await.map_err(|e| internal("查询服务端角色失败", e))?;
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(Page { total, page, page_size: size, rows, can_write })))
 }
 
@@ -214,7 +220,11 @@ pub(crate) fn looks_secret(text: &str) -> bool {
     if WORDS.iter().any(|w| lower.contains(w)) {
         return true;
     }
-    // sk-xxxxxxxx…（常见的 API Key 形态）和 AWS 的 AKIA…
+    has_key_shape(text)
+}
+
+/// 只认密钥的形态：sk-xxxxxxxx…（常见的 API Key）和 AWS 的 AKIA…。给聊天这类会正常提到「密码」二字的内容用。
+pub(crate) fn has_key_shape(text: &str) -> bool {
     let bytes = text.as_bytes();
     let run = |start: usize, ok: fn(u8) -> bool| bytes[start..].iter().take_while(|b| ok(**b)).count();
     (0..bytes.len()).any(|i| {
@@ -312,6 +322,7 @@ pub(crate) async fn api_create_type(State(state): State<ApiState>, headers: Head
 pub(crate) async fn api_update_type(State(state): State<ApiState>, headers: HeaderMap, Path(code): Path<String>, body: Result<Json<TypeInput>, axum::extract::rejection::JsonRejection>) -> Result<StatusCode, ApiError> {
     let admin = require_admin(&state, &headers).await?;
     let input = parse(body)?;
+    builtin_entry(&code)?;
     let name = check_text("名称", &input.name, 50, true)?;
     let remark = check_text("备注", &input.remark, 200, false)?;
     let status = check_status(&input.status)?;
@@ -329,6 +340,7 @@ pub(crate) async fn api_update_type(State(state): State<ApiState>, headers: Head
 
 pub(crate) async fn api_delete_type(State(state): State<ApiState>, headers: HeaderMap, Path(code): Path<String>) -> Result<StatusCode, ApiError> {
     require_admin(&state, &headers).await?;
+    builtin_entry(&code)?;
     let id = type_id(&state, &code).await?;
     let items: i64 = sqlx::query_scalar("select count(*) from config_items where type_id = $1")
         .bind(id)
@@ -445,20 +457,31 @@ pub(crate) async fn api_update_item(State(state): State<ApiState>, headers: Head
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 「账号身份」类型下的身份还被账号或用例用着时，不允许删除或停用，否则账号和用例会悬空、永远领不到号。
+/// 「用户类型」下的选项还被账号或用例用着时，不允许删除或停用，否则账号和用例会悬空、永远领不到号。
 async fn guard_identity_in_use(state: &ApiState, type_code: &str, item_code: &str) -> Result<(), ApiError> {
+    if type_code == "account_source" {
+        let accounts: i64 = sqlx::query_scalar("select count(*) from test_accounts where source = $1")
+            .bind(item_code)
+            .fetch_one(state.app.pool())
+            .await
+            .map_err(|e| internal("查询用户来源引用失败", e))?;
+        if accounts > 0 {
+            return Err((StatusCode::CONFLICT, format!("这个用户来源还被 {accounts} 个账号使用，请先改掉它们再删除或停用")));
+        }
+        return Ok(());
+    }
     if type_code != "account_identity" {
         return Ok(());
     }
     let (accounts, cases): (i64, i64) = sqlx::query_as(
-        "select (select count(*) from test_accounts where identity = $1), (select count(*) from test_cases where account_identity = $1 and status != 'archived')",
+        "select (select count(*) from test_accounts where $1 = any(identities)), (select count(*) from test_cases where account_identity = $1 and status != 'archived')",
     )
     .bind(item_code)
     .fetch_one(state.app.pool())
     .await
     .map_err(|e| internal("查询身份引用失败", e))?;
     if accounts > 0 || cases > 0 {
-        return Err((StatusCode::CONFLICT, format!("这个身份还被 {accounts} 个账号、{cases} 条用例使用，请先改掉它们再删除或停用")));
+        return Err((StatusCode::CONFLICT, format!("这个用户类型还被 {accounts} 个账号、{cases} 条用例使用，请先改掉它们再删除或停用")));
     }
     Ok(())
 }
@@ -688,7 +711,7 @@ pub(crate) async fn runtime_params(pool: &sqlx::PgPool) -> protocol::SetParams {
     let default = protocol::SetParams::default();
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "select t.code, i.code, i.value from config_items i join config_types t on t.id = i.type_id
-         where t.code in ('device_retry', 'stuck_detect') and t.status = 'normal' and i.status = 'normal'",
+         where t.code in ('device_retry', 'stuck_detect', 'casegen') and t.status = 'normal' and i.status = 'normal'",
     )
     .fetch_all(pool)
     .await
@@ -704,6 +727,7 @@ pub(crate) async fn runtime_params(pool: &sqlx::PgPool) -> protocol::SetParams {
         value("stuck_detect", "stuck_n", default.stuck_n),
         value("stuck_detect", "keep", default.stuck_keep),
     )
+    .with_casegen_timeout(u64::from(value("casegen", "total_timeout_s", default.casegen_timeout_s as u32)))
 }
 
 /// 配置变了：把最新的运行参数发给所有在线节点（离线的节点下次上线时会收到）。
@@ -721,13 +745,42 @@ fn check_known_value(type_code: &str, item_code: &str, value: &str) -> Result<()
         ("device_retry", "max_attempts") => ("设备命令重试次数", *P::RETRY_RANGE.start(), *P::RETRY_RANGE.end()),
         ("stuck_detect", "stuck_n") => ("卡住判定次数", *P::STUCK_N_RANGE.start(), *P::STUCK_N_RANGE.end()),
         ("stuck_detect", "keep") => ("卡住检测保留记录数", *P::STUCK_N_RANGE.start(), P::KEEP_MAX),
+        ("casegen", "total_timeout_s") => ("用例生成单步时限（秒）", *P::CASEGEN_TIMEOUT_RANGE.start() as u32, *P::CASEGEN_TIMEOUT_RANGE.end() as u32),
         ("flow_template", _) => return check_flow_template(value),
+        ("group_roster", code) => return check_roster(code, value),
+        (code @ (ROLES | OPENAI | PROJECTS), _) => return builtin_entry(code),
         _ => return Ok(()),
     };
     match value.trim().parse::<u32>() {
         Ok(n) if (min..=max).contains(&n) => Ok(()),
         _ => Err(bad(format!("{label}要是 {min} 到 {max} 的整数"))),
     }
+}
+
+/// 内置入口：只是进单独设置页的链接，不能改、不能删，也没有配置项。
+const ROLES: &str = "roles";
+const OPENAI: &str = "openai";
+const PROJECTS: &str = "projects";
+
+fn builtin_entry(code: &str) -> Result<(), ApiError> {
+    let name = match code {
+        ROLES => "角色与模型",
+        OPENAI => "OpenAI 服务端角色",
+        PROJECTS => "项目",
+        _ => return Ok(()),
+    };
+    Err((StatusCode::CONFLICT, format!("「{name}」是内置入口，点编码进去配置")))
+}
+
+/// 群编制模板：编码是岗位（同岗位第二个加 `_数字`），值是职责。
+fn check_roster(code: &str, duty: &str) -> Result<(), ApiError> {
+    if crate::groups::roster_post(code).is_none() {
+        return Err(bad("群编制模板的编码要是岗位：lead、login_tester、biz_tester、reviewer、analyst（同岗位第二个写成 biz_tester_2）"));
+    }
+    if duty.trim().is_empty() || duty.chars().count() > 2000 {
+        return Err(bad("群编制模板的值是这个成员的职责，不能为空，也不超过 2000 个字"));
+    }
+    Ok(())
 }
 
 /// 流程模板的值：JSON 对象，岗位（executor / judge / case_writer / planner / ui_review）对应角色名称，

@@ -1,4 +1,5 @@
-import { Alert, AutoComplete, Button, Input, Modal, Select } from "antd";
+import { Checkbox, Alert, AutoComplete, Button, Input, Modal, Select } from "antd";
+import { currentProject } from "./project";
 import type { ChangeEvent, DragEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -20,14 +21,13 @@ import { useGuardedWrite } from "./useGuardedWrite";
 import ReviewTokenDialog from "./ReviewTokenDialog";
 import { LoadError } from "./runUi";
 import { REFRESH_MS, usePolling } from "./usePolling";
-import IdentityHint from "./IdentityHint";
 import { fetchFlowTemplates, type FlowTemplate } from "./api";
-import { NEED_LOGIN_MESSAGE, useRememberedUserName } from "./identity";
+import { useRememberedUserName } from "./identity";
 import { clearDraft, loadDraft, saveDraft } from "./draftStore";
+import { TARGETS, TARGET_META, type Target } from "./targets";
 import { useUnsavedWarning } from "./unsavedWarning";
 import "./modules.css";
 
-const project = "hafa";
 const MAX_MODULE_LEN = 80;
 const MAX_DOC_LEN = 200_000;
 const MAX_LINKS = 5;
@@ -50,7 +50,7 @@ const CHECK_STATUS_META: Record<CheckStatus, { text: string; tone: Tone; ok: boo
 
 const DRAFT_KEY = "generate-casegen";
 
-/** 暂存在浏览器里的草稿：文字 + 截图（previewUrl 是 data URL，图片内容就在里面）。不含节点、角色、「我是谁」，那些重新选。 */
+/** 暂存在浏览器里的草稿：文字 + 截图（previewUrl 是 data URL，图片内容就在里面）。不含节点、角色，那些重新选。 */
 interface GenerateDraft {
   v: 1;
   moduleName: string;
@@ -149,19 +149,21 @@ function UploadIcon() {
 }
 
 /** 选中的角色还不能用时，提交前说清楚是为什么、该怎么办 */
-function roleNotReady(role: RoleView, label: string): string {
+function roleNotReady(role: RoleView, label: string, canCheck: boolean): string {
   const status = role.check.status;
   if (status === "checking") return `${label}角色「${role.name}」正在检测，等检测通过再提交`;
+  if (!canCheck) return `${label}角色「${role.name}」还没检测通过，请管理员到「角色与模型」页检测`;
   if (status === "unchecked") return `${label}角色「${role.name}」还没检测，点它下面的「立即检测」`;
   return `${label}角色「${role.name}」检测未通过（${CHECK_STATUS_META[status].text}），可以点「重新检测」再试`;
 }
 
 /** 选中角色的检测进度：检测中给提示，没通过给原因和「重新检测」；通过了不打扰 */
-function RoleCheckNotice({ role, onRetry }: { role: RoleView | null; onRetry: (role: RoleView) => void }) {
-  if (!role) return <div className="mod-field-hint">选一个角色后会自动检测（用你自己的额度调一次模型），通过后才能提交。</div>;
+function RoleCheckNotice({ role, canCheck, onRetry }: { role: RoleView | null; canCheck: boolean; onRetry: (role: RoleView) => void }) {
+  if (!role) return <div className="mod-field-hint">{canCheck ? "选一个角色后会自动检测（调一次模型），通过后才能提交。" : "只能提交检测通过的角色。"}</div>;
   const status = role.check.status;
   if (status === "ok") return null;
   if (status === "checking") return <div className="mod-field-hint">正在检测「{role.name}」…通常几秒到半分钟，检测通过后才能提交。</div>;
+  if (!canCheck) return <div className="mod-field-error">「{role.name}」还没检测通过，请管理员到「角色与模型」页检测。</div>;
   if (status === "unchecked") {
     return (
       <div className="mod-field-hint">
@@ -193,7 +195,7 @@ const onceLoaded = () => false;
 
 export default function GenerateDialog({ onClose, initialModule }: { onClose: () => void; initialModule?: string }) {
   // 模块选项（加载一次）
-  const loadModulesOnce = useCallback((signal: AbortSignal) => fetchModules(project, signal), []);
+  const loadModulesOnce = useCallback((signal: AbortSignal) => fetchModules(currentProject(), signal), []);
   const { data: existingModules } = usePolling<ModuleView[]>(loadModulesOnce, REFRESH_MS, onceLoaded);
 
   // 节点列表轮询（防闪烁）
@@ -214,7 +216,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     [nodes],
   );
 
-  // 表单状态（「我是谁」只记名字，在本浏览器记 30 天）
+  // 表单状态
   // 从管理员的提议进来时，模块名预填好；其余（链接、截图）仍要人自己补
   const [moduleName, setModuleName] = useState(initialModule ?? "");
   const [doc, setDoc] = useState("");
@@ -225,6 +227,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
   const [dragOver, setDragOver] = useState(false);
 
   const [nodeId, setNodeId] = useState("");
+  const [targets, setTargets] = useState<Target[]>(["android_app", "ios_app"]);
 
   // 草稿暂存（浏览器里，文字和截图都存）：刷新、热更新、误关页面后还在；提交成功才清掉
   const [draftReady, setDraftReady] = useState(false);
@@ -280,7 +283,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     setRestoredAt(null);
     void clearDraft(DRAFT_KEY);
   }
-  const { name: userName, setName: setUserName, expiresAt: nameExpiresAt, forget: forgetName } = useRememberedUserName();
+  const { name: userName } = useRememberedUserName();
   const trimmedName = userName.trim();
 
   // 节点角色拉取（节点 + 名字都填完后拉一次，也支持手动刷新）
@@ -308,7 +311,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
   const [writerRole, setWriterRole] = useState("");
   const [reviewerRole, setReviewerRole] = useState("");
 
-  // 选了角色就自动检测：让节点用你自己的额度真调一次模型。口令、「我是谁」缺失时走统一的写操作提示
+  // 选了角色就自动检测：让节点真调一次模型。口令、登录缺失时走统一的写操作提示
   const checkWrite = useGuardedWrite(trimmedName);
   const autoChecked = useRef<Set<string>>(new Set());
   const pendingChecks = useRef<Map<string, RoleView>>(new Map());
@@ -380,8 +383,11 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     };
   }, [nodeId, trimmedName, rolesRefreshSeq]);
 
+  // 检测只有管理员能发起
+  const canCheck = rolesState.data?.can_manage !== false;
+
   function requestCheck(role: RoleView) {
-    if (!nodeId || !trimmedName) return;
+    if (!nodeId || !trimmedName || !canCheck) return;
     if (role.check.status === "ok" || role.check.status === "checking") return;
     const key = `${nodeId}\0${trimmedName}`;
     // 先在页面上标成「检测中」，让人立刻看到已经开始；没发出去或失败时，下面的轮询会读回真实状态
@@ -755,7 +761,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     }
 
     if (!trimmedName) {
-      nextErrors.userName = "请填「我是谁」（你的名字）";
+      nextErrors.userName = "请先在右上角登录";
     }
 
     if (nodeId && trimmedName && !nodeRolesOffline) {
@@ -771,7 +777,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               ? "当前节点没有配置「测试用例」角色，请先前往「角色与模型」配置"
               : "请选择一个测试用例角色（选了会自动检测）";
         } else if (writerPicked.check.status !== "ok") {
-          nextErrors.writerRole = roleNotReady(writerPicked, "测试用例");
+          nextErrors.writerRole = roleNotReady(writerPicked, "测试用例", canCheck);
         }
         const reviewerPicked = judgeRoles.find((r) => r.id === reviewerRole);
         if (!reviewerPicked) {
@@ -780,7 +786,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               ? "当前节点没有配置「判定员」角色，请先前往「角色与模型」配置"
               : "请选择一个判定员（评审员）角色（选了会自动检测）";
         } else if (reviewerPicked.check.status !== "ok") {
-          nextErrors.reviewerRole = roleNotReady(reviewerPicked, "判定员");
+          nextErrors.reviewerRole = roleNotReady(reviewerPicked, "判定员", canCheck);
         }
       }
     }
@@ -812,7 +818,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     setPendingInput(null);
     setSubmitting(true);
     try {
-      const result = await createCasegenRequest(project, input, token, trimmedName);
+      const result = await createCasegenRequest(currentProject(), input, token, trimmedName);
       submittedRef.current = true;
       await clearDraft(DRAFT_KEY);
       window.location.hash = `#/modules/${encodeURIComponent(result.module_id)}`;
@@ -831,6 +837,10 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
     const { valid, nextErrors, cleanedLinks } = validateAll();
     setErrors(nextErrors);
     if (!valid) return;
+    if (!targets.length) {
+      setSubmitError("请至少选一个要覆盖的端");
+      return;
+    }
 
     const payload: CasegenInput = {
       module: moduleName.trim(),
@@ -838,6 +848,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
       ui_links: cleanedLinks,
       screenshots: screenshots.map((item) => ({ data_b64: item.data_b64 })),
       node_id: nodeId,
+      targets,
       writer_role: writerRole,
       reviewer_role: reviewerRole,
     };
@@ -974,6 +985,14 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
           {!docOverLimit && errors.doc && <div className="mod-field-error">{errors.doc}</div>}
         </div>
 
+        <div className="mod-field">
+          <div className="mod-field-head">
+            <span className="mod-field-label">要覆盖的端</span>
+          </div>
+          <Checkbox.Group disabled={busy} value={targets} onChange={(v) => setTargets(v as Target[])} options={TARGETS.map((t) => ({ value: t, label: TARGET_META[t].text }))} />
+          <div className="mod-field-hint">用例只会勾这里选了的端。网页链接只用文档里写明的网址，不会编造。</div>
+        </div>
+
         {/* 3. UI 图链接 */}
         <div className="mod-field">
           <div className="mod-field-head">
@@ -1105,7 +1124,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
           {errors.screenshots && <div className="mod-field-error">{errors.screenshots}</div>}
         </div>
 
-        {/* 5. 执行节点与我是谁 */}
+        {/* 5. 执行节点 */}
         <div className="mod-gen-two-col">
           <div className="mod-field">
             <div className="mod-field-head">
@@ -1138,31 +1157,6 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               <div className="mod-field-error">所选节点已离线，无法读取角色或发起生成。</div>
             )}
             {!nodeRolesOffline && errors.node && <div className="mod-field-error">{errors.node}</div>}
-          </div>
-
-          <div className="mod-field">
-            <div className="mod-field-head">
-              <RequiredLabel text="我是谁" />
-              <IdentityHint className="mod-field-meta" userName={userName} expiresAt={nameExpiresAt}
-                nameProblem={submitError === NEED_LOGIN_MESSAGE ? submitError : rolesLoaded ? rolesState.data?.name_problem : null}
-                onForget={forgetName} onCreated={setUserName}
-                onLogin={() => { setSubmitError(null); setRolesRefreshSeq((n) => n + 1); }} />
-            </div>
-            <Input
-              aria-label="我是谁"
-              autoComplete="off"
-              maxLength={40}
-              allowClear
-              disabled={busy}
-              value={userName}
-              placeholder="你的名字，和启动节点时设的 NODE_USER_NAME 一致"
-              onChange={(event) => {
-                setUserName(event.target.value);
-                setErrors((prev) => ({ ...prev, userName: undefined }));
-                if (submitError === NEED_LOGIN_MESSAGE) setSubmitError(null);
-              }}
-            />
-            {errors.userName && <div className="mod-field-error">{errors.userName}</div>}
           </div>
         </div>
 
@@ -1228,7 +1222,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               disabled={busy || !rolesLoaded || nodeRolesOffline || writerRoles.length === 0}
               placeholder={
                 !nodeId || !trimmedName
-                  ? "先选择节点并填「我是谁」"
+                  ? "先选择节点并在右上角登录"
                   : rolesState.loading
                     ? "正在读取角色…"
                     : "选择测试用例角色（选了自动检测）"
@@ -1255,13 +1249,13 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
             {rolesLoaded && !nodeRolesOffline && writerRoles.length === 0 && (
               <div className="mod-field-error">
                 该节点还没有配置「测试用例」岗位角色。
-                <a className="mod-link" href="#/roles" onClick={onClose}>
+                <a className="mod-link" href="#/configs/roles" onClick={onClose}>
                   前往「角色与模型」配置
                 </a>
               </div>
             )}
             {rolesLoaded && !nodeRolesOffline && writerRoles.length > 0 && (
-              <RoleCheckNotice role={selectedWriterRoleObj} onRetry={requestCheck} />
+              <RoleCheckNotice role={selectedWriterRoleObj} canCheck={canCheck} onRetry={requestCheck} />
             )}
             {errors.writerRole && <div className="mod-field-error">{errors.writerRole}</div>}
           </div>
@@ -1276,7 +1270,7 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
               disabled={busy || !rolesLoaded || nodeRolesOffline || judgeRoles.length === 0}
               placeholder={
                 !nodeId || !trimmedName
-                  ? "先选择节点并填「我是谁」"
+                  ? "先选择节点并在右上角登录"
                   : rolesState.loading
                     ? "正在读取角色…"
                     : "选择判定员角色（选了自动检测）"
@@ -1303,13 +1297,13 @@ export default function GenerateDialog({ onClose, initialModule }: { onClose: ()
             {rolesLoaded && !nodeRolesOffline && judgeRoles.length === 0 && (
               <div className="mod-field-error">
                 该节点还没有配置「判定员」岗位角色。
-                <a className="mod-link" href="#/roles" onClick={onClose}>
+                <a className="mod-link" href="#/configs/roles" onClick={onClose}>
                   前往「角色与模型」配置
                 </a>
               </div>
             )}
             {rolesLoaded && !nodeRolesOffline && judgeRoles.length > 0 && (
-              <RoleCheckNotice role={selectedJudgeRoleObj} onRetry={requestCheck} />
+              <RoleCheckNotice role={selectedJudgeRoleObj} canCheck={canCheck} onRetry={requestCheck} />
             )}
             {errors.reviewerRole && <div className="mod-field-error">{errors.reviewerRole}</div>}
             {checkWrite.error && <div className="mod-field-error">{checkWrite.error}</div>}

@@ -30,6 +30,10 @@ struct RawCase {
     #[serde(default)]
     platform: Vec<String>,
     #[serde(default)]
+    web_entry: Option<String>,
+    #[serde(default)]
+    web_url: Option<String>,
+    #[serde(default)]
     note: String,
     #[serde(default)]
     refs: Vec<String>,
@@ -48,7 +52,11 @@ pub struct NewCase {
     pub code: String,
     pub title: String,
     pub level: String,
+    /// 端的编码（见 `protocol::targets`）
     pub platforms: Vec<String>,
+    /// 勾了网页端时的入口：`in_app` / `url`
+    pub web_entry: Option<String>,
+    pub web_url: Option<String>,
     pub preconditions: Vec<String>,
     pub steps: Vec<String>,
     /// `[{idx, text}]`，idx 从 1 开始
@@ -87,6 +95,43 @@ fn blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 
+/// 网页入口的网址：只认 http / https，不许在地址里带账号密码。
+pub fn web_url_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.contains('@') && url.chars().count() <= 2000 && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 用例里写的网页地址：完整网址，或接在项目测试链接后面的路径（`/` 开头）。
+pub fn web_ref_ok(value: &str) -> bool {
+    if value.starts_with('/') {
+        return !value.starts_with("//") && value.chars().count() <= 2000 && !value.chars().any(|c| c.is_whitespace() || c.is_control());
+    }
+    web_url_ok(value)
+}
+
+/// 这条执行实际打开的网址：用例写完整网址就用它；写路径就接在测试链接的域名后面；没写就用测试链接。
+pub fn resolve_web_url(case_url: Option<&str>, base: Option<&str>) -> Option<String> {
+    match case_url {
+        Some(path) if path.starts_with('/') => {
+            let base = base?;
+            let after = base.find("://")? + 3;
+            let end = base[after..].find(['/', '?', '#']).map_or(base.len(), |i| after + i);
+            Some(format!("{}{path}", &base[..end]))
+        }
+        Some(full) => Some(full.to_string()),
+        None => base.map(str::to_string),
+    }
+}
+
+/// 给人看的链接：去掉查询串和锚点，签名下载地址里的令牌不进页面和日志。
+pub fn shown_url(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(i) => format!("{}?…", &url[..i]),
+        None => url.to_string(),
+    }
+}
+
 /// 解析一个用例 YAML。`source` 只用于错误信息（文件名）。
 pub fn parse_case(yaml: &str, source: &str) -> Result<NewCase, String> {
     let raw: RawCase = serde_yaml_ng::from_str(yaml).map_err(|e| format!("{source}：YAML 解析失败：{e}"))?;
@@ -112,12 +157,29 @@ pub fn parse_case(yaml: &str, source: &str) -> Result<NewCase, String> {
             return err(&format!("data.{path} 看起来是账号字段，必须写成 {{{{account.xxx}}}} 占位符，不能写明文（值未显示）"));
         }
     }
+    let targets = protocol::targets::targets_of(&raw.platform);
+    let url = raw.web_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    if url.is_some_and(|u| !web_ref_ok(u)) {
+        return err("web_url 要是 http(s) 网址（不能带账号密码）或以 / 开头的路径（值未显示）");
+    }
+    let entry = match raw.web_entry.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        Some(protocol::targets::WEB_IN_APP) => Some(protocol::targets::WEB_IN_APP),
+        Some(protocol::targets::WEB_URL) => Some(protocol::targets::WEB_URL),
+        Some(_) => return err("web_entry 只能是 in_app 或 url"),
+        None if url.is_some() => Some(protocol::targets::WEB_URL),
+        None => Some(protocol::targets::implied_entry(&raw.platform).unwrap_or(protocol::targets::WEB_IN_APP)),
+    };
+    let web = targets.iter().any(|t| t.is_web());
+    let entry = entry.filter(|_| web);
+    let web_url = url.filter(|_| entry == Some(protocol::targets::WEB_URL)).map(str::to_string);
     Ok(NewCase {
         code,
         title: raw.title.trim().to_string(),
         should_fail: raw.level.trim() == NEGATIVE_LEVEL,
         level: raw.level.trim().to_string(),
-        platforms: raw.platform,
+        platforms: protocol::targets::codes(&targets),
+        web_entry: entry.map(str::to_string),
+        web_url,
         preconditions: raw.preconditions,
         steps: raw.steps,
         expected: raw.expected.into_iter().enumerate().map(|(i, text)| CaseExpected { idx: i as u32 + 1, text }).collect(),
@@ -188,18 +250,19 @@ pub async fn import(pool: &PgPool, project: &str, cases: &[NewCase], blocked: &B
         };
         // 内容（不含状态）变了才加版本
         let upsert = sqlx::query(
-            "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, data, refs, note, should_fail, status, blocked_reason)
-             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+            "insert into test_cases (project_id, code, title, level, platforms, preconditions, steps, expected, data, refs, note, should_fail, status, blocked_reason, web_entry, web_url)
+             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
              on conflict (project_id, code) do update set
                title = excluded.title, level = excluded.level, platforms = excluded.platforms,
                preconditions = excluded.preconditions, steps = excluded.steps, expected = excluded.expected,
                data = excluded.data, refs = excluded.refs, note = excluded.note, should_fail = excluded.should_fail,
+               web_entry = excluded.web_entry, web_url = excluded.web_url,
                version = test_cases.version + 1, updated_at = now()
              where (test_cases.title, test_cases.level, test_cases.platforms, test_cases.preconditions, test_cases.steps,
-                    test_cases.expected, test_cases.data, test_cases.refs, test_cases.note, test_cases.should_fail)
+                    test_cases.expected, test_cases.data, test_cases.refs, test_cases.note, test_cases.should_fail, test_cases.web_entry, test_cases.web_url)
                    is distinct from
                    (excluded.title, excluded.level, excluded.platforms, excluded.preconditions, excluded.steps,
-                    excluded.expected, excluded.data, excluded.refs, excluded.note, excluded.should_fail)
+                    excluded.expected, excluded.data, excluded.refs, excluded.note, excluded.should_fail, excluded.web_entry, excluded.web_url)
              returning (xmax = 0) as inserted",
         )
         .bind(project_id)
@@ -216,6 +279,8 @@ pub async fn import(pool: &PgPool, project: &str, cases: &[NewCase], blocked: &B
         .bind(c.should_fail)
         .bind(status)
         .bind(reason)
+        .bind(&c.web_entry)
+        .bind(&c.web_url)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
@@ -274,6 +339,9 @@ pub struct CaseDetail {
 pub struct ProjectSummary {
     pub name: String,
     pub cases: i64,
+    pub modules: i64,
+    pub web_url: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 fn summary(r: &sqlx::postgres::PgRow) -> CaseSummary {
@@ -291,10 +359,15 @@ fn summary(r: &sqlx::postgres::PgRow) -> CaseSummary {
 }
 
 pub async fn projects(pool: &PgPool) -> Result<Vec<ProjectSummary>, sqlx::Error> {
-    let rows = sqlx::query("select p.name, count(c.id) as n from projects p left join test_cases c on c.project_id = p.id and c.status != 'archived' group by p.name order by p.name")
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.iter().map(|r| ProjectSummary { name: r.get("name"), cases: r.get("n") }).collect())
+    let rows = sqlx::query(
+        "select p.name, p.web_url, p.created_at,
+                (select count(*) from test_cases c where c.project_id = p.id and c.status != 'archived') as n,
+                (select count(*) from modules m where m.project_id = p.id) as modules
+         from projects p order by p.name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(|r| ProjectSummary { name: r.get("name"), cases: r.get("n"), modules: r.get("modules"), web_url: r.get("web_url"), created_at: r.get("created_at") }).collect())
 }
 
 /// 用例编号按「自然顺序」排：TC-02 在 TC-10 前面，TC-06a 在 TC-06b 前面。
@@ -405,7 +478,7 @@ expected:
     #[test]
     fn 解析一个用例() {
         let c = parse_case(GOOD, "TC-09.yaml").unwrap();
-        assert_eq!((c.code.as_str(), c.platforms.as_slice()), ("TC-09", &["android".to_string()][..]));
+        assert_eq!((c.code.as_str(), c.platforms.as_slice()), ("TC-09", &["android_app".to_string()][..]));
         assert_eq!(c.steps.len(), 2);
         assert_eq!(c.expected.iter().map(|e| e.idx).collect::<Vec<_>>(), [1, 2], "预期编号从 1 开始");
         assert_eq!(c.data["song"], "tst_normal_01");

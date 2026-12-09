@@ -1,5 +1,6 @@
 //! 任务与 run 状态机的数据库测试（每个测试一个独立 schema）。
 
+use protocol::Target;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
@@ -14,10 +15,10 @@ use server::{AppState, Config};
 use sqlx::Row;
 use uuid::Uuid;
 
-const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"claude_cli","vision":true},{"source":"codex_exec","vision":true}]}"#;
+const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"claude_cli","vision":true},{"source":"agy","vision":true}]}"#;
 
 fn nc(code: &str, n_expected: u32, step: &str) -> NewCase {
-    NewCase {
+    NewCase { web_entry: None, web_url: None,
         code: code.into(),
         title: format!("{code} 标题"),
         level: String::new(),
@@ -33,7 +34,7 @@ fn nc(code: &str, n_expected: u32, step: &str) -> NewCase {
 }
 
 fn ex() -> RoleModel {
-    RoleModel { source: ModelSource::CodexExec, model: None, effort: None }
+    RoleModel { source: ModelSource::Agy, model: None, effort: None }
 }
 
 fn jd() -> RoleModel {
@@ -88,7 +89,7 @@ fn item(idx: u32, v: Verdict) -> JudgeItem {
 }
 
 fn judge(run: Uuid, fin: FinalResult, items: Vec<JudgeItem>) -> JudgeDone {
-    JudgeDone { run_id: run, judge_status: JudgeStatus::Completed, final_result: fin, items }
+    JudgeDone { cleanup_failed: false, run_id: run, judge_status: JudgeStatus::Completed, final_result: fin, items }
 }
 
 /// 把一个 run 推进到 running。
@@ -160,7 +161,7 @@ async fn 创建任务_节点没有所选的模型来源就拒绝() {
     let only_codex = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)")
         .bind(only_codex)
-        .bind(r#"{"node_version":"t","os":"macos","model_sources":[{"source":"codex_exec","vision":true}]}"#)
+        .bind(r#"{"node_version":"t","os":"macos","model_sources":[{"source":"agy","vision":true}]}"#)
         .execute(w.st.pool())
         .await
         .unwrap();
@@ -343,7 +344,7 @@ async fn judge没跑成_最终结果一律待确认_不用执行员自评顶替(
     let t = task(&w, &["A"]).await;
     runs::claim_next(w.st.pool(), w.node).await.unwrap();
     to_judging(&w, t.run_ids[0]).await; // 执行员自评是 passed
-    let j = JudgeDone { run_id: t.run_ids[0], judge_status: JudgeStatus::Failed, final_result: FinalResult::Passed, items: vec![item(1, Verdict::Passed), item(2, Verdict::Passed)] };
+    let j = JudgeDone { cleanup_failed: false, run_id: t.run_ids[0], judge_status: JudgeStatus::Failed, final_result: FinalResult::Passed, items: vec![item(1, Verdict::Passed), item(2, Verdict::Passed)] };
     let out = runs::judge_done(w.st.pool(), w.node, &j).await.unwrap();
     assert_eq!(out.final_result, FinalResult::Uncertain, "Judge 没跑成时，执行员的 passed 绝不能变成最终结果");
     let n: i64 = sqlx::query_scalar("select count(*) from judge_items where run_id = $1").bind(t.run_ids[0]).fetch_one(w.st.pool()).await.unwrap();
@@ -554,17 +555,21 @@ async fn 创建任务_条件不足的用例直接跳过_不派发_不占设备_�
     ios.platforms = vec!["ios".into()];
     import(w.st.pool(), "p", &[h5, web, ios], &BTreeMap::new()).await.unwrap();
 
-    let t = task(&w, &["A", "H5", "WEB", "IOS"]).await;
+    let t = task(&w, &["A", "WEB", "IOS", "H5"]).await;
     assert_eq!(t.run_ids.len(), 4, "跳过的也要有记录，页面才能显示原因");
     let skipped: Vec<(&str, &str)> = t.skipped.iter().map(|s| (s.code.as_str(), s.reason.as_str())).collect();
-    assert_eq!(skipped.iter().map(|(c, _)| *c).collect::<Vec<_>>(), ["H5", "WEB", "IOS"]);
-    assert!(skipped[0].1.contains("H5 执行器"), "{skipped:?}");
-    assert!(skipped[1].1.contains("浏览器执行器"), "{skipped:?}");
-    assert!(skipped[2].1.contains("iOS 设备"), "节点上只有安卓设备：{skipped:?}");
+    assert_eq!(skipped.iter().map(|(c, _)| *c).collect::<Vec<_>>(), ["WEB", "IOS"]);
+    assert!(skipped[0].1.contains("没配测试链接"), "{skipped:?}");
+    assert!(skipped[1].1.contains("iOS App 还没接入"), "{skipped:?}");
 
     // 正常的 app 用例照常排队；跳过的是已结束的 blocked，原因 skipped，没有设备，不算通过
     assert_eq!(status_of(&w.st, t.run_ids[0]).await, "queued");
-    for run in &t.run_ids[1..] {
+    assert_eq!(status_of(&w.st, t.run_ids[3]).await, "queued", "App 内网页照常执行");
+    // 只有后面这条要从队列里拿掉，下面的断言只看第一条
+    sqlx::query("update runs set status = 'cancelled' where id = $1").bind(t.run_ids[3]).execute(w.st.pool()).await.unwrap();
+    // 正常的 app 用例照常排队；跳过的是已结束的 blocked，原因 skipped，没有设备，不算通过
+    assert_eq!(status_of(&w.st, t.run_ids[0]).await, "queued");
+    for run in &t.run_ids[1..3] {
         let r = sqlx::query("select status, final_result, blocked_reason, device_id, finished_at, executor_reason from runs where id = $1").bind(run).fetch_one(w.st.pool()).await.unwrap();
         assert_eq!(r.get::<String, _>("status"), "blocked");
         assert_eq!(r.get::<Option<String>, _>("final_result").as_deref(), Some("blocked"), "不是 passed");
@@ -615,9 +620,9 @@ async fn judging_with_extras(w: &World, extras: &[RoleModel]) -> (Uuid, runs::Cl
 async fn 其他判定员随任务保存_领取时一起下发() {
     let w = world(1).await;
     // 其他判定员的来源节点上没有：和主判定员、执行员一样，建任务时就拒绝
-    let missing = vec![RoleModel { source: ModelSource::Agy, model: Some("gemini-x".into()), effort: None }];
+    let missing = vec![RoleModel { source: ModelSource::DeepSeek, model: Some("deepseek-x".into()), effort: None }];
     let err = runs::create_task_with_judges(w.st.pool(), &NewTask { project: "p".into(), node_id: w.node, case_codes: vec!["A".into()], executor: ex(), judge: jd() }, &missing).await.unwrap_err();
-    assert!(err.to_string().contains("其他判定员") && err.to_string().contains("agy"), "{err}");
+    assert!(err.to_string().contains("其他判定员") && err.to_string().contains("deepseek"), "{err}");
     let extras = vec![RoleModel { source: ModelSource::ClaudeCli, model: Some("opus".into()), effort: None }, jd()];
     let t = runs::create_task_with_judges(w.st.pool(), &NewTask { project: "p".into(), node_id: w.node, case_codes: vec!["A".into()], executor: ex(), judge: jd() }, &extras).await.unwrap();
     let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().unwrap();
@@ -725,4 +730,78 @@ async fn 只有一个判定员_行为和以前完全一样_不产生多判定员
     assert_eq!(out.final_result, FinalResult::Passed);
     let n: i64 = sqlx::query_scalar("select count(*) from judge_opinions where run_id = $1").bind(c.run_id).fetch_one(w.st.pool()).await.unwrap();
     assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn 一条用例多个端分别建执行_链接按项目和任务解析() {
+    let w = world(1).await;
+    let mut multi = nc("MULTI", 1, "多端步骤");
+    multi.platforms = vec!["android_app".into(), "ios_app".into(), "android_web".into()];
+    multi.web_entry = Some("url".into());
+    multi.web_url = Some("/act/1".into());
+    import(w.st.pool(), "p", &[multi], &BTreeMap::new()).await.unwrap();
+    sqlx::query("update projects set web_url = 'https://test.example.com/home?x=1' where name = 'p'").execute(w.st.pool()).await.unwrap();
+    let new = || NewTask { project: "p".into(), node_id: w.node, case_codes: vec!["MULTI".into()], executor: ex(), judge: jd() };
+    let rows = |task: Uuid| {
+        let pool = w.st.pool().clone();
+        async move { sqlx::query_as::<_, (String, String, Option<String>)>("select target, status, web_url from runs where task_id = $1 order by seq").bind(task).fetch_all(&pool).await.unwrap() }
+    };
+    // 默认只跑安卓两端；路径接在项目测试链接的域名后面
+    let t = runs::create_task(w.st.pool(), &new()).await.unwrap();
+    assert_eq!(rows(t.task_id).await, [("android_app".into(), "queued".into(), None), ("android_web".into(), "queued".into(), Some("https://test.example.com/act/1".into()))]);
+    // 发任务时选 iOS、改链接和包地址
+    let options = runs::TaskOptions { targets: vec![Target::IosApp, Target::AndroidWeb], web_url: Some("https://pre.example.com".into()), package_url: Some("https://cdn.example.com/a.apk?sign=s".into()) };
+    let t = runs::create_task_by(w.st.pool(), &new(), &[], None, &options).await.unwrap();
+    assert_eq!(rows(t.task_id).await, [("ios_app".into(), "blocked".into(), None), ("android_web".into(), "queued".into(), Some("https://pre.example.com/act/1".into()))]);
+    assert!(t.skipped[0].reason.starts_with("iOS App："), "{:?}", t.skipped);
+    // 选的端用例都没勾：不建空任务
+    let options = runs::TaskOptions { targets: vec![Target::IosWeb], ..Default::default() };
+    assert!(runs::create_task_by(w.st.pool(), &new(), &[], None, &options).await.unwrap_err().to_string().contains("对不上"));
+}
+
+#[tokio::test]
+async fn ios网页_派给ios模拟器_没有模拟器就跳过_两个平台的设备互不借用() {
+    let w = world(1).await;
+    let mut both = nc("BOTH", 1, "打开活动页");
+    both.platforms = vec!["android_web".into(), "ios_web".into()];
+    both.web_entry = Some("url".into());
+    import(w.st.pool(), "p", &[both], &BTreeMap::new()).await.unwrap();
+    sqlx::query("update projects set web_url = 'https://test.example.com/' where name = 'p'").execute(w.st.pool()).await.unwrap();
+    let new = || NewTask { project: "p".into(), node_id: w.node, case_codes: vec!["BOTH".into()], executor: ex(), judge: jd() };
+    let options = runs::TaskOptions { targets: vec![Target::AndroidWeb, Target::IosWeb], ..Default::default() };
+
+    // 节点上还没有模拟器：iOS 网页如实跳过，安卓照常排队
+    let t = runs::create_task_by(w.st.pool(), &new(), &[], None, &options).await.unwrap();
+    assert_eq!(t.skipped.len(), 1, "{:?}", t.skipped);
+    assert!(t.skipped[0].reason.contains("还没有登记过已启动的模拟器"), "{:?}", t.skipped);
+    sqlx::query("update runs set status = 'cancelled' where task_id = $1 and status = 'queued'").bind(t.task_id).execute(w.st.pool()).await.unwrap();
+
+    // 登记一台模拟器后两端都排队，各自派到自己平台的设备
+    sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'SIM-1', 'ios', 'idle')").bind(w.node).execute(w.st.pool()).await.unwrap();
+    let t = runs::create_task_by(w.st.pool(), &new(), &[], None, &options).await.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    // 安卓手机先被别的执行占着：排在前面的安卓网页领不到，也不能挤到模拟器上；后面的 iOS 网页照样能领到模拟器
+    sqlx::query("update devices set status = 'busy' where platform = 'android'").execute(w.st.pool()).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("iOS 网页应领到模拟器");
+    assert_eq!((c.target, c.device_serial.as_str()), (Target::IosWeb, "SIM-1"));
+    assert!(runs::claim_next(w.st.pool(), w.node).await.unwrap().is_none(), "安卓用例不能借用模拟器");
+    sqlx::query("update devices set status = 'idle' where platform = 'android'").execute(w.st.pool()).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("安卓手机空出来后领到");
+    assert_eq!((c.target, c.device_serial.as_str()), (Target::AndroidWeb, "A-DEV0"));
+}
+
+#[tokio::test]
+async fn 登录类用例从未登录开始_账号交给执行员自己输入() {
+    let w = world(1).await;
+    import(w.st.pool(), "p", &[nc("LOGIN", 1, "邮箱登录"), nc("OTHER", 1, "开播")], &BTreeMap::new()).await.unwrap();
+    sqlx::query("update test_cases set start_state = 'logged_out' where code = 'LOGIN'").execute(w.st.pool()).await.unwrap();
+    let new = |code: &str| NewTask { project: "p".into(), node_id: w.node, case_codes: vec![code.into()], executor: ex(), judge: jd() };
+    runs::create_task(w.st.pool(), &new("LOGIN")).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("应能领到");
+    assert!(c.self_login, "登录类用例：前置准备不登录");
+    sqlx::query("update runs set status = 'cancelled' where id = $1").bind(c.run_id).execute(w.st.pool()).await.unwrap();
+    sqlx::query("update devices set status = 'idle'").execute(w.st.pool()).await.unwrap();
+    runs::create_task(w.st.pool(), &new("OTHER")).await.unwrap();
+    let c = runs::claim_next(w.st.pool(), w.node).await.unwrap().expect("应能领到");
+    assert!(!c.self_login, "没标起始状态：按账号要求由前置准备登录");
 }

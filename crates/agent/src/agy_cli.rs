@@ -325,7 +325,14 @@ fn absorb(event: &Value, opts: &AgyOpts, outcome: &mut Outcome, seen_steps: &mut
                 .unwrap_or_default();
             if result["status"].as_str() != Some("SUCCESS") {
                 let message = result["error"].as_str().unwrap_or_default();
-                outcome.failure = Some(classify_error(message));
+                outcome.failure = Some(match classify_error(message) {
+                    // 原始文案不外传，但状态是固定枚举，可以带上，方便区分是哪一类失败
+                    Failure::Result(m) => {
+                        let status = result["status"].as_str().filter(|s| s.chars().all(|c| c.is_ascii_uppercase() || c == '_') && s.len() <= 32).unwrap_or("未知");
+                        Failure::Result(format!("{m}（状态 {status}）"))
+                    }
+                    other => other,
+                });
             }
         }
         _ => {}

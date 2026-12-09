@@ -35,6 +35,7 @@ struct Fake {
     fail_input_cmd: AtomicBool,
     fail_dump_after_tap: AtomicBool,
     empty_dump: Mutex<Option<String>>,
+    focus: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -43,7 +44,7 @@ impl Fake {
             pages, cur: AtomicUsize::new(0), next,
             taps: Mutex::new(vec![]), swipes: Mutex::new(vec![]), typed: Mutex::new(vec![]), calls: Mutex::new(vec![]),
             fail_tap: AtomicBool::new(false), fail_input_unsupported: AtomicBool::new(false), fail_input_cmd: AtomicBool::new(false),
-            fail_dump_after_tap: AtomicBool::new(false), empty_dump: Mutex::new(None),
+            fail_dump_after_tap: AtomicBool::new(false), empty_dump: Mutex::new(None), focus: Mutex::new(None),
         })
     }
     /// 点击后页面不变的单页设备
@@ -103,6 +104,16 @@ impl DeviceApi for Fake {
     async fn screen_size(&self) -> device::Result<(i32, i32)> {
         Ok((720, 1600))
     }
+    async fn shell(&self, cmd: &str) -> device::Result<String> {
+        if cmd.starts_with("am start ") {
+            self.calls.lock().unwrap().push(cmd.to_string());
+            return Ok(String::new());
+        }
+        match (cmd, self.focus.lock().unwrap().clone()) {
+            ("dumpsys window", Some(pkg)) => Ok(format!("  mCurrentFocus=Window{{1a u0 {pkg}/.MainActivity}}\n")),
+            _ => Err(DeviceError::Unsupported("shell".into())),
+        }
+    }
     async fn input_text(&self, text: &str, clear: bool) -> device::Result<()> {
         if self.fail_input_unsupported.load(Ordering::SeqCst) {
             return Err(DeviceError::Unsupported(format!("`adb input text` 无法输入非 ASCII：{text}")));
@@ -127,7 +138,7 @@ fn cfg(dir: &std::path::Path, max_steps: u32) -> ServerConfig {
         run_dir: dir.into(), case_id: "TC-T".into(), platform: "android".into(), model: "fake".into(), max_steps,
         high_risk: mcp_device::guard::DEFAULT_HIGH_RISK.iter().map(|s| s.to_string()).collect(),
         stuck_n: mcp_device::guard::DEFAULT_STUCK_N, stuck_keep: mcp_device::guard::DEFAULT_KEEP,
-        package: None, activity: None, human_timeout: Duration::from_secs(5), settle: Duration::ZERO, secrets: vec![],
+        package: None, activity: None, url: None, human_timeout: Duration::from_secs(5), settle: Duration::ZERO, secrets: vec![],
     }
 }
 
@@ -585,6 +596,20 @@ async fn 没配置包名时启动应用明确报错_配置后按先停后启() {
 }
 
 #[tokio::test]
+async fn 网页链接模式_启动和重启都是用浏览器打开网址() {
+    let d = run_dir();
+    let mut c = cfg(&d, 40);
+    c.package = Some("com.android.chrome".into());
+    c.url = Some("https://t.example.com/a?x=1&y=2".into());
+    let fake = Fake::still(list_page());
+    let s = DeviceServer::new(fake.clone(), c).unwrap();
+    let out = txt(&s.restart_app().await.unwrap());
+    let calls = fake.calls.lock().unwrap().clone();
+    assert_eq!(calls[0], "stop com.android.chrome", "{calls:?} {out}");
+    assert_eq!(calls[1..], ["am start -a android.intent.action.VIEW -d 'https://t.example.com/a?x=1&y=2' -p 'com.android.chrome'".to_string()], "不启动 Activity：{calls:?}");
+}
+
+#[tokio::test]
 async fn 滑动方向和坐标() {
     let fake = Fake::still(list_page());
     let (s, _d) = server(fake.clone(), 40);
@@ -721,4 +746,23 @@ async fn 输入文字指定高危元素被拦截() {
     assert_need_human(&reply, "Pay Now");
     assert!(fake.taps().is_empty() && fake.typed.lock().unwrap().is_empty(), "命中高危绝不能点击或输入");
     assert_eq!(status(&s).await["steps"], 0);
+}
+
+#[tokio::test]
+async fn 前台是浏览器时拒绝触摸并转人工_回到被测app后人工处理才放行() {
+    let dev = Fake::still(vec![el("按钮", true, 100, 100, 300, 200)]);
+    *dev.focus.lock().unwrap() = Some("com.android.chrome".into());
+    let d = run_dir();
+    let mut c = cfg(&d, 10);
+    c.package = Some("com.hafa".into());
+    let srv = DeviceServer::new(dev.clone(), c).unwrap();
+    let r = srv.tap_xy(Parameters(TapXyArgs { x: 150, y: 150 })).await.unwrap();
+    assert_eq!(r.is_error, Some(true));
+    assert!(txt(&r).contains("need_human") && txt(&r).contains("浏览器"), "{}", txt(&r));
+    assert!(dev.taps().is_empty(), "离开被测 App 后不能再点");
+    // 已锁住：即使前台回到被测 App，也要等人工处理
+    *dev.focus.lock().unwrap() = Some("com.hafa".into());
+    let r = srv.tap_xy(Parameters(TapXyArgs { x: 150, y: 150 })).await.unwrap();
+    assert!(txt(&r).contains("need_human") || r.is_error == Some(true), "{}", txt(&r));
+    assert!(dev.taps().is_empty());
 }

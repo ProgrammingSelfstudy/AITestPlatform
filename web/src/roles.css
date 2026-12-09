@@ -293,7 +293,7 @@
   color: var(--text-muted);
 }
 
-/* 顶部节点与「我是谁」控制带 */
+/* 顶部节点控制带 */
 
 .roles-hero-controls {
   display: grid;
@@ -1403,3 +1403,16 @@
     border-bottom: none;
   }
 }
+
+/* 角色表格与编辑抽屉 */
+.roles-page.roles-drawer { padding: 0; min-height: 0; background: transparent; display: flex; flex-direction: column; gap: 12px; }
+.roles-name-link { padding-inline: 0; }
+.roles-check-note { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; word-break: break-word; }
+.roles-check-time { font-size: 12px; opacity: 0.65; }
+.roles-page > .roles-hero { background: transparent; border: 0; box-shadow: none; padding: 0; }
+.roles-page > .roles-hero::before, .roles-page > .roles-hero::after { display: none; }
+.roles-page > .roles-hero .roles-hero-controls { display: flex; justify-content: space-between; border-top: 0; padding-top: 0; }
+.roles-page .ant-table-cell { padding-inline: 10px !important; }
+.roles-check-note { max-width: 220px; }
+.roles-check-time { white-space: nowrap; }
+.roles-page .ant-table-cell .mono { white-space: nowrap; }

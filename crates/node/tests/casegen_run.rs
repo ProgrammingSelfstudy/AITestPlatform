@@ -14,11 +14,11 @@ use protocol::{ModelSource, RoleConfig, RoleDefault, RoleModelOption, RoleSet, R
 use server::modules::{create_request, validate, CasegenInput, ShotInput};
 use server::test_support::test_state;
 use server::{app, AppState, Config};
+use serde_json::json;
 use uuid::Uuid;
 
 const TOKEN: &str = "casegen-run-token";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nxxxx";
-const GOOD: &str = "id: G1\ntitle: 进入语聊房\nlevel: 简单流程\nplatform: [android]\nsteps:\n  - 点击语聊房入口\nexpected:\n  - 出现语聊房页面\n---\nid: G2\ntitle: 退出语聊房\nsteps:\n  - 点击退出\nexpected:\n  - 回到首页\n";
 
 struct World {
     st: AppState,
@@ -67,34 +67,83 @@ fn writer_role(id: &str, source: ModelSource) -> RoleSet {
     }
 }
 
-fn enqueue_input(world: &World, module: &str, writer_role: Option<&str>) -> CasegenInput {
+fn enqueue_input(world: &World, module: &str, writer_role: Option<&str>, shots: usize) -> CasegenInput {
     CasegenInput {
         module: module.into(),
         doc: "# 需求\n用户可以进入语聊房。账号 {{account.username}}。".into(),
         ui_links: vec!["https://example.com/design/1".into()],
-        screenshots: vec![ShotInput { data_b64: base64::engine::general_purpose::STANDARD.encode(PNG) }],
+        screenshots: (0..shots).map(|i| ShotInput { data_b64: base64::engine::general_purpose::STANDARD.encode([PNG, &[i as u8]].concat()) }).collect(),
         node_id: world.node,
         writer_role: writer_role.map(str::to_owned),
         reviewer_role: None,
+        targets: vec![protocol::Target::AndroidApp],
     }
 }
 
 async fn enqueue(world: &World, module: &str, writer_role: Option<&str>) -> Uuid {
-    let input = enqueue_input(world, module, writer_role);
+    enqueue_shots(world, module, writer_role, 1).await
+}
+
+async fn enqueue_shots(world: &World, module: &str, writer_role: Option<&str>, shots: usize) -> Uuid {
+    let input = enqueue_input(world, module, writer_role, shots);
     let valid = validate(&input).unwrap();
     create_request(world.st.pool(), "p", world.user, &input, &valid).await.unwrap().request_id
 }
 
-#[derive(Default, Clone)]
-struct Seen(Arc<Mutex<Vec<(ModelSource, Option<String>, Option<String>, String, usize, Vec<String>)>>>);
+/// 假模型每次被调用的记录：是出大纲还是生成一条、角色配置、这一步的时限、附了几张图、提示词。
+#[derive(Clone, Debug)]
+struct Call {
+    outline: bool,
+    source: ModelSource,
+    model: Option<String>,
+    effort: Option<String>,
+    timeout: Duration,
+    images: usize,
+    prompt: String,
+}
 
-fn fake(seen: &Seen, outcome: impl Fn() -> Outcome + Send + Sync + 'static) -> Generate {
+#[derive(Default, Clone)]
+struct Seen(Arc<Mutex<Vec<Call>>>);
+
+impl Seen {
+    fn calls(&self) -> Vec<Call> {
+        self.0.lock().unwrap().clone()
+    }
+    /// 生成过哪几条（按调用顺序）
+    fn case_nos(&self) -> Vec<usize> {
+        self.calls().iter().filter(|c| !c.outline).map(|c| case_no(&c.prompt)).collect()
+    }
+}
+
+/// 从单条提示词里读出「只设计大纲里第 N 条」的 N。
+fn case_no(prompt: &str) -> usize {
+    let rest = prompt.split("只设计大纲里第 ").nth(1).expect("提示词里要写明是第几条");
+    rest.split(' ').next().unwrap().parse().unwrap()
+}
+
+fn case_yaml(no: usize) -> String {
+    format!("id: G{no}\ntitle: 用例{no}\nlevel: 简单流程\nplatform: [android]\nsteps:\n  - 点击第{no}个入口\nexpected:\n  - 出现第{no}个页面\n")
+}
+
+fn outline_outcome(titles: &[&str]) -> Outcome {
+    let cases: Vec<_> = titles.iter().map(|t| json!({"title": t, "scope": format!("覆盖{t}"), "shots": []})).collect();
+    Outcome { text: json!({"cases": cases}).to_string(), wall_s: 1.0, ..Default::default() }
+}
+
+/// 按调用内容回答的假模型：出大纲返回 `outline()`，生成第 N 条返回 `case(N)`。
+fn scripted(seen: &Seen, outline: impl Fn() -> Outcome + Send + Sync + 'static, case: impl Fn(usize) -> Outcome + Send + Sync + 'static) -> Generate {
     let seen = seen.clone();
-    Box::new(move |source, model, effort, input| {
-        seen.0.lock().unwrap().push((source, model, effort, input.doc.to_string(), input.images.len(), input.ui_links.to_vec()));
-        let outcome = outcome();
-        Box::pin(async move { outcome })
+    Box::new(move |source, model, effort, timeout, system, prompt, images| {
+        let is_outline = system == agent::casegen::OUTLINE_SYSTEM;
+        seen.0.lock().unwrap().push(Call { outline: is_outline, source, model, effort, timeout, images: images.len(), prompt: prompt.to_string() });
+        let out = if is_outline { outline() } else { case(case_no(prompt)) };
+        Box::pin(async move { out })
     })
+}
+
+/// 大纲 N 条、每条都能正常生成的假模型。
+fn all_good(seen: &Seen, titles: &'static [&'static str]) -> Generate {
+    scripted(seen, move || outline_outcome(titles), |no| Outcome { text: case_yaml(no), wall_s: 2.0, ..Default::default() })
 }
 
 /// 假复核函数：记下收到的文档和用例，返回指定输出。
@@ -123,26 +172,76 @@ async fn status_of(world: &World, id: Uuid) -> (String, String) {
     sqlx::query_as("select status, detail from casegen_requests where id = $1").bind(id).fetch_one(world.st.pool()).await.unwrap()
 }
 
+async fn generated_codes(w: &World) -> Vec<String> {
+    sqlx::query_scalar("select code from test_cases where origin = 'generated' order by code").fetch_all(w.st.pool()).await.unwrap()
+}
+
 #[tokio::test]
-async fn 领取后按角色生成_没有评审员时用例转待人工确认() {
+async fn 生成单条时只带大纲点到的需求条目_没点到就按整份文档并写进说明() {
+    let w = world().await;
+    RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::ClaudeCli)]).unwrap();
+    let mut input = enqueue_input(&w, "语聊房", None, 1);
+    input.doc = "## 进入\n进入规则甲\n## 退出\n退出规则乙\n".into();
+    let valid = validate(&input).unwrap();
+    let id = create_request(w.st.pool(), "p", w.user, &input, &valid).await.unwrap().request_id;
+    let seen = Seen::default();
+    let generate = scripted(
+        &seen,
+        || Outcome { text: json!({"cases": [{"title": "退出", "reqs": ["REQ-02"]}, {"title": "进入"}]}).to_string(), wall_s: 1.0, ..Default::default() },
+        |no| Outcome { text: case_yaml(no), wall_s: 1.0, ..Default::default() },
+    );
+    assert!(poll_once(&w.cfg, &generate, &no_review()).await.unwrap());
+    let calls = seen.calls();
+    assert!(calls[0].prompt.contains("【REQ-01】进入") && calls[0].prompt.contains("退出规则乙"), "{}", calls[0].prompt);
+    assert!(calls[1].prompt.contains("退出规则乙") && !calls[1].prompt.contains("进入规则甲"), "{}", calls[1].prompt);
+    assert!(calls[2].prompt.contains("进入规则甲") && calls[2].prompt.contains("退出规则乙"), "没给编号的按整份文档：{}", calls[2].prompt);
+    let (status, detail) = status_of(&w, id).await;
+    assert!(status == "finished" && detail.contains("1 条没给出需求编号"), "{status} {detail}");
+}
+
+#[tokio::test]
+async fn 先出大纲再逐条生成_每条各自计时_没有评审员时用例转待人工确认() {
     let w = world().await;
     RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::ClaudeCli)]).unwrap();
     let id = enqueue(&w, "语聊房", None).await;
     let seen = Seen::default();
-    let generate = fake(&seen, || Outcome { text: GOOD.into(), wall_s: 3.0, ..Default::default() });
+    let generate = all_good(&seen, &["进入语聊房", "退出语聊房"]);
     assert!(poll_once(&w.cfg, &generate, &no_review()).await.unwrap(), "应该领到并处理了一个请求");
     assert!(!poll_once(&w.cfg, &generate, &no_review()).await.unwrap(), "没有请求了");
-    // 模型调用用的是角色配置里的来源、模型和强度；拿到的是文档、截图和链接，没有别的
-    let calls = seen.0.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1);
-    assert_eq!((calls[0].0, calls[0].1.as_deref(), calls[0].2.as_deref()), (ModelSource::ClaudeCli, Some("角色指定的模型"), Some("high")));
-    assert!(calls[0].3.contains("语聊房") && calls[0].4 == 1 && calls[0].5 == ["https://example.com/design/1"]);
+    // 一次出大纲 + 每条用例各调一次模型；用的是角色配置里的来源、模型和强度；每一步的时限都是参数配置里的单步时限
+    let calls = seen.calls();
+    assert_eq!(calls.iter().map(|c| c.outline).collect::<Vec<_>>(), [true, false, false]);
+    assert_eq!(seen.case_nos(), [1, 2]);
+    for c in &calls {
+        assert_eq!((c.source, c.model.as_deref(), c.effort.as_deref(), c.timeout), (ModelSource::ClaudeCli, Some("角色指定的模型"), Some("high"), Duration::from_secs(1800)));
+    }
+    assert!(calls[0].prompt.contains("语聊房") && calls[1].prompt.contains("1. 进入语聊房") && calls[1].prompt.contains("2. 退出语聊房"));
     let (status, detail) = status_of(&w, id).await;
     assert_eq!(status, "finished", "{detail}");
     let rows: Vec<(String, String, String)> = sqlx::query_as("select code, origin, review_status from test_cases where module_id is not null order by code").fetch_all(w.st.pool()).await.unwrap();
     assert_eq!(rows.len(), 2);
     // 这个测试只配了测试用例角色、没配评审员：用例入库后没人复核，如实转待人工确认（不是通过，也不能执行）
     assert!(rows.iter().all(|r| r.0.starts_with("GEN-") && r.1 == "generated" && r.2 == "needs_human"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn 每条用例只附大纲指定的截图_没指定就附全部() {
+    let w = world().await;
+    RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::CodexExec)]).unwrap();
+    enqueue_shots(&w, "语聊房", None, 3).await;
+    let seen = Seen::default();
+    // 第 1 条指定第 2 张；第 2 条没指定；第 3 条指定的编号越界（只有 3 张）
+    let outline = || Outcome {
+        text: json!({"cases": [{"title": "A", "shots": [2]}, {"title": "B"}, {"title": "C", "shots": [9]}]}).to_string(),
+        ..Default::default()
+    };
+    let generate = scripted(&seen, outline, |no| Outcome { text: case_yaml(no), ..Default::default() });
+    assert!(poll_once(&w.cfg, &generate, &no_review()).await.unwrap());
+    let calls = seen.calls();
+    assert_eq!(calls[0].images, 3, "出大纲看全部截图");
+    assert_eq!(calls.iter().skip(1).map(|c| c.images).collect::<Vec<_>>(), [1, 3, 3]);
+    assert!(calls[1].prompt.contains("第 2 号"), "{}", calls[1].prompt);
+    assert!(calls[2].prompt.contains("第 1、2、3 号"), "{}", calls[2].prompt);
 }
 
 #[tokio::test]
@@ -154,8 +253,8 @@ async fn 没有测试用例角色时如实报失败_不换别的角色() {
     RoleStore::open(&w.dir, real_probe()).set(vec![exec]).unwrap();
     let id = enqueue(&w, "语聊房", None).await;
     let seen = Seen::default();
-    assert!(poll_once(&w.cfg, &fake(&seen, Outcome::default), &no_review()).await.unwrap());
-    assert!(seen.0.lock().unwrap().is_empty(), "没有角色时不能调模型");
+    assert!(poll_once(&w.cfg, &all_good(&seen, &["A"]), &no_review()).await.unwrap());
+    assert!(seen.calls().is_empty(), "没有角色时不能调模型");
     let (status, detail) = status_of(&w, id).await;
     assert_eq!(status, "failed");
     assert!(detail.contains("没有配置「测试用例」角色"), "{detail}");
@@ -167,38 +266,70 @@ async fn 请求指定的角色不存在时不退回别的角色() {
     RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::ClaudeCli)]).unwrap();
     let id = enqueue(&w, "语聊房", Some("不存在的角色")).await;
     let seen = Seen::default();
-    assert!(poll_once(&w.cfg, &fake(&seen, Outcome::default), &no_review()).await.unwrap());
-    assert!(seen.0.lock().unwrap().is_empty());
+    assert!(poll_once(&w.cfg, &all_good(&seen, &["A"]), &no_review()).await.unwrap());
+    assert!(seen.calls().is_empty());
     assert_eq!(status_of(&w, id).await.0, "failed");
 }
 
 #[tokio::test]
-async fn 额度用完和模型失败如实回报_不入库() {
+async fn 出大纲就额度用完_如实回报_一条都没入库() {
     let w = world().await;
     RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::CodexExec)]).unwrap();
     let id = enqueue(&w, "语聊房", None).await;
-    let generate = fake(&Seen::default(), || Outcome { failure: Some("Codex 额度用完或被限流：limit".into()), quota_exhausted: true, ..Default::default() });
+    let seen = Seen::default();
+    let generate = scripted(&seen, || Outcome { failure: Some("Codex 额度用完或被限流：limit".into()), quota_exhausted: true, ..Default::default() }, |_| Outcome::default());
     assert!(poll_once(&w.cfg, &generate, &no_review()).await.unwrap());
     let (status, detail) = status_of(&w, id).await;
-    assert_eq!((status.as_str(), detail.contains("额度用完")), ("failed", true), "{detail}");
-    let n: i64 = sqlx::query_scalar("select count(*) from test_cases where origin = 'generated'").fetch_one(w.st.pool()).await.unwrap();
-    assert_eq!(n, 0);
+    assert_eq!((status.as_str(), detail.contains("出大纲失败") && detail.contains("额度用完")), ("failed", true), "{detail}");
+    assert_eq!(seen.calls().len(), 1, "额度用完立即停，不再试别的");
+    assert!(generated_codes(&w).await.is_empty());
 }
 
 #[tokio::test]
-async fn 模型输出不合格由服务端整批拒收() {
+async fn 中途失败保留已生成的_继续生成只生成没生成的() {
+    let w = world().await;
+    RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::CodexExec)]).unwrap();
+    let id = enqueue(&w, "语聊房", None).await;
+    // 第一趟：大纲 3 条，第 1 条正常，第 2 条超时
+    let seen1 = Seen::default();
+    let first = scripted(
+        &seen1,
+        || outline_outcome(&["A", "B", "C"]),
+        |no| if no == 2 { Outcome { failure: Some("codex exec 超时（总时限 1800 秒）".into()), ..Default::default() } } else { Outcome { text: case_yaml(no), ..Default::default() } },
+    );
+    assert!(poll_once(&w.cfg, &first, &no_review()).await.unwrap());
+    assert_eq!(seen1.case_nos(), [1, 2], "第 2 条失败后停下，不再生成第 3 条");
+    let (status, detail) = status_of(&w, id).await;
+    assert_eq!(status, "partial", "{detail}");
+    assert!(detail.contains("已生成 1/3 条") && detail.contains("第 2 条「B」") && detail.contains("超时"), "{detail}");
+    let kept = generated_codes(&w).await;
+    assert_eq!(kept.len(), 1, "已经生成的那条保留");
+    // 用户点「继续生成」：请求重新排队
+    server::modules::resume(w.st.pool(), w.user, id).await.unwrap();
+    // 第二趟：不再出大纲、不再生成第 1 条，只生成 2 和 3
+    let seen2 = Seen::default();
+    let second = all_good(&seen2, &["不会被调用"]);
+    assert!(poll_once(&w.cfg, &second, &no_review()).await.unwrap());
+    assert_eq!(seen2.calls().iter().filter(|c| c.outline).count(), 0, "继续时沿用已有的大纲");
+    assert_eq!(seen2.case_nos(), [2, 3], "只生成还没生成的");
+    assert_eq!(status_of(&w, id).await.0, "finished");
+    let all = generated_codes(&w).await;
+    assert_eq!(all.len(), 3, "三条各一份，没有重复生成：{all:?}");
+    assert!(all.contains(&kept[0]));
+}
+
+#[tokio::test]
+async fn 某一条不合格只影响这一条_其余照常入库_密码不回显() {
     let w = world().await;
     RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::ClaudeCli)]).unwrap();
     let id = enqueue(&w, "语聊房", None).await;
-    // 第二条写了明文密码：整批都不能入库，原因里不回显密码
-    let bad = format!("{GOOD}---\nid: G3\ntitle: 登录\nsteps:\n  - 输入密码：hunter2\nexpected:\n  - 登录成功\n");
-    let generate = fake(&Seen::default(), move || Outcome { text: bad.clone(), ..Default::default() });
+    let bad = "id: G2\ntitle: 登录\nsteps:\n  - 输入密码：hunter2\nexpected:\n  - 登录成功\n";
+    let generate = scripted(&Seen::default(), || outline_outcome(&["A", "B", "C"]), move |no| Outcome { text: if no == 2 { bad.into() } else { case_yaml(no) }, ..Default::default() });
     assert!(poll_once(&w.cfg, &generate, &no_review()).await.unwrap());
     let (status, detail) = status_of(&w, id).await;
-    assert_eq!(status, "failed");
-    assert!(detail.contains("整批没有入库") && !detail.contains("hunter2"), "{detail}");
-    let n: i64 = sqlx::query_scalar("select count(*) from test_cases where origin = 'generated'").fetch_one(w.st.pool()).await.unwrap();
-    assert_eq!(n, 0, "不合格的整批不能入库，包括其中合格的那几条");
+    assert_eq!(status, "partial", "{detail}");
+    assert!(detail.contains("已生成 2/3 条") && detail.contains("没通过校验") && !detail.contains("hunter2"), "{detail}");
+    assert_eq!(generated_codes(&w).await.len(), 2, "合格的两条照常入库");
 }
 
 async fn case_states(w: &World) -> Vec<(String, String, String)> {
@@ -211,31 +342,14 @@ async fn 生成成功后评审员复核_意见入库但不能直接执行() {
     RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::ClaudeCli), judge_role("j1", ModelSource::ClaudeCli)]).unwrap();
     enqueue(&w, "语聊房", None).await;
     let reviews = Arc::new(Mutex::new(vec![]));
-    let generate = fake(&Seen::default(), || Outcome { text: GOOD.into(), ..Default::default() });
-    // 评审员：第一条通过，第二条有疑问；输出带围栏和说明也能解析
-    let review = fake_review(&reviews, || Outcome {
-        text: "结果：\n```json\n{\"reviews\":[{\"code\":\"__A__\",\"verdict\":\"ok\",\"reason\":\"对得上文档\"},{\"code\":\"__B__\",\"verdict\":\"needs_human\",\"reason\":\"退出后去哪没写\"}]}\n```".into(),
-        wall_s: 2.0,
-        ..Default::default()
-    });
+    let generate = all_good(&Seen::default(), &["进入语聊房", "退出语聊房"]);
     // 编号由平台分配，先问一下平台里将会是什么：请求 id 前 6 位
     let id: Uuid = sqlx::query_scalar("select id from casegen_requests order by requested_at desc limit 1").fetch_one(w.st.pool()).await.unwrap();
     let short = &id.simple().to_string()[..6];
     let (a, b) = (format!("GEN-{short}-01"), format!("GEN-{short}-02"));
-    let review = {
-        let (a, b) = (a.clone(), b.clone());
-        let inner = review;
-        let swapped: Review = Box::new(move |s, m, e, d, c| {
-            let fut = inner(s, m, e, d, c);
-            let (a, b) = (a.clone(), b.clone());
-            Box::pin(async move {
-                let mut out = fut.await;
-                out.text = out.text.replace("__A__", &a).replace("__B__", &b);
-                out
-            })
-        });
-        swapped
-    };
+    // 评审员：第一条通过，第二条有疑问；输出带围栏和说明也能解析
+    let text = format!("结果：\n```json\n{{\"reviews\":[{{\"code\":\"{a}\",\"verdict\":\"ok\",\"reason\":\"对得上文档\"}},{{\"code\":\"{b}\",\"verdict\":\"needs_human\",\"reason\":\"退出后去哪没写\"}}]}}\n```");
+    let review = fake_review(&reviews, move || Outcome { text: text.clone(), wall_s: 2.0, ..Default::default() });
     assert!(poll_once(&w.cfg, &generate, &review).await.unwrap());
     // 评审员收到的是这次生成的两条用例和文档，用的是判定员角色指定的模型
     let seen = reviews.lock().unwrap().clone();
@@ -250,13 +364,27 @@ async fn 生成成功后评审员复核_意见入库但不能直接执行() {
 }
 
 #[tokio::test]
+async fn 中途失败后已生成的照样交给评审员复核() {
+    let w = world().await;
+    RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::CodexExec), judge_role("j1", ModelSource::ClaudeCli)]).unwrap();
+    let id = enqueue(&w, "语聊房", None).await;
+    let reviews = Arc::new(Mutex::new(vec![]));
+    let generate = scripted(&Seen::default(), || outline_outcome(&["A", "B"]), |no| if no == 2 { Outcome { failure: Some("超时".into()), ..Default::default() } } else { Outcome { text: case_yaml(no), ..Default::default() } });
+    let review = fake_review(&reviews, || Outcome { text: "{\"reviews\":[]}".into(), ..Default::default() });
+    assert!(poll_once(&w.cfg, &generate, &review).await.unwrap());
+    assert_eq!(status_of(&w, id).await.0, "partial");
+    assert_eq!(reviews.lock().unwrap().len(), 1, "已生成的那条要复核");
+    assert_eq!(reviews.lock().unwrap()[0].3.len(), 1);
+}
+
+#[tokio::test]
 async fn 评审员没跑成_没有角色_输出不是json_都转待人工确认() {
     // 没有判定员角色
     let w = world().await;
     RoleStore::open(&w.dir, real_probe()).set(vec![writer_role("w1", ModelSource::ClaudeCli)]).unwrap();
     enqueue(&w, "语聊房", None).await;
     let reviews = Arc::new(Mutex::new(vec![]));
-    let generate = fake(&Seen::default(), || Outcome { text: GOOD.into(), ..Default::default() });
+    let generate = all_good(&Seen::default(), &["A", "B"]);
     assert!(poll_once(&w.cfg, &generate, &fake_review(&reviews, Outcome::default)).await.unwrap());
     assert!(reviews.lock().unwrap().is_empty(), "没有判定员角色时不能调模型");
     let states = case_states(&w).await;

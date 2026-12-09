@@ -28,7 +28,10 @@ import time
 from pathlib import Path
 
 from . import ui
-from .ui import dev, has, tap_text, tap_xy, wait_for
+from .ui import dev, has, tap_text, tap_xy, wait_for, wait_for_any
+
+# Mine 页上的固定入口文字，任意一个出现就说明已经进了 Mine 页
+MINE_PAGE_MARKERS = ("Following", "Followers", "Visitors", "Backpack", "Check-in", "Family")
 
 SERIAL = ui.SERIAL
 BOTTOM_SHIFT = ui.BOTTOM_SHIFT   # 底部坐标的设备偏移；主测试机为 0
@@ -134,7 +137,7 @@ def dismiss_debug_overlay() -> bool:
     for _ in range(3):
         if not debug_overlay_up():
             break
-        tap_xy(668, 1005, 1.5)   # 面板右上角的 X
+        ui.tap_ref(668, 1005, 1.5)   # 面板右上角的 X（无标签，按屏幕等比换算）
         closed = True
     return closed
 
@@ -143,21 +146,35 @@ def close_popups() -> None:
     """关掉首页可能出现的活动弹窗、每日签到弹窗（只关闭，不签到），以及遗留的语音调试面板。"""
     dismiss_debug_overlay()
     for _ in range(4):
-        if has("Close activities"):
-            tap_xy(360, 1265, 2)  # X 在弹窗正下方，节点中心点不中，用已验证坐标
+        if has("建议充电上限设为 80%"):
+            # OPPO 系统的充电保护弹窗会盖在 App 上，让整个 setup 找不到首页；点「取消」不改手机设置
+            tap_text("取消", exact=True, wait=1.5)
+        elif has("Close activities"):
+            ui.tap_ref(360, 1265, 2)  # X 在弹窗正下方，节点中心点不中（按屏幕等比换算）
         elif has("Close sign-in"):
             tap_text("Close sign-in", exact=True, wait=2)
         else:
             break
 
 
+_SEAT = re.compile(r"^No\.\d+$")
+
+
+def in_room() -> bool:
+    """当前是不是在语聊房里。不能只认「No.2」：2 号麦位有人坐时页面上就没有这个字（三星实测：2～4 号都有人）。
+    认任意一个空麦位号，或者房间页固定都有的「Announcement」+「Chat」，或者播放器页的「Current player」。"""
+    labels = [label.strip() for label in ui.page_labels()]
+    return (any(_SEAT.match(t) for t in labels) or "Current player" in labels
+            or (any(t.startswith("Announcement") for t in labels) and "Chat" in labels))
+
+
 def go_home() -> None:
     """回到首页（或登录页）。子页面按返回；落在房间里就关房。最多尝试 8 次。"""
     dev.launch_app(ui.PKG, ui.ACT)
     # 冷启动可能要十几秒；页面没加载出来就按返回，会把 App 直接退到桌面
-    wait_for_any = [t for t in ("Message / Message", "Welcome to Hafa", "No.2") if wait_for(t, 0)]
+    wait_for_any = [t for t in ("Message / Message", "Welcome to Hafa") if wait_for(t, 0)] or in_room()
     for _ in range(15):
-        if wait_for_any or any(has(t) for t in ("Message / Message", "Welcome to Hafa", "No.2", "Voice Party")):
+        if wait_for_any or in_room() or any(has(t) for t in ("Message / Message", "Welcome to Hafa", "Voice Party")):
             break
         time.sleep(1)
     for attempt in range(8):
@@ -173,7 +190,7 @@ def go_home() -> None:
             if not has("Recommend"):
                 tap_text("Party / Party", exact=True, wait=2)
             return
-        if has("No.2") or has("Current player"):
+        if in_room():
             close_room()
             continue
         dev.back()
@@ -181,37 +198,79 @@ def go_home() -> None:
     step("回到首页", has("Message / Message") or has("Welcome to Hafa"))
 
 
+def tab(name: str) -> str:
+    """底部标签的无障碍文字：App 里是「Mine / Mine」，网页（Flutter Web）里是「Mine Mine」。"""
+    return f"{name} {name}" if ui.APP_URL else f"{name} / {name}"
+
+
 def logout() -> None:
-    tap_text("Mine / Mine", exact=True, wait=2)
-    step("进入 Mine 页", wait_for("Following"))
-    tap_xy(650, 158, 2)  # Settings 节点是整行宽，齿轮在最右侧
-    step("进入 Settings", wait_for("Log out"))
+    """退出登录：Mine → Settings → Log out → Confirm，回到欢迎页。App 和网页共用这一份。"""
+    # 不能把「Wallet」当 Mine 页的标志：Wallet 页（充值页）本身就有这个词，会误判。
+    # 点偏了、或误进了别的页，就返回重来；设备命令失败重试不超过 3 次（规则 7）。
+    for attempt in range(3):
+        if has("Top-Up") or has("Gold Coin Balance"):   # 误停在 Wallet 页：先退出来
+            dev.back()
+            time.sleep(1.5)
+        tap_text(tab("Mine"), exact=True, wait=2)
+        if not wait_for_any(MINE_PAGE_MARKERS, 8):
+            continue
+        # Settings 节点是整行宽，齿轮在最右侧。Mine 页上下布局因账号不同会偏移，不能用写死的坐标
+        row = ui.find("Settings", exact=True)
+        for _ in range(5):   # Mine 页可能保留着上次滚动的位置，顶部的 Settings 行不在控件树里：先滑回顶部
+            if row is not None:
+                break
+            dev.swipe("down")
+            time.sleep(1)
+            row = ui.find("Settings", exact=True)
+        if row is None:
+            continue         # 滑到顶也没有 Settings：不盲点写死的坐标（会点到别的页面），重来或最终报失败
+        left, top, right, bottom = row.bounds
+        # 整行能点但只有齿轮小图标响应：图标中心在行最右侧往里 48px（OPPO、Infinix 实测）；
+        # iOS 模拟器网页按截图像素算，往里 60px（iPhone 16 Pro 实测）
+        tap_xy(right - (60 if ui.APP_URL else 48), (top + bottom) // 2, 2)
+        if wait_for("Log out", 5):
+            break
+        dev.back()   # 没进设置页：退回再试
+        time.sleep(1.5)
+    step("进入 Settings", has("Log out"))
     tap_text("Log out", wait=1.5)
-    step("出现退出确认", wait_for("log out of this account"))
+    # 网页的确认框只露出 Cancel / Confirm 两个按钮，没有提示文字
+    step("出现退出确认", wait_for("Confirm" if ui.APP_URL else "log out of this account"))
     tap_text("Confirm", exact=True, wait=4)
     step("已退出，回到登录页", wait_for("Welcome to Hafa"))
 
 
+def ensure_debug_login_page() -> None:
+    if has("Switch to debug environment"):  # 当前是正式环境：只切换，绝不在正式环境登录
+        tap_text("Switch to debug environment", wait=3)
+    step("登录页处于 debug 环境", wait_for("Switch to release environment", 5))
+
+
 def login() -> None:
     acc = _creds()
-    if has("Switch to debug environment"):  # 当前是正式环境：只切换，绝不在正式环境登录
-        print("⚠️ 登录页在正式环境，切换到 debug 环境")
-        tap_text("Switch to debug environment", wait=3)
-    step("登录页处于 debug 环境", has("Switch to release environment"))
+    ensure_debug_login_page()
     tap_text("Email Login", wait=2)
     if has("User agreement"):
         tap_text("I agree", exact=True, wait=2)
     step("进入 Email Login 页", wait_for("Enter your email and password"))
-    tap_xy(360, 521, 1)          # 邮箱输入框
-    dev.input_text(str(acc["username"]))
-    time.sleep(1)
-    tap_xy(323, 648, 1)          # 密码输入框
-    dev.input_text(str(acc["password"]))
-    time.sleep(1)
+    # 输入框按提示文字找（Flutter 输入框只有 hint），不写坐标：换台分辨率不同的手机照样能找到
+    for hint, value in (("Enter your email", acc["username"]), ("Password", acc["password"])):
+        field = ui.find_hint(hint)
+        step(f"找到「{hint}」输入框", field is not None)
+        dev.tap_input(field)
+        time.sleep(1)
+        dev.input_text(str(value))
+        time.sleep(1)
     # input_text 输入完会自动收起键盘，这里不能再按返回（会退回欢迎页，且欢迎页重建后默认是正式环境）
-    tap_xy(360, 849, 3)          # Login；登录有 2～3 秒加载圈
-    wait_for("Recommend", 10)
+    tap_text("Login", exact=True, wait=3)   # Login 按钮有 content-desc；登录有 2～3 秒加载圈
+    for _ in range(2):           # 加载慢或第一下没点中：还停在登录页就再点一次 Login（重试不超过 3 次）
+        if wait_for("Recommend", 10) or not has("Enter your email and password"):
+            break
+        tap_text("Login", exact=True, wait=3)
     close_popups()
+    if in_room():
+        # 登录后 App 会自动回到上次的房间，不在首页：退出房间再判断
+        close_room()
     step("登录成功，进入首页", wait_for("Recommend", 8))
 
 
@@ -255,14 +314,14 @@ def open_room() -> None:
     if not wait_for("Recommend", 3):
         tap_text("Party / Party", exact=True, wait=2)
     close_popups()
-    tap_xy(665, 121, 2)          # 右上角 + 无 content-desc
+    ui.tap_ref(665, 121, 2)          # 右上角 + 无 content-desc（按屏幕等比换算）
     step("打开 Voice Party 页", wait_for("Voice Party"))
     tap_text("Start Party", wait=3)
     # 进房后调试面板会弹出并遮住页面的控件树，先关掉它再判断是否进房（最多等 10 秒）
     ok = False
     for _ in range(10):
         dismiss_debug_overlay()
-        if has("No.2"):
+        if in_room():
             ok = True
             break
         time.sleep(1)
@@ -278,20 +337,28 @@ def close_room() -> None:
             time.sleep(1.5)
         else:
             break
-    if not has("No.2"):
+    if not in_room():
         print("ℹ️ 当前不在房间内，跳过关房")
         return
-    tap_xy(657, 129, 2)          # … 菜单图标无 content-desc
+    ui.tap_ref(657, 129, 2)          # … 菜单图标无 content-desc（按屏幕等比换算）
+    if not wait_for("Close", 4) and has("Exit"):
+        # 不是房主（比如上一次用例把手机留在别人的房间里）：菜单里只有 Exit，没有 Close，退出房间即可
+        tap_text("Exit", exact=True, wait=2)
+        if has("Confirm"):
+            tap_text("Confirm", exact=True, wait=3)
+        step("退出别人的房间，回到首页", wait_for("Recommend", 8))
+        return
     step("房间菜单出现 Close", wait_for("Close"))
     tap_text("Close", exact=True, wait=2)
-    step("出现关房确认", wait_for("room will close"))
+    # 房主关房弹「room will close」；有管理员接管时弹的是「Leave the room?」，都是点 Confirm
+    step("出现关房确认", wait_for_any(("room will close", "Leave the room?"), 6))
     tap_text("Confirm", exact=True, wait=4)
     step("关房成功，回到首页", wait_for("Recommend", 8))
 
 
 # ---------------------------------------------------------------- 音乐库
 def open_music_page() -> None:
-    tap_xy(295, 1527 + BOTTOM_SHIFT, 2)         # 底部第 2 个图标（九宫格 More）无 content-desc
+    ui.tap_ref(295, 1527 + BOTTOM_SHIFT, 2)         # 底部第 2 个图标（九宫格 More）无 content-desc（按屏幕等比换算）
     step("打开 More 面板", wait_for("Room Tools"))
     tap_text("Music", exact=True, wait=3)
     step("进入 Music 页", wait_for("Add Music"))
@@ -305,7 +372,7 @@ def reset_music_library() -> None:
     else:
         tap_text("Edit", exact=True, wait=2)
         step("进入管理模式", wait_for("Select all"))
-        tap_xy(40, 1533 + BOTTOM_SHIFT, 1.5)    # Select all 的圆圈；文字节点中心点不中
+        ui.tap_ref(40, 1533 + BOTTOM_SHIFT, 1.5)    # Select all 的圆圈；文字节点中心点不中（按屏幕等比换算）
         step("已全选", any(ui.label(e).startswith("Delete") and ui.label(e) != "Delete0" for e in ui.elements()))
         e = next(e for e in ui.elements() if ui.label(e).startswith("Delete"))
         dev.tap(*e.center)
@@ -368,7 +435,7 @@ def ensure_library(songs: list[str]) -> None:
         if not has("No music"):
             tap_text("Edit", exact=True, wait=2)
             step("进入管理模式", wait_for("Select all"))
-            tap_xy(40, 1533 + BOTTOM_SHIFT, 1.5)
+            ui.tap_ref(40, 1533 + BOTTOM_SHIFT, 1.5)
             e = next(e for e in ui.elements() if ui.label(e).startswith("Delete"))
             dev.tap(*e.center)
             time.sleep(2)
@@ -432,6 +499,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--credentials-stdin", action="store_true", help='从 stdin 读 {"username":..,"password":..}')
     ap.add_argument("--skip-login", action="store_true", help="不处理登录，假定手机上已经是目标账号")
     ap.add_argument("--teardown", action="store_true", help="只做收尾：关房回首页")
+    ap.add_argument("--logout", action="store_true", help="起始状态是「未登录」：退出登录，停在欢迎页（登录类用例用）")
+    ap.add_argument("--open-room", action="store_true", help="用例要求已在本人房间里：登录后先开播（通用用例用）")
     ap.add_argument("--keep-room", action="store_true", help="setup 后保留房间")
     ap.add_argument("--case", help="按 case_setup.py 里该用例的规格准备前置状态，如 TC-02")
     ap.add_argument("--generic", action="store_true", help="通用 App 模式：只唤醒并启动被测应用，不推测试音频也不开 Hafa 语聊房")
@@ -445,6 +514,26 @@ def main(argv: list[str] | None = None) -> int:
             emit("error", msg="stdin 里的凭证不是合法 JSON", code="usage")
             return EXIT_USAGE
     try:
+        if ui.APP_URL:
+            # 网页用例：打开链接、清登录状态、切测试环境；给了账号（起始状态是已登录）就用公共登录流程登录好
+            from . import web_setup
+
+            if args.teardown:
+                web_setup.teardown(step)
+                emit("done", phase="teardown")
+                return 0
+            web_setup.setup(step)
+            if args.logout or args.skip_login:
+                emit("done", phase="setup", case=args.case, web=True, logged_out=True)
+                return 0
+            if not args.account_id:
+                emit("error", msg="需要 --account-id（或 --skip-login / --logout）", code="usage")
+                return EXIT_USAGE
+            # 先用脚本库里已获准的公共登录脚本；还没有就用手写的登录流程兜底
+            if not web_setup.run_shared("login", step, _creds(), args.account_id):
+                web_setup.login(step, _creds())
+            emit("done", phase="setup", case=args.case, web=True, logged_out=False)
+            return 0
         ensure_awake()
         if args.teardown:
             if args.generic:
@@ -459,6 +548,16 @@ def main(argv: list[str] | None = None) -> int:
         # 新模块用例（不在 Hafa 语聊房规格表里的 GEN-* / 导入用例）或显式 --generic：
         # 走通用 App 准备，不再强行推 64MB 音频或开语聊房。
         generic_case = args.generic or (bool(args.case) and not has_spec(args.case))
+        if args.logout:
+            # 登录类用例：从欢迎页开始，不登录；账号密码由脚本里的占位符在运行时注入
+            go_home()
+            _write_state(account=None)
+            if not has("Welcome to Hafa"):
+                logout()
+            step("已退出登录，停在欢迎页", wait_for("Welcome to Hafa", 10))
+            ensure_debug_login_page()
+            emit("done", phase="setup", case=args.case, generic=generic_case, logged_out=True)
+            return 0
         if generic_case:
             if not args.skip_login:
                 if not args.account_id:
@@ -468,13 +567,19 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 dev.launch_app(ui.PKG, ui.ACT)
                 step("已启动被测应用")
-            emit("done", phase="setup", case=args.case, generic=True)
+            if args.open_room:
+                go_home()
+                close_room()             # 先保证没有残留房间，再开自己的房间
+                open_room()
+            extra = {"room": True} if args.open_room else {}
+            emit("done", phase="setup", case=args.case, generic=True, **extra)
             return 0
 
+        # 没配 HAFA_AUDIO_DIR：音频先不搞，跳过推送测试音频和音乐库准备；登录、开播（开语聊房）照常做
         if AUDIO_DIR is None:
-            emit("error", msg="缺少环境变量 HAFA_AUDIO_DIR（测试音频目录）", code="usage")
-            return EXIT_USAGE
-        push_audio()
+            step("未配置测试音频目录，跳过推送音频和音乐库准备")
+        else:
+            push_audio()
         if not args.skip_login:
             if not args.account_id:
                 emit("error", msg="需要 --account-id（或 --skip-login）", code="usage")
@@ -485,7 +590,8 @@ def main(argv: list[str] | None = None) -> int:
             go_home()
             close_room()                 # 先保证没有残留房间
             open_room()
-            ensure_library(spec["library"])
+            if AUDIO_DIR is not None:
+                ensure_library(spec["library"])
             if spec.get("volume") is not None:
                 ensure_volume(spec["volume"])
             if not spec["room"]:

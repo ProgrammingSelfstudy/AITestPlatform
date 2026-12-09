@@ -7,10 +7,10 @@ import "./apps.css";
 
 /**
  * 「选应用 → 检查本机环境 → 选模型创建角色」面板。
- * - 数据是公开的：谁都能看到每个应用上一次的检查结果；只有节点主人能触发检查、创建角色（花他自己的额度、改他自己的节点）；
+ * - 数据是公开的：谁都能看到每个应用上一次的检查结果；只有管理员能触发检查、创建角色；
  * - 检查只跑本地命令（版本、登录状态、模型列表），不调模型、不花额度，所以不要审核口令；
  * - 创建角色只产出 RoleInput，由父页面和现有角色一起整体提交（那里走审核口令流程）；
- * - 「我是谁」只是名字，不是机密，只用来让服务端知道你是不是这个节点的主人。
+ * - 账号名只用来让服务端知道你能不能改。
  */
 
 type Slot = ModelRole["slot"];
@@ -26,7 +26,7 @@ interface AppMeta {
 
 const APPS: AppMeta[] = [
   { source: "claude_cli", name: "Claude", tagline: "Claude Code 命令行 · 会员登录", slots: ["judge", "case_writer", "planner", "ui_review"], install: "安装 Claude Code 后在终端运行 claude auth login，用会员账号登录" },
-  { source: "codex_exec", name: "Codex", tagline: "Codex CLI · ChatGPT 登录", slots: ["executor", "case_writer", "planner", "ui_review"], install: "安装 Codex CLI 后在终端运行 codex login，用 ChatGPT 账号登录" },
+  { source: "codex_exec", name: "Codex", tagline: "已停用：GPT 只用 OpenAI API", slots: [], install: "安装 Codex CLI 后在终端运行 codex login，用 ChatGPT 账号登录" },
   { source: "agy", name: "Gemini", tagline: "Antigravity CLI · 个人账号登录", slots: ["judge", "planner"], install: "安装 Antigravity CLI 后在终端运行 agy，用个人 Google 账号登录" },
   { source: "deepseek", name: "DeepSeek", tagline: "DeepSeek · API Key", slots: [], install: "" },
 ];
@@ -56,7 +56,7 @@ export interface AppRoleDraft {
 
 export interface AppsPanelProps {
   nodeId: string;
-  /** 「我是谁」（名字，可为空）。只用来让服务端告诉页面这个节点是不是你的 */
+  /** 登录账号名（可为空）。只用来让服务端告诉页面你能做什么 */
   userName: string;
   online: boolean;
   existingRoles: RoleView[];
@@ -119,7 +119,7 @@ export default function AppsPanel({ nodeId, userName, online, existingRoles, bus
   function choose(meta: AppMeta) {
     if (meta.source === "deepseek" || !nodeId) return;
     setSelected(meta.source);
-    // 只有节点主人才触发检查；别人点开只看上一次的结果
+    // 只有管理员才触发检查；别人点开只看上一次的结果
     if (canAct) startScan(meta.source);
   }
 
@@ -136,7 +136,7 @@ export default function AppsPanel({ nodeId, userName, online, existingRoles, bus
         <div>
           <span className="apps-kicker">第 1 步</span>
           <h2 className="apps-title">选择应用</h2>
-          <p className="apps-sub">点一个应用，先检查你这台机器上有没有它、怎么登录的、有哪些模型，再用这些模型创建角色。</p>
+          <p className="apps-sub">点一个应用，先检查服务器这台电脑上有没有它、怎么登录的、有哪些模型，再用这些模型创建角色。</p>
         </div>
         <span className="apps-count">节点上现在有 {existingRoles.length} 个角色</span>
       </header>
@@ -243,7 +243,7 @@ function AppDetail({ canAct, meta, view, scanning, scan, onRescan, busy, onDraft
       )}
 
       {!view?.scanned && !scanning && !canAct && (
-        <div className="apps-banner">这个节点还没有检查过本机的 {meta.name}。只有节点主人能触发检查。</div>
+        <div className="apps-banner">这个节点还没有检查过本机的 {meta.name}。只有管理员能触发检查。</div>
       )}
 
       {view?.scanned && !scanning && (
@@ -271,7 +271,7 @@ function AppDetail({ canAct, meta, view, scanning, scan, onRescan, busy, onDraft
           </ul>
 
           {ready && !canAct ? (
-            <div className="apps-banner">这是上一次的检查结果。只有节点主人能用这些模型创建角色。</div>
+            <div className="apps-banner">这是上一次的检查结果。只有管理员能用这些模型创建角色。</div>
           ) : ready ? (
             <CreateRoles meta={meta} view={view} busy={busy} onDraftRole={onDraftRole} />
           ) : (
@@ -299,9 +299,13 @@ function CreateRoles({ meta, view, onDraftRole, busy }: Pick<DetailProps, "meta"
     });
   }
   return (
+    meta.slots.length === 0 ? (
+      <div className="apps-actions"><span className="apps-hint">本机 {meta.name} 登录已停用：GPT 只用 OpenAI API。请在下面新增角色，模型来源选「OpenAI（API）」。</span></div>
+    ) : (
     <div className="apps-actions">
       <span className="apps-hint">环境检查通过。点右边按钮，把 {meta.name} 的模型带到下面「新增角色」里，补全岗位、名称后保存。</span>
       <Button type="primary" onClick={draft} disabled={busy}>用这些模型新增角色</Button>
     </div>
+    )
   );
 }

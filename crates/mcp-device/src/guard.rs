@@ -62,10 +62,18 @@ pub fn new_labels(before: &[Element], after: &[Element]) -> Vec<String> {
     labels(after).into_iter().filter(|l| !old.contains(l) && !is_timer_like(l)).collect()
 }
 
-/// 收集触点覆盖的所有元素文案，供高危检查。同一位置的装饰节点可能与按钮重叠。
-pub fn labels_at(els: &[Element], x: i32, y: i32) -> String {
+/// 非交互容器的面积上限（与 `element_at` 的坐标还原一致）。
+pub fn touch_area_limit(w: i32, h: i32) -> i64 {
+    i64::from(w) * i64::from(h) * 4 / 10
+}
+
+/// 收集触点覆盖的元素文案，供高危检查。同一位置的装饰节点可能与按钮重叠，所以不只取最小的那个；
+/// 但铺满屏幕的外层容器（H5 页面的根节点会把整页文字都拼进去）不算：否则页面上任何位置有「Purchase」
+/// 字样，点哪里都被当成高危。可点击的控件无论面积多大都要检查。
+pub fn labels_at(els: &[Element], x: i32, y: i32, max_area: i64) -> String {
     els.iter()
         .filter(|e| e.bounds.contains(x, y))
+        .filter(|e| e.clickable || i64::from(e.bounds.right - e.bounds.left) * i64::from(e.bounds.bottom - e.bounds.top) <= max_area)
         .flat_map(|e| [e.desc.as_str(), e.text.as_str()])
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
@@ -79,6 +87,34 @@ pub fn element_at(els: &[Element], x: i32, y: i32, max_area: i64) -> Option<&Ele
         .filter(|e| !e.label().is_empty() && !e.in_status_bar() && e.bounds.contains(x, y))
         .filter(|e| i64::from(e.bounds.right - e.bounds.left) * i64::from(e.bounds.bottom - e.bounds.top) <= max_area)
         .min_by_key(|e| i64::from(e.bounds.right - e.bounds.left) * i64::from(e.bounds.bottom - e.bounds.top))
+}
+
+// ---------------------------------------------------------------- 离开被测 App
+
+/// 从 `dumpsys window` 里取当前获得焦点的窗口所属包名。没有焦点窗口或解析不出来返回 `None`。
+pub fn focus_package(dumpsys_window: &str) -> Option<String> {
+    let line = dumpsys_window.lines().find_map(|l| l.trim().strip_prefix("mCurrentFocus="))?;
+    let title = line.trim_end_matches('}').rsplit(' ').next()?;
+    let package = title.split('/').next()?;
+    (title.contains('/') && package.contains('.')).then(|| package.to_string())
+}
+
+/// 前台是浏览器或桌面（含最近任务界面）时，说明执行员已经离开被测 App，返回给人看的原因。
+/// 用例只在被测 App 内跑：去浏览器、运营后台的步骤做不了，继续点只会越走越偏，所以工具层直接拦下转人工。
+pub fn off_app_reason(foreground: &str, app_package: Option<&str>) -> Option<String> {
+    if app_package == Some(foreground) {
+        return None;
+    }
+    let low = foreground.to_lowercase();
+    let browser = ["chrome", "browser", "firefox", "mozilla", "opera", "emmx", "brave", "ucmobile", "sbrowser"].iter().any(|k| low.contains(k));
+    let home = low.contains("launcher") || low.contains("systemui.recents");
+    if browser {
+        Some(format!("已离开被测 App，当前在浏览器（{foreground}）；用例只能在 App 内执行"))
+    } else if home {
+        Some(format!("已离开被测 App，当前在桌面或最近任务（{foreground}）"))
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------- 护栏状态
@@ -189,6 +225,12 @@ impl Guard {
         let reason = format!("高危动作被拦截：目标包含高危关键词「{keyword}」");
         self.need_human = Some(reason.clone());
         Refusal::NeedHuman(reason)
+    }
+
+    /// 离开被测 App：和高危拦截一样锁住设备动作，等人工处理。
+    pub fn block_off_app(&mut self, reason: &str) -> Refusal {
+        self.need_human = Some(reason.to_string());
+        Refusal::NeedHuman(reason.to_string())
     }
 
     /// 模型主动调用 need_human。
@@ -414,10 +456,64 @@ mod tests {
         let mut pay = el("确认", 100, 1300, 620, 1400);
         pay.text = "Pay Now".into();
         let els = [pay, el("", 355, 1345, 365, 1355), el("", 350, 1340, 370, 1360), el("", 345, 1335, 375, 1365)];
-        let label = labels_at(&els, 360, 1350);
+        let label = labels_at(&els, 360, 1350, touch_area_limit(720, 1600));
         assert!(label.contains("Pay Now"), "坐标反查要拿到支付按钮的文案：{label}");
         let g = Guard::new(40, risk_list());
         assert!(g.risk(&label).is_some());
+    }
+
+    #[test]
+    fn 取前台窗口包名() {
+        let w = "  mCurrentFocus=Window{1a2b u0 com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity}\n";
+        assert_eq!(focus_package(w).as_deref(), Some("com.android.chrome"));
+        assert_eq!(focus_package("mCurrentFocus=null"), None);
+        assert_eq!(focus_package("mCurrentFocus=Window{1 u0 NavigationBar0}"), None);
+    }
+
+    #[test]
+    fn 浏览器和桌面判离开被测app_被测app自己不算() {
+        assert!(off_app_reason("com.android.chrome", Some("com.hafa")).is_some());
+        assert!(off_app_reason("com.sec.android.app.sbrowser", None).is_some());
+        assert!(off_app_reason("com.google.android.apps.nexuslauncher", Some("com.hafa")).is_some());
+        assert_eq!(off_app_reason("com.hafa", Some("com.hafa")), None);
+        assert_eq!(off_app_reason("com.google.android.permissioncontroller", Some("com.hafa")), None);
+    }
+
+    #[test]
+    fn 整页容器里有高危词_点普通按钮不被误拦() {
+        // 真机上出现过：Transaction Center 的根容器把整页文字（含 Purchase）拼在一起，铺满屏幕，
+        // 点身份弹窗里的「I'm a Voice Chat Agent」被当成高危动作拦下，整条用例卡死。
+        let mut root = el("整页", 0, 0, 720, 1600);
+        root.clickable = false;
+        root.text = "Transaction Center Purchase Select Role".into();
+        let mut button = el("身份", 40, 800, 680, 900);
+        button.text = "I\u{2019}m a Voice Chat Agent".into();
+        let els = [root, button];
+        let g = Guard::new(40, risk_list());
+        let label = labels_at(&els, 360, 850, touch_area_limit(720, 1600));
+        assert!(label.contains("Voice Chat Agent") && !label.contains("Purchase"), "{label}");
+        assert_eq!(g.risk(&label), None);
+    }
+
+    #[test]
+    fn 大面积支付控件仍受坐标触摸保护() {
+        let pay = el("Pay Now", 0, 200, 720, 1500);
+        let overlay = el("", 350, 600, 360, 610);
+        let label = labels_at(&[pay, overlay], 355, 605, touch_area_limit(720, 1600));
+        assert_eq!(Guard::new(40, risk_list()).risk(&label), Some("Pay Now"));
+    }
+
+    #[test]
+    fn 整页容器有高危词_同位置的小支付按钮仍被拦() {
+        let mut root = el("整页", 0, 0, 720, 1600);
+        root.clickable = false;
+        root.text = "Transaction Center Purchase".into();
+        let mut pay = el("按钮", 100, 1300, 620, 1400);
+        pay.text = "Pay Now".into();
+        let els = [root, pay];
+        let g = Guard::new(40, risk_list());
+        let label = labels_at(&els, 360, 1350, touch_area_limit(720, 1600));
+        assert_eq!(g.risk(&label), Some("Pay Now"), "{label}");
     }
 
     #[test]

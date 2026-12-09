@@ -49,17 +49,12 @@ impl Drop for World {
     }
 }
 
-const REVIEW_TOKEN: &str = "regress-review-token-0123456789";
-
 async fn world() -> World {
-    // 页面发起的写接口要审核口令（和创建任务同一套）；口令从环境变量读，所有测试用同一个值，只设一次
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe { std::env::set_var("PLATFORM_REVIEW_TOKEN", REVIEW_TOKEN) });
     let st = test_state(Config { node_token: TOKEN.into(), hello_timeout: Duration::from_secs(1), heartbeat_s: 1, lost_grace: Duration::from_secs(120) }).await;
     let node = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(node).bind(CAPS).execute(st.pool()).await.unwrap();
     sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'DEV0', 'android', 'idle')").bind(node).execute(st.pool()).await.unwrap();
-    let case = NewCase {
+    let case = NewCase { web_entry: None, web_url: None,
         code: "TC-04".into(),
         title: "滑动并添加歌曲".into(),
         level: String::new(),
@@ -102,7 +97,7 @@ async fn finished_run(w: &World, judge: RoleModel, final_result: FinalResult, ve
     runs::mark_started(w.st.pool(), w.node, claimed.run_id).await.unwrap();
     runs::executor_done(w.st.pool(), w.node, &ExecutorDone { run_id: claimed.run_id, result: Verdict::Passed, reason: "过了".into(), cost: None }).await.unwrap();
     let items = vec![JudgeItem { idx: 1, verdict, evidence: "页面显示 Music".into(), file_refs: vec!["shots/01_after.png".into(), "step:1".into()] }];
-    runs::judge_done(w.st.pool(), w.node, &JudgeDone { run_id: claimed.run_id, judge_status: JudgeStatus::Completed, final_result, items }).await.unwrap();
+    runs::judge_done(w.st.pool(), w.node, &JudgeDone { cleanup_failed: false, run_id: claimed.run_id, judge_status: JudgeStatus::Completed, final_result, items }).await.unwrap();
     claimed.run_id
 }
 
@@ -185,7 +180,7 @@ async fn 已获准的版本通过_记录一次通过_脚本状态不变() {
     let w = world().await;
     let python = fake_python(&w);
     let id = approved(&w, "PASS").await;
-    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04").await.unwrap();
+    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04", "android_app").await.unwrap();
     assert!(outcome.passed && outcome.version == 1, "{outcome:?}");
     let rows = regressions(&w).await;
     assert_eq!(rows.len(), 1);
@@ -200,7 +195,7 @@ async fn 回归失败是结论_如实记录原始输出_脚本仍是已获准() 
     let w = world().await;
     let python = fake_python(&w);
     let id = approved(&w, "FAIL").await;
-    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04").await.unwrap();
+    let outcome = regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04", "android_app").await.unwrap();
     assert!(!outcome.passed);
     assert!(outcome.detail.contains("退出码 1") && outcome.detail.contains("目标歌曲没找到"), "{}", outcome.detail);
     let rows = regressions(&w).await;
@@ -214,7 +209,7 @@ async fn 环境问题和超时不记录_只报错() {
     let w = world().await;
     let python = fake_python(&w);
     approved(&w, "ENVFAIL").await;
-    let error = message(regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04").await.unwrap_err());
+    let error = message(regress(&config(&w, &python, Duration::from_secs(20)), "p", "TC-04", "android_app").await.unwrap_err());
     assert!(error.contains("环境问题") && error.contains("手机没连上"), "{error}");
     assert!(regressions(&w).await.is_empty(), "手机掉线不是脚本的结论，不能记成失败");
 
@@ -222,7 +217,7 @@ async fn 环境问题和超时不记录_只报错() {
     let python = fake_python(&w);
     approved(&w, "SLEEP").await;
     let started = std::time::Instant::now();
-    let error = message(regress(&config(&w, &python, Duration::from_secs(1)), "p", "TC-04").await.unwrap_err());
+    let error = message(regress(&config(&w, &python, Duration::from_secs(1)), "p", "TC-04", "android_app").await.unwrap_err());
     assert!(error.contains("超过 1 秒"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(regressions(&w).await.is_empty());
@@ -235,11 +230,11 @@ async fn 没有获准版本不能回归_不占手机() {
     let python = fake_python(&w);
     let id = candidate(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
-    let error = message(regress(&cfg, "p", "TC-04").await.unwrap_err());
+    let error = message(regress(&cfg, "p", "TC-04", "android_app").await.unwrap_err());
     assert!(error.contains("没有已获准的脚本"), "{error}");
     transition(w.st.pool(), id, ScriptStatus::SelfCheckPassed, None).await.unwrap();
-    assert!(message(regress(&cfg, "p", "TC-04").await.unwrap_err()).contains("没有已获准的脚本"), "自检通过但没获准也不行");
-    assert!(message(regress(&cfg, "p", "TC-99").await.unwrap_err()).contains("没有已获准的脚本"));
+    assert!(message(regress(&cfg, "p", "TC-04", "android_app").await.unwrap_err()).contains("没有已获准的脚本"), "自检通过但没获准也不行");
+    assert!(message(regress(&cfg, "p", "TC-99", "android_app").await.unwrap_err()).contains("没有已获准的脚本"));
     assert!(!python_started(&python), "没有获准版本时不能启动 python");
     assert!(regressions(&w).await.is_empty());
 }
@@ -252,9 +247,9 @@ async fn 下线后不能回归_换成新获准版本后用新版本() {
     let old = approved(&w, "FAIL").await;
     transition(w.st.pool(), old, ScriptStatus::Retired, Some("换新版")).await.unwrap();
     let cfg = config(&w, &python, Duration::from_secs(20));
-    assert!(message(regress(&cfg, "p", "TC-04").await.unwrap_err()).contains("没有已获准的脚本"));
+    assert!(message(regress(&cfg, "p", "TC-04", "android_app").await.unwrap_err()).contains("没有已获准的脚本"));
     let new = approved(&w, "PASS").await;
-    let outcome = regress(&cfg, "p", "TC-04").await.unwrap();
+    let outcome = regress(&cfg, "p", "TC-04", "android_app").await.unwrap();
     assert!(outcome.passed, "必须用当前获准的版本，不是旧的失败版本：{outcome:?}");
     assert_eq!(regressions(&w).await[0].0, new);
 }
@@ -268,7 +263,7 @@ async fn 别的节点也能回归获准的脚本_结果记在它名下() {
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(other).bind(CAPS).execute(w.st.pool()).await.unwrap();
     let mut cfg = config(&w, &python, Duration::from_secs(20));
     cfg.node_id = other;
-    assert!(regress(&cfg, "p", "TC-04").await.unwrap().passed);
+    assert!(regress(&cfg, "p", "TC-04", "android_app").await.unwrap().passed);
     assert_eq!(regressions(&w).await[0].1, other);
 }
 
@@ -282,11 +277,25 @@ fn enc(name: &str) -> String {
     name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// 造一个用户并把节点交给他，返回请求头里用的名字（已编码）。
-async fn owner_token(w: &World, name: &str) -> String {
-    let user = server::users::ensure_user_for_test(w.st.pool(), name).await.unwrap();
-    sqlx::query("update nodes set owner_user_id = $1 where id = $2").bind(user).bind(w.node).execute(w.st.pool()).await.unwrap();
+/// 登记一个登录着的账号，返回请求头里用的名字（已编码）。
+async fn login(w: &World, name: &str) -> String {
+    server::test_support::login_as(w.st.pool(), name).await;
     enc(name)
+}
+
+/// 请求头里的名字解码后对应的测试会话令牌。
+fn session(encoded: &str) -> String {
+    let (mut out, mut rest) = (Vec::new(), encoded.as_bytes());
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'%' {
+            out.push(u8::from_str_radix(std::str::from_utf8(&tail[..2]).unwrap(), 16).unwrap());
+            rest = &tail[2..];
+        } else {
+            out.push(b);
+            rest = tail;
+        }
+    }
+    server::test_support::session_token(&String::from_utf8(out).unwrap())
 }
 
 /// 页面发起：POST /api/scripts/{id}/regress，返回状态码和正文。
@@ -294,7 +303,7 @@ async fn page_request(w: &World, script: Uuid, token: &str, node: Uuid) -> (u16,
     let response = reqwest::Client::new()
         .post(format!("http://{}/api/scripts/{script}/regress", w.addr))
         .header("x-user-name", token)
-        .header("x-review-token", REVIEW_TOKEN)
+        .header("x-user-token", session(token))
         .header("x-requested-with", "ai-test-platform")
         .json(&json!({"node_id": node}))
         .send()
@@ -312,7 +321,7 @@ async fn request_row(w: &World, id: &str) -> (String, String, Option<String>) {
 async fn 页面发起回归_节点领取跑完回报_结论和请求状态都记下() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
 
@@ -336,7 +345,7 @@ async fn 页面发起回归_节点领取跑完回报_结论和请求状态都记
 async fn 回归失败是结论_请求算完成_环境问题没有结论_请求算失败() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "FAIL").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -349,7 +358,7 @@ async fn 回归失败是结论_请求算完成_环境问题没有结论_请求�
 
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "ENVFAIL").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -362,15 +371,15 @@ async fn 回归失败是结论_请求算完成_环境问题没有结论_请求�
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn 只能发到自己的节点_只有获准版本_不能重复排队() {
+async fn 要登录账号_只有获准版本_不能重复排队() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
-    server::users::ensure_user_for_test(w.st.pool(), "乙").await.unwrap();
+    let token = login(&w, "甲").await;
+    sqlx::query("insert into users (name) values ('乙')").execute(w.st.pool()).await.unwrap(); // 没设密码
     let stranger = enc("乙");
     let script = approved(&w, "PASS").await;
     let candidate_script = candidate(&w, "PASS2").await;
 
-    assert_eq!(page_request(&w, script, &stranger, w.node).await.0, 403, "别人的节点不能用");
+    assert_eq!(page_request(&w, script, &stranger, w.node).await.0, 401, "没设密码的名字不能占手机");
     assert_eq!(page_request(&w, script, "u_bad", w.node).await.0, 401);
     assert_eq!(page_request(&w, script, "", w.node).await.0, 401);
     assert_eq!(page_request(&w, script, &token, Uuid::new_v4()).await.0, 404, "没有这个节点");
@@ -387,7 +396,7 @@ async fn 只能发到自己的节点_只有获准版本_不能重复排队() {
 async fn 回归占着手机时不派任务_设备忙时不领回归() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     page_request(&w, script, &token, w.node).await;
@@ -417,7 +426,7 @@ async fn 排队期间脚本被下线_不回归_不占手机() {
     use server::scripts::{transition, ScriptStatus};
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -440,51 +449,52 @@ async fn 获准版本换了就不回归_不把别的版本的结果记成这次(
     let cfg = config(&w, &python, Duration::from_secs(20));
     transition(w.st.pool(), old, ScriptStatus::Retired, Some("换新版")).await.unwrap();
     let new = approved(&w, "PASS").await;
-    let error = message(regress_script(&cfg, "p", "TC-04", Some(old)).await.unwrap_err());
+    let error = message(regress_script(&cfg, "p", "TC-04", "android_app", Some(old)).await.unwrap_err());
     assert!(error.contains("已不是用例 TC-04 当前的获准版本"), "{error}");
     assert!(!python_started(&python) && regressions(&w).await.is_empty());
-    assert!(regress_script(&cfg, "p", "TC-04", Some(new)).await.unwrap().passed);
+    assert!(regress_script(&cfg, "p", "TC-04", "android_app", Some(new)).await.unwrap().passed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn 没有审核口令不能排队也不能取消() {
+async fn 带节点凭证不能替人排队_页面身份可以() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
-    let post = |path: String,口令: Option<&'static str>| {
-        let url = format!("http://{}{path}", w.addr);
+    let post = |extra: Option<(&'static str, String)>| {
+        let url = format!("http://{}/api/scripts/{script}/regress", w.addr);
         let token = token.clone();
         let node = w.node;
         async move {
-            let mut request = reqwest::Client::new().post(url).header("x-user-name", token).header("x-requested-with", "ai-test-platform").json(&json!({"node_id": node}));
-            if let Some(value) = 口令 {
-                request = request.header("x-review-token", value);
+            let mut request = reqwest::Client::new().post(url).header("x-user-name", &token).header("x-user-token", session(&token)).header("x-requested-with", "ai-test-platform").json(&json!({"node_id": node}));
+            if let Some((name, value)) = extra {
+                request = request.header(name, value);
             }
             request.send().await.unwrap().status().as_u16()
         }
     };
-    assert_eq!(post(format!("/api/scripts/{script}/regress"), None).await, 403);
-    assert_eq!(post(format!("/api/scripts/{script}/regress"), Some("口令不对口令不对口令不对")).await, 403);
+    // 节点不能替人做决定：带节点凭证的请求一律拒绝，也不产生请求
+    assert_eq!(post(Some(("authorization", format!("Bearer {TOKEN}")))).await, 403);
+    assert_eq!(post(Some(("x-node-id", w.node.to_string()))).await, 403);
     let count: i64 = sqlx::query_scalar("select count(*) from regression_requests").fetch_one(w.st.pool()).await.unwrap();
     assert_eq!(count, 0);
-    assert_eq!(post(format!("/api/scripts/{script}/regress"), Some(REVIEW_TOKEN)).await, 201);
+    assert_eq!(post(None).await, 201);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn 取消只能取消排队中的_且只能是自己的节点() {
+async fn 取消只能取消排队中的_要登录账号() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
-    server::users::ensure_user_for_test(w.st.pool(), "乙").await.unwrap();
+    let token = login(&w, "甲").await;
+    sqlx::query("insert into users (name) values ('乙')").execute(w.st.pool()).await.unwrap(); // 没设密码
     let stranger = enc("乙");
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
     let cancel = |token: String, id: String| {
         let url = format!("http://{}/api/regression-requests/{id}/cancel", w.addr);
-        async move { reqwest::Client::new().post(url).header("x-user-name", token).header("x-review-token", REVIEW_TOKEN).header("x-requested-with", "ai-test-platform").header("content-type", "application/json").send().await.unwrap().status().as_u16() }
+        async move { reqwest::Client::new().post(url).header("x-user-name", &token).header("x-user-token", session(&token)).header("x-requested-with", "ai-test-platform").header("content-type", "application/json").send().await.unwrap().status().as_u16() }
     };
-    assert_eq!(cancel(stranger, id.clone()).await, 403);
-    assert_eq!(request_row(&w, &id).await.0, "queued", "别人取消不了");
+    assert_eq!(cancel(stranger, id.clone()).await, 401);
+    assert_eq!(request_row(&w, &id).await.0, "queued", "没设密码的名字取消不了");
     assert_eq!(cancel(token.clone(), id.clone()).await, 204);
     assert_eq!(request_row(&w, &id).await.0, "cancelled");
     assert_eq!(cancel(token.clone(), id.clone()).await, 409, "已经取消，不能再取消（请求存在，只是状态不对）");
@@ -501,7 +511,7 @@ async fn 取消只能取消排队中的_且只能是自己的节点() {
 async fn 节点重启作废没回报的请求_超时也会释放设备() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;
@@ -525,7 +535,7 @@ async fn 节点重启作废没回报的请求_超时也会释放设备() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 别的节点的请求不会被本节点领走_回报也不行() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let other = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(other).bind(CAPS).execute(w.st.pool()).await.unwrap();
@@ -550,7 +560,7 @@ async fn device_status(w: &World, node: Uuid) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 超时清理在设备看起来忙时也要生效_不能被早退回滚() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
@@ -572,7 +582,7 @@ async fn 超时清理在设备看起来忙时也要生效_不能被早退回滚(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 后台定时清理不依赖节点轮询_释放设备() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
@@ -589,7 +599,7 @@ async fn 后台定时清理不依赖节点轮询_释放设备() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 领取时设备行被真正改写_回报后放回空闲_有任务时不放() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     page_request(&w, script, &token, w.node).await;
     let claimed = regress_requests::claim(w.st.pool(), w.node, "DEV0").await.unwrap().unwrap();
@@ -608,7 +618,7 @@ async fn 领取时设备行被真正改写_回报后放回空闲_有任务时不
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 回报请求结果的状态码分得清_不存在_不是你的_已不是运行中() {
     let w = world().await;
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let other = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(other).bind(CAPS).execute(w.st.pool()).await.unwrap();
@@ -625,7 +635,7 @@ async fn 回报请求结果的状态码分得清_不存在_不是你的_已不�
 async fn 回归期间持有本地设备锁_本地的录屏和收尾没结束就不碰手机() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "PASS").await;
     let (_, body) = page_request(&w, script, &token, w.node).await;
     let id = body["id"].as_str().unwrap().to_string();
@@ -648,7 +658,7 @@ async fn 回归期间持有本地设备锁_本地的录屏和收尾没结束就�
 async fn 回归的输出和请求说明里不带设备序列号() {
     let w = world().await;
     let python = fake_python(&w);
-    let token = owner_token(&w, "甲").await;
+    let token = login(&w, "甲").await;
     let script = approved(&w, "SERIAL").await;
     let cfg = config(&w, &python, Duration::from_secs(20));
     let (_, body) = page_request(&w, script, &token, w.node).await;

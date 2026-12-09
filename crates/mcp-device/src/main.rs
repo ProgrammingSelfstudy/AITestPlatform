@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
+use device::api::DeviceApi;
+use device::ios_sim::IosSim;
 use device::Android;
 use mcp_device::{DeviceServer, ServerConfig};
 use rmcp::transport::stdio;
@@ -30,7 +32,9 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!(%serial, case = %cfg.case_id, max_steps = cfg.max_steps, "设备 MCP 服务启动");
 
-    let server = DeviceServer::new(Arc::new(Android::new(serial)), cfg).context("初始化轨迹目录失败")?;
+    // HAFA_PLATFORM=ios_sim：HAFA_SERIAL 是模拟器的 udid，经 Appium 操作；其余都是 adb 上的安卓设备
+    let dev: Arc<dyn DeviceApi> = if cfg.platform == "ios_sim" { Arc::new(IosSim::new(serial)) } else { Arc::new(Android::new(serial)) };
+    let server = DeviceServer::new(dev, cfg).context("初始化轨迹目录失败")?;
     let service = server.serve(stdio()).await.context("MCP 服务启动失败")?;
     service.waiting().await.context("MCP 服务异常退出")?;
     Ok(())

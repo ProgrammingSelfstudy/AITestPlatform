@@ -150,6 +150,119 @@ impl Drop for Recorder {
     }
 }
 
+impl Recorder {
+    /// iOS 模拟器录屏：`xcrun simctl io <udid> recordVideo`，每 [`SEGMENT_SECS`] 秒一段。
+    /// 停止时发 SIGINT，让 simctl 把文件正常写完；和安卓一样，采集故障只告警，不影响执行判定。
+    pub(crate) async fn start_ios(
+        udid: &str,
+        run_dir: &Path,
+        device: DeviceGuard,
+        warn: impl Fn(String) + Send + Sync + 'static,
+        publish: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        let (stop, mut stopping) = watch::channel(false);
+        let (ready, started) = oneshot::channel();
+        let (finished, stopped) = oneshot::channel();
+        let warn: Warn = Arc::new(warn);
+        let (udid, dir, w) = (udid.to_owned(), run_dir.join("recording"), warn.clone());
+        let handle = Self {
+            stop,
+            stopped: Some(stopped),
+            worker: tokio::spawn(async move {
+                record_ios(&udid, &dir, &w, &mut stopping, ready).await;
+                drop(device);
+                let _ = finished.send(());
+                wait_for_stop(&mut stopping).await;
+                publish.await;
+            }),
+            warn,
+        };
+        let _ = started.await;
+        handle
+    }
+}
+
+/// 一段 simctl 录屏要正常结束：发 SIGINT，等它把文件写完。
+async fn interrupt_and_wait(child: &mut Child) -> Result<(), CommandFailure> {
+    if let Some(pid) = child.id() {
+        // SAFETY: 给自己拉起的子进程发信号
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+    }
+    check_status(timeout(GRACE_TIMEOUT, child.wait()).await)
+}
+
+async fn record_ios(udid: &str, dir: &Path, warn: &Warn, stop: &mut watch::Receiver<bool>, ready: oneshot::Sender<()>) {
+    let mut index = RecordingIndex::default();
+    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(dir).await {
+        warn(format!("创建录屏目录失败，已跳过录屏（{}）", io_detail(&error)));
+        let _ = ready.send(());
+        return;
+    }
+    if let Err(error) = write_index(dir, &index).await {
+        warn(format!("初始化录屏索引失败，已跳过录屏（{}）", io_detail(&error)));
+        let _ = ready.send(());
+        return;
+    }
+    let segment = Duration::from_secs(SEGMENT_SECS.parse().unwrap_or(170));
+    let mut ready = Some(ready);
+    for seq in 1..=i32::MAX {
+        if *stop.borrow() {
+            break;
+        }
+        let file = recording_name(seq);
+        let temp = dir.join(format!(".{file}.part.mp4"));
+        let started = Instant::now();
+        let start_epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let child = Command::new("xcrun")
+            .args(["simctl", "io", udid, "recordVideo", "--codec", "h264", "--force"])
+            .arg(&temp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        // simctl 要一小会儿才真正开始录
+        sleep(Duration::from_millis(500)).await;
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(());
+        }
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                warn(format!("启动模拟器录屏失败，已跳过录屏（{}）", io_detail(&error)));
+                break;
+            }
+        };
+        let stopped = tokio::select! {
+            biased;
+            _ = wait_for_stop(stop) => true,
+            _ = sleep(segment) => false,
+            _ = child.wait() => false,
+        };
+        let result = interrupt_and_wait(&mut child).await;
+        let duration = started.elapsed();
+        drop(child);
+        if let Err(reason) = result {
+            warn(format!("模拟器录屏第 {seq} 段未正常结束，已跳过该段（{}）", reason.detail()));
+            let _ = fs::remove_file(&temp).await;
+            break;
+        }
+        match save_segment(&temp, &dir.join(&file)).await {
+            Ok(()) => {
+                index.segments.push(RecordingSegment { seq, file, start_epoch_ms, duration_ms: (duration.as_millis() as i64).max(1) });
+                if let Err(error) = write_index(dir, &index).await {
+                    warn(format!("保存录屏索引失败（{}）", io_detail(&error)));
+                }
+            }
+            Err(error) => warn(format!("保存录屏第 {seq} 段失败（{}）", io_detail(&error))),
+        }
+        let _ = fs::remove_file(&temp).await;
+        if stopped {
+            break;
+        }
+    }
+}
+
 async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|stop| *stop).await;
 }

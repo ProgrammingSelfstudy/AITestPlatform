@@ -56,7 +56,7 @@ impl Fixture {
             r#"{"steps":[],"result":"passed","reason":"执行员认为通过"}"#,
         )
         .unwrap();
-        let assign = RunAssign {
+        let assign = RunAssign { target: protocol::Target::AndroidApp, web_url: None, package: None, openai_grant: None,
             run_id,
             case: CaseSpec {
                 code: "TC-节点".into(),
@@ -83,6 +83,8 @@ impl Fixture {
             extra_judges: vec![],
             lease_id: None,
             needs_cleanup: false,
+            kind: Default::default(),
+            self_login: false,
             limits: Limits {
                 max_steps: 5,
                 timeout_s: 10,
@@ -97,6 +99,7 @@ impl Fixture {
 
     fn config(&self, evidence_bin: PathBuf) -> RealConfig {
         RealConfig {
+            codex_enabled: true,
             platform_http: "http://127.0.0.1/".parse().unwrap(),
             node_token: String::new(),
             setup_mode: SetupMode::HafaScript,
@@ -491,6 +494,7 @@ async fn 有租约时用节点身份取凭证并在恢复环境后经_stdin_交�
     let (lease, node, account) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     f.assign.lease_id = Some(lease);
     f.assign.needs_cleanup = true;
+    f.assign.case.preconditions = vec!["已进入本人房间".into()];
     let body = json!({"account_id": account, "username": TEST_USER, "password": TEST_PASSWORD}).to_string();
     let http = FakeHttp::new(lease, node, StatusCode::OK, body).await;
     let calls = http.calls.clone();
@@ -507,7 +511,9 @@ test "$1" = '--case'
 test "$3" = '--account-id'
 test "$4" = '{account}'
 test "$5" = '--credentials-stdin'
-test "$#" -eq 5
+test "$6" = '--open-room'
+test "$7" = '--force-login'
+test "$#" -eq 7
 input=$(cat)
 case "$input" in *'"username":"{TEST_USER}"'*) ;; *) exit 91 ;; esac
 case "$input" in *'"password":"{TEST_PASSWORD}"'*) ;; *) exit 92 ;; esac
@@ -559,7 +565,8 @@ async fn 无租约时跳过登录且不请求凭证() {
     let msgs = f.setup_messages(Uuid::new_v4(), None, r#"set -eu
 test "$1" = '--case'
 test "$3" = '--skip-login'
-test "$#" -eq 3
+test "$4" = '--force-login'
+test "$#" -eq 4
 test -z "$(cat)"
 echo '{"type":"done","phase":"setup"}'
 "#).await;
@@ -882,6 +889,30 @@ async fn 录屏只在登录后到teardown前运行且索引日志不含凭证() 
 }
 
 #[tokio::test]
+async fn 关房失败仍判定并标记账号需要清理() {
+    let mut fixture = Fixture::new();
+    let execution = fixture.recording_executor(ModelEnd::Success).await;
+    let script = fixture.dir.join("hafa_automation");
+    let setup = fs::read_to_string(&script).unwrap();
+    let failure = format!(r#"if [ "$1" = '--teardown' ]; then
+    echo '{{"type":"error","msg":"关房失败","page":["{TEST_USER}","{TEST_PASSWORD}"]}}'
+    exit 1
+fi
+"#);
+    fs::write(script, failure + &setup).unwrap();
+
+    let node = execution.node;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let runner = Runner::new(execution, tx);
+    runner.spawn(node, fixture.assign.clone());
+    let messages = run_messages(&mut rx).await;
+    let result = fixture.judge_done(&messages);
+    assert_eq!(result.final_result, FinalResult::Passed);
+    assert!(result.cleanup_failed);
+    不含凭证(&serde_json::to_string(&messages).unwrap());
+}
+
+#[tokio::test]
 async fn 录屏启动失败只告警不改变执行和判定结果() {
     let mut fixture = Fixture::new();
     let mut execution = fixture.recording_executor(ModelEnd::Success).await;
@@ -1081,4 +1112,32 @@ async fn 通用模式前置准备唤醒解锁并启动自定义应用_锁屏时�
     let msgs: Vec<NodeMsg> = std::iter::from_fn(|| rx2.try_recv().ok()).collect();
     assert!(blocked_reason(&msgs).contains("屏幕仍然锁定"));
     assert!(!locked.calls.lock().unwrap().iter().any(|c| c.starts_with("launch:")));
+}
+
+#[tokio::test]
+async fn 走查不经过判定员() {
+    let mut f = Fixture::new();
+    f.assign.kind = protocol::RunKind::Walkthrough;
+    let msgs = f.messages("exit 99", "mcp-evidence".into()).await;
+    let judge = f.judge_done(&msgs);
+    assert_eq!((judge.judge_status, judge.final_result), (JudgeStatus::NotRun, FinalResult::Uncertain));
+    assert!(!f.dir.join("claude.sh.prompt").exists(), "没有调过判定员");
+}
+
+#[tokio::test]
+async fn 走查自己登录时_setup_不拿账号() {
+    let mut f = Fixture::new();
+    let (lease, node) = (Uuid::new_v4(), Uuid::new_v4());
+    f.assign.lease_id = Some(lease);
+    f.assign.kind = protocol::RunKind::Walkthrough;
+    f.assign.self_login = true;
+    let body = json!({"account_id": Uuid::new_v4(), "username": TEST_USER, "password": TEST_PASSWORD}).to_string();
+    let http = FakeHttp::new(lease, node, StatusCode::OK, body).await;
+    let msgs = f.setup_messages(node, Some(http), r#"set -eu
+if [ "$1" = '--teardown' ]; then echo '{"type":"done","phase":"teardown"}'; exit 0; fi
+test "$3" = '--skip-login'
+test -z "$(cat)"
+echo '{"type":"done","phase":"setup"}'
+"#).await;
+    assert!(matches!(msgs.last(), Some(NodeMsg::JudgeDone(_))), "{msgs:?}");
 }

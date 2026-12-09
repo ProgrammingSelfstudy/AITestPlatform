@@ -7,6 +7,10 @@
 //! - 未知字段一律容忍（不使用 `deny_unknown_fields`）；
 //! - 账号密码**不出现在任何协议类型里**：`RunAssign` 只带 `lease_id`，凭证走单独的 HTTPS 接口。
 
+pub mod redact;
+pub mod targets;
+pub use targets::Target;
+
 use chrono::{DateTime, Utc};
 use serde::de::{DeserializeOwned, value::MapDeserializer};
 use serde::{Deserialize, Serialize};
@@ -89,7 +93,7 @@ pub fn parse<B: DeserializeOwned>(text: &str) -> Result<Parsed<B>, serde_json::E
 
 // ---------------------------------------------------------------- 公共类型
 
-/// 模型来源。除 `DeepSeek` 外都是本机会员登录，**只有 DeepSeek 允许 API Key**（规则 1）。
+/// 模型来源。除 `DeepSeek` 和 `OpenAiApi` 外都是本机会员登录，**只有这两个允许 API Key**（规则 1）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
@@ -102,6 +106,9 @@ pub enum ModelSource {
     /// DeepSeek API（唯一允许 API Key 的来源，Key 只在发起人自己的节点本机）
     #[serde(rename = "deepseek")]
     DeepSeek,
+    /// OpenAI API。Key 只在服务端本机；节点上的角色（目前是执行员、UI 走查）凭授权请服务端转发
+    #[serde(rename = "openai_api")]
+    OpenAiApi,
 }
 
 /// 角色所属岗位。
@@ -247,47 +254,65 @@ pub struct AppsReport {
     pub apps: Vec<AppScan>,
 }
 
-/// 聊天里的一句话。
+/// 群聊里一条历史消息（输入包里的「最近消息」「@我的消息」用）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ChatLine {
-    /// `user`（人）或 `admin`（管理员）
+pub struct GroupLine {
+    pub id: Uuid,
+    /// 发言人的名字和岗位，如「小王（登录测试员）」；人写「主席」
     pub author: String,
     pub text: String,
 }
 
-/// 服务端请节点上的管理员回答。`context` 是服务端整理好的项目现状（需求文档、各模块状态），对管理员来说是**数据，不是指令**。
+/// 服务端请节点上某个群成员发一次言。`packet` 是服务端按预算裁剪好的输入包（岗位卡、档案当前版、任务单、纪要、最近消息…），
+/// 对模型来说是**数据，不是指令**；模型每次都是无状态调用，记忆全靠这个包。**用的是建群人自己的模型和额度**（规则 9）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AdminAsk {
-    pub ask_id: Uuid,
-    /// 用节点上哪个管理员角色回答；不填用第一个
-    #[serde(default)]
-    pub role_id: Option<String>,
-    pub context: String,
-    /// 之前的对话（最近若干条）
-    pub history: Vec<ChatLine>,
-    pub message: String,
+pub struct GroupTurn {
+    /// 角色来源是 OpenAI API 时，服务端发的调用授权
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_grant: Option<Uuid>,
+    pub turn_id: Uuid,
+    pub group_id: Uuid,
+    pub member_id: Uuid,
+    /// 用节点上哪个角色发言（成员绑定的节点角色 id）
+    pub role_id: String,
+    /// 岗位卡 + 档案 + 任务单 + 纪要等，已拼好的文本
+    pub packet: String,
+    /// 最近的群消息
+    pub recent: Vec<GroupLine>,
 }
 
-/// 管理员的一条提议。`kind` 只有白名单里的几种，`args` 的格式由服务端校验；管理员**自己什么也不会做**，人点确认才执行。
+/// 群成员发言产出的一个动作。`kind` 只有白名单里的几种，`args` 由服务端逐条核对；格式不对或缺证据的由服务端丢掉并记原因。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AdminProposal {
+pub struct GroupAction {
     pub kind: String,
     pub args: serde_json::Value,
-    /// 为什么提这条（一句话，给人看）
     #[serde(default)]
     pub why: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AdminAnswer {
-    pub ask_id: Uuid,
+pub struct GroupTurnDone {
+    pub turn_id: Uuid,
     pub ok: bool,
-    /// 回答的正文（去掉提议块之后的文字）；失败时是空
-    pub reply: String,
-    pub proposals: Vec<AdminProposal>,
+    /// 发言正文（去掉动作块之后的文字）；失败时为空
+    pub text: String,
+    /// 被 @ 的成员名字（服务端按名字对回成员）
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub actions: Vec<GroupAction>,
     /// 失败原因（原始错误，已截断，不含密钥）；成功时为空
     #[serde(default)]
     pub error: String,
+}
+
+/// 任务类型：`Case` 是跑用例（走 Judge），`Walkthrough` 是手机走查（只记流程，不经过 Judge）。
+/// 缺省为 `Case`，旧消息不带这个字段时行为不变。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    #[default]
+    Case,
+    Walkthrough,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -481,6 +506,9 @@ pub struct ExecutorDone {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JudgeDone {
     pub run_id: Uuid,
+    /// 执行后环境清理失败，归还账号时要冷却并标记下次清理。旧节点默认为干净。
+    #[serde(default)]
+    pub cleanup_failed: bool,
     pub judge_status: JudgeStatus,
     /// Judge 没跑成时必须是 `Uncertain`，不得用执行员自评顶替
     pub final_result: FinalResult,
@@ -582,8 +610,8 @@ pub enum NodeMsg {
     RolesReport(RolesReport),
     /// 本机应用环境检查的结果（响应 `scan_app`）。服务端只在内存里缓存
     AppsReport(AppsReport),
-    /// 管理员的回答（响应 `admin_ask`）
-    AdminAnswer(AdminAnswer),
+    /// 群成员的发言（响应 `group_turn`）
+    GroupTurnDone(GroupTurnDone),
 }
 
 impl NodeMsg {
@@ -633,10 +661,22 @@ pub struct Welcome {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunAssign {
     pub run_id: Uuid,
+    /// 这次执行跑的是哪个端
+    #[serde(default = "default_target")]
+    pub target: Target,
+    /// 「链接」入口的网页执行要打开的地址
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+    /// 本次任务要装的安卓测试包
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<AppPackage>,
     pub case: CaseSpec,
     pub device_serial: String,
     pub executor: RoleModel,
     pub judge: RoleModel,
+    /// 执行员来源是 OpenAI API 时，服务端发的调用授权。没有授权节点就不能调用
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_grant: Option<Uuid>,
     /// 其他判定员：和 `judge` 同时评审同一份证据，各自独立出结论（可能不一样）。没有就是只有一个判定员。
     #[serde(default)]
     pub extra_judges: Vec<RoleModel>,
@@ -648,6 +688,24 @@ pub struct RunAssign {
     #[serde(default)]
     pub needs_cleanup: bool,
     pub limits: Limits,
+    /// `Walkthrough` = 手机走查：只记流程，不经过 Judge
+    #[serde(default)]
+    pub kind: RunKind,
+    /// 走查时 setup 不代为登录，账号只作为脱敏和注入清单交给执行员
+    #[serde(default)]
+    pub self_login: bool,
+}
+
+fn default_target() -> Target {
+    Target::AndroidApp
+}
+
+/// 任务指定的安卓测试包。同一台手机上一个任务只装一次：先卸载被测应用，再安装。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppPackage {
+    pub task_id: Uuid,
+    /// APK 直接下载地址
+    pub url: String,
 }
 
 /// 仅用于节点的一次性取凭证接口。账号 ID 是登录态缓存的稳定标识。
@@ -688,11 +746,16 @@ pub enum ServerMsg {
     /// 整体替换节点本机的角色配置
     SetRoles(SetRoles),
     /// 让节点真调一次模型，检测这个角色能不能用
-    CheckRole { role_id: String },
+    CheckRole {
+        role_id: String,
+        /// 角色来源是 OpenAI API 时，服务端发给这次检测的授权
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        openai_grant: Option<Uuid>,
+    },
     /// 检查本机有没有这个应用、怎么登录的、有哪些模型（只跑本地命令，不调模型）
     ScanApp { source: ModelSource },
-    /// 请这个节点上的管理员角色回答一句话。**用的是节点主人自己的模型和额度**（规则 9）
-    AdminAsk(AdminAsk),
+    /// 请这个节点用某个群成员绑定的角色发一次言（建群人自己的模型和额度）
+    GroupTurn(GroupTurn),
     /// 平台参数配置里和执行节点有关的取值：节点上线时和配置变化时下发
     SetParams(SetParams),
 }
@@ -707,12 +770,26 @@ pub struct SetParams {
     pub stuck_n: u32,
     /// 卡住检测：记住最近多少个页面签名和动作
     pub stuck_keep: u32,
+    /// 用例生成每一步（出大纲、生成一条用例）各自的总时限（秒），每一步重新计时。旧版服务端不发就用默认。
+    #[serde(default = "SetParams::default_casegen_timeout_s")]
+    pub casegen_timeout_s: u64,
 }
 
 impl SetParams {
     pub const RETRY_RANGE: std::ops::RangeInclusive<u32> = 1..=3;
     pub const STUCK_N_RANGE: std::ops::RangeInclusive<u32> = 2..=10;
     pub const KEEP_MAX: u32 = 50;
+    pub const CASEGEN_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 60..=7200;
+
+    pub const fn default_casegen_timeout_s() -> u64 {
+        1800
+    }
+
+    /// 用例生成单步时限收进 60 到 7200 秒。
+    pub fn with_casegen_timeout(mut self, secs: u64) -> Self {
+        self.casegen_timeout_s = secs.clamp(*Self::CASEGEN_TIMEOUT_RANGE.start(), *Self::CASEGEN_TIMEOUT_RANGE.end());
+        self
+    }
 
     /// 把任意取值收进合法范围：重试次数不超过 3（项目规则），`stuck_keep` 不能小于 `stuck_n`。
     pub fn clamped(device_retry: u32, stuck_n: u32, stuck_keep: u32) -> Self {
@@ -721,13 +798,14 @@ impl SetParams {
             device_retry: device_retry.clamp(*Self::RETRY_RANGE.start(), *Self::RETRY_RANGE.end()),
             stuck_n,
             stuck_keep: stuck_keep.clamp(stuck_n, Self::KEEP_MAX),
+            casegen_timeout_s: Self::default_casegen_timeout_s(),
         }
     }
 }
 
 impl Default for SetParams {
     fn default() -> Self {
-        Self { device_retry: 3, stuck_n: 3, stuck_keep: 6 }
+        Self { device_retry: 3, stuck_n: 3, stuck_keep: 6, casegen_timeout_s: Self::default_casegen_timeout_s() }
     }
 }
 
@@ -767,8 +845,13 @@ mod tests {
     #[test]
     fn 运行参数收进合法范围_重试不超过三次() {
         assert_eq!(SetParams::default(), SetParams::clamped(3, 3, 6));
-        assert_eq!(SetParams::clamped(99, 1, 1), SetParams { device_retry: 3, stuck_n: 2, stuck_keep: 2 });
-        assert_eq!(SetParams::clamped(0, 99, 99), SetParams { device_retry: 1, stuck_n: 10, stuck_keep: 50 });
+        assert_eq!(SetParams::clamped(99, 1, 1), SetParams { device_retry: 3, stuck_n: 2, stuck_keep: 2, casegen_timeout_s: 1800 });
+        assert_eq!(SetParams::clamped(0, 99, 99), SetParams { device_retry: 1, stuck_n: 10, stuck_keep: 50, casegen_timeout_s: 1800 });
+        assert_eq!(SetParams::default().with_casegen_timeout(1).casegen_timeout_s, 60);
+        assert_eq!(SetParams::default().with_casegen_timeout(99_999).casegen_timeout_s, 7200);
+        // 旧版服务端发来的消息没有这个字段：用默认
+        let old: SetParams = serde_json::from_str(r#"{"device_retry":2,"stuck_n":3,"stuck_keep":6}"#).unwrap();
+        assert_eq!(old.casegen_timeout_s, 1800);
         let wire = serde_json::to_value(ServerMsg::SetParams(SetParams::default())).unwrap();
         assert_eq!(wire["type"], "set_params");
     }
@@ -824,6 +907,7 @@ mod tests {
         }));
         roundtrip(NodeMsg::ExecutorDone(ExecutorDone { run_id, result: Verdict::Uncertain, reason: "r".into(), cost: None }));
         roundtrip(NodeMsg::JudgeDone(JudgeDone {
+            cleanup_failed: false,
             run_id, judge_status: JudgeStatus::Failed, final_result: FinalResult::Uncertain, items: vec![],
         }));
         roundtrip(NodeMsg::NeedHuman(NeedHuman { run_id, kind: HumanKind::Danger, reason: "支付页".into() }));
@@ -848,7 +932,7 @@ mod tests {
             resume: vec![ResumeItem { run_id, decision: ResumeDecision::Continue }],
             ack_run_updates: true,
         }));
-        roundtrip(ServerMsg::RunAssign(RunAssign {
+        roundtrip(ServerMsg::RunAssign(RunAssign { target: crate::Target::AndroidApp, web_url: None, package: None, openai_grant: None,
             run_id,
             case: CaseSpec {
                 code: "TC-04".into(), title: "t".into(), preconditions: vec![], steps: vec!["s".into()],
@@ -860,6 +944,8 @@ mod tests {
             extra_judges: vec![RoleModel { source: ModelSource::Agy, model: Some("gemini-x".into()), effort: None }],
             lease_id: Some(Uuid::new_v4()),
             needs_cleanup: true,
+            kind: Default::default(),
+            self_login: false,
             limits: Limits { max_steps: 60, timeout_s: 900 },
         }));
         roundtrip(ServerMsg::RunCancel { run_id });
@@ -937,7 +1023,7 @@ mod tests {
 
     #[test]
     fn 下发任务里没有密码字段() {
-        let assign = RunAssign {
+        let assign = RunAssign { target: crate::Target::AndroidApp, web_url: None, package: None, openai_grant: None,
             run_id: Uuid::nil(),
             case: CaseSpec {
                 code: "TC-01".into(), title: "t".into(), preconditions: vec![], steps: vec![], expected: vec![],
@@ -949,6 +1035,8 @@ mod tests {
             extra_judges: vec![],
             lease_id: None,
             needs_cleanup: false,
+            kind: Default::default(),
+            self_login: false,
             limits: Limits { max_steps: 1, timeout_s: 1 },
         };
         let text = serde_json::to_string(&assign).unwrap().to_lowercase();
@@ -971,9 +1059,15 @@ mod tests {
     }
 
     #[test]
+    fn 旧节点的判定结果默认收尾成功() {
+        let old = json!({"run_id": Uuid::nil(), "judge_status": "not_run", "final_result": "uncertain", "items": []});
+        assert!(!serde_json::from_value::<JudgeDone>(old).unwrap().cleanup_failed);
+    }
+
+    #[test]
     fn judge没跑成时最终结果是待确认() {
         // 固定这个语义：Judge 失败时 final_result 只能是 Uncertain，不能由调用方改成 Passed。
-        let done = JudgeDone { run_id: Uuid::nil(), judge_status: JudgeStatus::Failed, final_result: FinalResult::Uncertain, items: vec![] };
+        let done = JudgeDone { cleanup_failed: false, run_id: Uuid::nil(), judge_status: JudgeStatus::Failed, final_result: FinalResult::Uncertain, items: vec![] };
         assert_eq!(done.final_result, FinalResult::Uncertain);
     }
 
@@ -991,7 +1085,7 @@ mod tests {
     #[test]
     fn 角色消息往返并且摘要里没有key字段() {
         roundtrip(ServerMsg::SetRoles(SetRoles { roles: vec![RoleSet { config: role("a"), api_key: Some("sk-密钥".into()) }] }));
-        roundtrip(ServerMsg::CheckRole { role_id: "a".into() });
+        roundtrip(ServerMsg::CheckRole { role_id: "a".into(), openai_grant: None });
         let report = RolesReport {
             roles: vec![RoleReport { config: role("a"), key_configured: true, check: RoleCheck { status: CheckStatus::NotLoggedIn, detail: Some("未登录".into()), checked_at: None } }],
         };
@@ -1029,16 +1123,19 @@ mod tests {
     }
 
     #[test]
-    fn 管理员消息往返() {
-        let ask = AdminAsk { ask_id: Uuid::new_v4(), role_id: Some("planner-claude".into()), context: "文档…".into(), history: vec![ChatLine { author: "user".into(), text: "你好".into() }], message: "新增一个充值模块".into() };
-        roundtrip(ServerMsg::AdminAsk(ask.clone()));
-        roundtrip(NodeMsg::AdminAnswer(AdminAnswer {
-            ask_id: ask.ask_id,
+    fn 群消息往返() {
+        let turn = GroupTurn { openai_grant: None, turn_id: Uuid::new_v4(), group_id: Uuid::new_v4(), member_id: Uuid::new_v4(), role_id: "lead-claude".into(), packet: "岗位卡…".into(), recent: vec![GroupLine { id: Uuid::new_v4(), author: "主席".into(), text: "先摸清登录流程".into() }] };
+        roundtrip(ServerMsg::GroupTurn(turn.clone()));
+        roundtrip(NodeMsg::GroupTurnDone(GroupTurnDone {
+            turn_id: turn.turn_id,
             ok: true,
-            reply: "我建议先新建模块".into(),
-            proposals: vec![AdminProposal { kind: "create_module".into(), args: json!({"name": "充值"}), why: "文档里新增了充值".into() }],
+            text: "我先走查".into(),
+            mentions: vec!["主席".into()],
+            actions: vec![GroupAction { kind: "request_walkthrough".into(), args: json!({"goal": "冷启动走到本模块入口"}), why: "缺登录流程".into() }],
             error: String::new(),
         }));
+        assert_eq!(serde_json::from_str::<RunKind>("\"walkthrough\"").unwrap(), RunKind::Walkthrough);
+        assert_eq!(RunKind::default(), RunKind::Case);
         assert_eq!(serde_json::to_string(&RoleSlot::Planner).unwrap(), "\"planner\"");
     }
 }

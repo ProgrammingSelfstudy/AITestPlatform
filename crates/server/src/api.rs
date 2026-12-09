@@ -48,15 +48,36 @@ pub(crate) struct ApiState {
 }
 
 pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
-    let authorize_write = axum::middleware::from_fn_with_state(app.clone(), reviews::authorize);
+    let authorize_write = axum::middleware::from_fn(reviews::authorize);
     Router::new()
         .route("/api/models", get(models))
         .route("/api/configs", get(crate::configs::api_list_types).post(crate::configs::api_create_type))
         .route("/api/configs/export", get(crate::configs::api_export))
         .route("/api/configs/import", post(crate::configs::api_import).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
         // 账号池元数据（昵称、状态、身份）；不用 /api/accounts——那条路径有测试保证一直是 404，防止误开账号凭证接口
-        .route("/api/account-pool", get(crate::account_api::api_list_accounts))
-        .route("/api/account-pool/{id}/identity", post(crate::account_api::api_set_account_identity))
+        .route("/api/account-pool", get(crate::account_api::api_list_accounts).post(crate::account_api::api_create_account))
+        .route("/api/account-pool/{id}/source", post(crate::account_api::api_set_account_source))
+        .route("/api/account-pool/{id}/password", post(crate::account_api::api_set_account_password))
+        .route("/api/account-pool/{id}/delete", post(crate::account_api::api_delete_account))
+        .route("/api/account-pool/{id}/identities", post(crate::account_api::api_set_account_identities))
+        // 模块群聊：查看公开；组建、绑角色、开停、发言只有建群人能做（群里 AI 用的是他的节点和额度）
+        .route("/api/groups", get(crate::groups::api::api_list).post(crate::groups::api::api_create).route_layer(authorize_write.clone()))
+        .route("/api/decisions", get(crate::groups::api::api_decisions))
+        .route("/api/groups/{id}", get(crate::groups::api::api_view))
+        .route("/api/groups/{id}/members/{member}/bind", post(crate::groups::api::api_bind).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/control", post(crate::groups::api::api_control).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/messages", post(crate::groups::api::api_post).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/actions/{action}/answer", post(crate::groups::api::api_answer).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/actions/{action}/confirm", post(crate::groups::api::api_confirm).route_layer(authorize_write.clone()))
+        .route("/api/groups/{id}/actions/{action}/dismiss", post(crate::groups::api::api_dismiss).route_layer(authorize_write.clone()))
+        // OpenAI 服务端角色、每月上限、按人用量；任何接口都不返回 Key
+        .route("/api/openai", get(crate::openai_routes::api_overview))
+        .route("/api/openai/cap", post(crate::openai_routes::api_set_cap).route_layer(authorize_write.clone()))
+        .route("/api/openai/summary", post(crate::openai_routes::api_set_summary).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles", post(crate::openai_routes::api_create_role).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles/{id}/update", post(crate::openai_routes::api_update_role).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles/{id}/delete", post(crate::openai_routes::api_delete_role).route_layer(authorize_write.clone()))
+        .route("/api/openai/roles/{id}/check", post(crate::openai_routes::api_check_role).route_layer(authorize_write.clone()))
         .route("/api/configs/{code}", get(crate::configs::api_type_detail))
         // 写入全用 POST：浏览器写入守卫（来源、Content-Type、X-Requested-With）只管 POST
         .route("/api/configs/{code}/update", post(crate::configs::api_update_type))
@@ -64,7 +85,11 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/configs/{code}/items", post(crate::configs::api_create_item))
         .route("/api/configs/{code}/items/{id}/update", post(crate::configs::api_update_item))
         .route("/api/configs/{code}/items/{id}/delete", post(crate::configs::api_delete_item))
+        .route("/api/projects", post(crate::projects::api_create))
         .route("/api/projects/{project}/modules", post(crate::modules::api_create_module).route_layer(authorize_write.clone()).get(crate::modules::api_list))
+        // 需求文档：每份归一个模块；单份最多 20 万字，正文 JSON 给 2MB 余量
+        .route("/api/projects/{project}/docs", get(crate::project_docs::api_list).post(crate::project_docs::api_upload).route_layer(authorize_write.clone()).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
+        .route("/api/projects/{project}/docs/{id}/summarize", post(crate::project_docs::api_resummarize).route_layer(authorize_write.clone()))
         .route(
             "/api/projects/{project}/casegen-requests",
             post(crate::modules::api_create_request)
@@ -74,12 +99,19 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         )
         .route("/api/casegen-requests/{id}", get(crate::modules::api_request_detail))
         .route("/api/node/casegen-requests/claim", put(crate::modules::api_claim))
+        .route("/api/casegen-requests/{id}/outline", put(crate::modules::api_outline).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)))
+        .route("/api/casegen-requests/{id}/cases/{no}", put(crate::modules::api_save_case).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)))
+        .route("/api/casegen-requests/{id}/resume", post(crate::modules::api_resume).route_layer(authorize_write.clone()))
         .route("/api/casegen-requests/{id}/review", put(crate::modules::api_review).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)))
         .route(
             "/api/modules/{id}/cases",
             post(crate::modules::assets::api_create_case)
                 .route_layer(authorize_write.clone())
                 .get(crate::modules::api_module_cases),
+        )
+        .route(
+            "/api/projects/{project}/settings",
+            post(crate::modules::assets::api_save_project_settings).route_layer(authorize_write.clone()).get(crate::modules::assets::api_project_settings),
         )
         .route("/api/modules/{id}/cases.csv", get(crate::modules::assets::api_cases_csv))
         .route("/api/modules/{id}/cases/import", post(crate::modules::assets::api_import_cases).route_layer(authorize_write.clone()).layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024)))
@@ -104,15 +136,8 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
-        .route("/api/admin/chat", get(crate::admin::api_chat))
-        .route("/api/admin/messages", post(crate::admin::api_send).route_layer(authorize_write.clone()))
-        .route("/api/admin/proposals/{id}/confirm", post(crate::admin::api_confirm).route_layer(authorize_write.clone()))
-        .route("/api/admin/proposals/{id}/dismiss", post(crate::admin::api_dismiss))
         .route("/api/nodes/{id}/apps", get(node_apps))
         .route("/api/nodes/{id}/apps/{source}/scan", post(scan_node_app))
-        .route("/api/nodes/{id}/release", post(release_node).route_layer(authorize_write.clone()))
-        .route("/api/nodes/{id}/force-release", post(force_release_node))
-        .route("/api/nodes/{id}/claim", post(claim_node))
         .route("/api/nodes/{id}/roles/init-template", post(init_node_roles).route_layer(authorize_write.clone()))
         .route("/api/nodes/{id}/roles/{role}/check", post(check_node_role).route_layer(authorize_write.clone()))
         .route(
@@ -150,6 +175,10 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/regression-requests/{id}/cancel", post(crate::scripts_api::cancel_request).route_layer(authorize_write.clone()))
         .route("/api/regression-requests/{id}/result", put(crate::scripts_api::finish_request))
         .route("/api/node/regression-requests/claim", put(crate::scripts_api::claim_request))
+        .route("/api/node/scripts/{id}/account-hold", put(crate::script_accounts::hold_api))
+        .route("/api/node/shared-scripts", get(crate::scripts_api::shared_scripts))
+        .route("/api/node/account-holds/{id}/credentials", get(crate::script_accounts::credentials_api))
+        .route("/api/node/account-holds/{id}/release", put(crate::script_accounts::release_api))
         .route("/api/node/regression-requests/abandon", put(crate::scripts_api::abandon_requests))
         .route("/api/scripts/{id}/heal-source", get(crate::scripts_api::heal_source))
         .route("/api/scripts/{id}/triage", put(crate::scripts_api::submit_triage))
@@ -158,6 +187,20 @@ pub(crate) fn routes(app: AppState, paths: Paths) -> Router {
         .route("/api/scripts/{id}/approve", post(crate::scripts_api::approve).route_layer(authorize_write.clone()))
         .route("/api/scripts/{id}/retire", post(crate::scripts_api::retire).route_layer(authorize_write.clone()))
         .route("/api/scripts/{id}/reject", post(crate::scripts_api::reject).route_layer(authorize_write.clone()))
+        // 录制用例和试跑
+        .route("/api/projects/{project}/recorded-cases", get(crate::trials_api::list).post(crate::trials_api::save).route_layer(authorize_write.clone()))
+        .route("/api/projects/{project}/trial-accounts", get(crate::trials_api::accounts))
+        .route("/api/recorded-cases/{id}", get(crate::trials_api::detail))
+        .route("/api/recorded-cases/{id}/start-state", post(crate::trials_api::set_start_state).route_layer(authorize_write.clone()))
+        .route("/api/recorded-cases/{id}/delete", post(crate::trials_api::delete).route_layer(authorize_write.clone()))
+        .route("/api/recorded-cases/{id}/versions", get(crate::trials_api::versions))
+        .route("/api/recorded-cases/{id}/restore", post(crate::trials_api::restore).route_layer(authorize_write.clone()))
+        .route("/api/recorded-cases/{id}/trials", post(crate::trials_api::create_trial).route_layer(authorize_write.clone()))
+        .route("/api/trial-runs/{id}/cancel", post(crate::trials_api::cancel_trial).route_layer(authorize_write.clone()))
+        .route("/api/node/trial-runs/claim", put(crate::trials_api::claim))
+        .route("/api/node/trial-runs/abandon", put(crate::trials_api::abandon))
+        .route("/api/node/trial-runs/{id}/credentials", get(crate::trials_api::credentials))
+        .route("/api/node/trial-runs/{id}/result", put(crate::trials_api::result))
         .with_state(ApiState {
             app,
             paths,
@@ -242,15 +285,80 @@ fn find_model<'a>(role: &'a RoleConfig, name: &str) -> Option<&'a protocol::Role
 }
 
 /// 目前节点真正能跑的来源组合；还没有运行器的来源不让进配置，免得页面上能选、实际跑不了。
-fn source_supported(role: &RoleConfig) -> bool {
+pub(crate) fn source_supported(role: &RoleConfig) -> bool {
+    use ModelSource::{Agy, ClaudeCli, OpenAiApi};
+    // GPT 只用 OpenAI API：本机 ChatGPT 登录（codex_exec）已停用，任何岗位都不能选
     match role.slot {
-        RoleSlot::Executor => role.source == ModelSource::CodexExec,
-        RoleSlot::Judge => matches!(role.source, ModelSource::ClaudeCli | ModelSource::Agy),
-        // 要看 UI 截图：Claude（stream-json 图片输入）和 Codex（-i）都实测能看图；agy 的图片输入还没验证，先不开放
-        RoleSlot::CaseWriter | RoleSlot::UiReview => matches!(role.source, ModelSource::ClaudeCli | ModelSource::CodexExec),
-        // 管理员只说话（纯文本），三个本机来源都行
-        RoleSlot::Planner => matches!(role.source, ModelSource::ClaudeCli | ModelSource::CodexExec | ModelSource::Agy),
+        RoleSlot::Executor => matches!(role.source, Agy | OpenAiApi),
+        // 判定员的 OpenAI 运行器还没做
+        RoleSlot::Judge => matches!(role.source, ClaudeCli | Agy),
+        // 要看 UI 截图：agy 的图片输入还没验证，先不开放
+        RoleSlot::CaseWriter | RoleSlot::UiReview => matches!(role.source, ClaudeCli | OpenAiApi),
+        RoleSlot::Planner => matches!(role.source, ClaudeCli | Agy | OpenAiApi),
     }
+}
+
+fn slot_name(slot: RoleSlot) -> &'static str {
+    match slot {
+        RoleSlot::Executor => "执行员",
+        RoleSlot::Judge => "判定员",
+        RoleSlot::CaseWriter => "测试用例",
+        RoleSlot::Planner => "管理员",
+        RoleSlot::UiReview => "UI 走查",
+    }
+}
+
+fn source_name(source: ModelSource) -> &'static str {
+    match source {
+        ModelSource::ClaudeCli => "Claude",
+        ModelSource::CodexExec => "Codex",
+        ModelSource::Agy => "Gemini（agy）",
+        ModelSource::DeepSeek => "DeepSeek",
+        ModelSource::OpenAiApi => "OpenAI API",
+    }
+}
+
+/// 保存时是整组角色一起校验：说清楚到底是哪个角色、哪条规则不满足，而不是笼统一句「配置无效」。
+/// 节点上已有的角色一旦不合规，改任何别的角色都会保存失败，用户必须能看出是谁的问题。
+fn describe_invalid(roles: &[RoleConfig]) -> Option<String> {
+    if let Some(dup) = roles.iter().enumerate().find(|(i, r)| roles[..*i].iter().any(|o| o.id == r.id)) {
+        return Some(format!("角色 id「{}」重复了", dup.1.id));
+    }
+    for r in roles {
+        let who = format!("角色「{}」（{}）", r.name.trim(), slot_name(r.slot));
+        if r.id.trim().is_empty() || r.name.trim().is_empty() {
+            return Some(format!("{who}的 id 或名称是空的"));
+        }
+        if !source_supported(r) {
+            let hint = match (r.slot, r.source) {
+                (_, ModelSource::CodexExec) => "GPT 已改为只用 OpenAI API，本机 ChatGPT 登录（Codex）已停用",
+                (RoleSlot::UiReview | RoleSlot::CaseWriter, ModelSource::Agy) => "这个岗位要看 UI 截图，Gemini（agy）的图片输入还没验证，暂时只能用 Claude 或 OpenAI API",
+                (RoleSlot::Judge, _) => "判定员只能用 Claude 或 Gemini（agy）",
+                (RoleSlot::Executor, _) => "执行员只能用 OpenAI API 或 Gemini（agy）",
+                _ => "这个岗位暂时不支持这个来源，或者这个来源的运行器还没做好",
+            };
+            return Some(format!("{who}用的来源是 {}：{hint}。请把它的来源换掉，或者删掉这个角色。", source_name(r.source)));
+        }
+        if r.models.is_empty() || r.models.iter().any(|m| m.model.trim().is_empty()) {
+            return Some(format!("{who}的模型列表里有空的模型名"));
+        }
+        if r.models.iter().any(|m| m.efforts.iter().any(|e| e.trim().is_empty())) {
+            return Some(format!("{who}的推理强度档位里有空标签"));
+        }
+        match find_model(r, &r.default.model) {
+            None => return Some(format!("{who}的默认模型「{}」不在它的模型列表里", r.default.model)),
+            Some(m) => {
+                let ok = match &r.default.effort {
+                    Some(e) => m.efforts.contains(e),
+                    None => m.efforts.is_empty(),
+                };
+                if !ok {
+                    return Some(format!("{who}的默认推理强度和默认模型「{}」的档位对不上", r.default.model));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn role_valid(role: &RoleConfig) -> bool {
@@ -316,56 +424,62 @@ async fn models(State(state): State<ApiState>) -> Result<impl IntoResponse, ApiE
 
 // ---------------------------------------------------------------- 节点的角色与模型配置（每个节点各自一份）
 
+/// 花额度、占手机、改平台数据的操作：要用设了密码的账号登录。
 pub(crate) async fn require_browser_user(state: &ApiState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
-    users::browser_user(state.app.pool(), headers)
+    let user = users::browser_user(state.app.pool(), headers)
         .await
         .map_err(|e| internal("校验用户失败", e))?
         .require()
-        .map_err(|message| (StatusCode::UNAUTHORIZED, message.into()))
-}
-
-/// 保存角色、检测和检查本机应用都需要确认发起人和节点属主。
-/// 别人的节点、没有属主的节点一律 403，不存在 404。**只读的查看不走这里**——数据是公开的，谁都能看，只是不能用别人的额度。
-async fn require_owned(state: &ApiState, headers: &axum::http::HeaderMap, id: &str) -> Result<Uuid, ApiError> {
-    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
-    let user = require_browser_user(state, headers).await?;
-    match crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))? {
-        crate::users::NodeOwner::Owned => Ok(node),
-        crate::users::NodeOwner::Missing => Err((StatusCode::NOT_FOUND, "没有这个节点".to_string())),
-        crate::users::NodeOwner::NotYours => Err((StatusCode::FORBIDDEN, "这是别人的节点：你能看，但只能修改和使用自己的节点（用的是各人自己的额度）".to_string())),
+        .map_err(|message| (StatusCode::UNAUTHORIZED, message.to_string()))?;
+    if !users::has_password(state.app.pool(), user).await.map_err(|e| internal("校验用户失败", e))? {
+        return Err((StatusCode::UNAUTHORIZED, users::NEED_PASSWORD_MESSAGE.into()));
     }
+    Ok(user)
 }
 
-/// 只读查看用：节点要存在；顺便告诉前端「这个节点是不是你的」，好决定哪些按钮可用。
-/// 没填名字时 `mine = null`。名字未登记或需要登录时 `mine = false`，并返回提示。
+/// 节点上的角色配置、检测和本机应用检查只给管理员。节点不存在 404。
+/// **只读的查看不走这里**——数据是公开的，谁都能看。
+async fn require_node_admin(state: &ApiState, headers: &axum::http::HeaderMap, id: &str) -> Result<Uuid, ApiError> {
+    crate::configs::require_admin(state, headers).await?;
+    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
+    if !state.app.node_exists(node).await.map_err(|e| internal("查询节点失败", e))? {
+        return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
+    }
+    Ok(node)
+}
+
+/// 只读查看用：节点要存在；顺便告诉前端当前账号能不能用、能不能管，好决定哪些按钮可用。
+/// 没填名字时 `mine = null`。名字未登记、需要登录或没设密码时 `mine = false`，并返回提示。
 async fn viewer(state: &ApiState, headers: &axum::http::HeaderMap, id: &str) -> Result<(Uuid, Viewer), ApiError> {
     let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
     let exists = state.app.node_exists(node).await.map_err(|e| internal("查询节点失败", e))?;
     if !exists {
         return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
     }
+    let refused = |why: String| Viewer { mine: Some(false), name_problem: Some(why), can_manage: false };
     let viewer = match users::browser_user(state.app.pool(), headers).await.map_err(|e| internal("校验用户失败", e))? {
         BrowserUser::Identified(user) => {
-            let owned = matches!(crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))?, crate::users::NodeOwner::Owned);
-            // 节点没有主人：这个名字可以认领它（页面显示「认领这个节点」）
-            let unowned: bool = !owned
-                && sqlx::query_scalar("select owner_user_id is null from nodes where id = $1").bind(node).fetch_one(state.app.pool()).await.map_err(|e| internal("查询节点属主失败", e))?;
-            let name_problem = unowned.then(|| "这个节点还没有主人：点「认领这个节点」就归你，用的是你自己的额度".to_string());
-            Viewer { mine: Some(owned), name_problem, unowned }
+            if users::has_password(state.app.pool(), user).await.map_err(|e| internal("校验用户失败", e))? {
+                let can_manage = crate::configs::require_admin(state, headers).await.is_ok();
+                Viewer { mine: Some(true), name_problem: None, can_manage }
+            } else {
+                refused(users::NEED_PASSWORD_MESSAGE.into())
+            }
         }
-        BrowserUser::Unspecified => Viewer { mine: None, name_problem: None, unowned: false },
-        BrowserUser::Unregistered(name) => Viewer { mine: Some(false), name_problem: Some(format!("「{name}」还没有登记：没有任何节点是用这个名字（NODE_USER_NAME）启动的")), unowned: false },
-        BrowserUser::LoginRequired => Viewer { mine: Some(false), name_problem: Some(users::NEED_LOGIN_MESSAGE.into()), unowned: false },
+        BrowserUser::Unspecified => Viewer { mine: None, name_problem: None, can_manage: false },
+        BrowserUser::Unregistered(name) => refused(format!("没有「{name}」这个账号")),
+        BrowserUser::LoginRequired => refused(users::NEED_LOGIN_MESSAGE.into()),
     };
     Ok((node, viewer))
 }
 
 #[derive(Serialize)]
 struct Viewer {
+    /// 能不能用这个节点发起任务
     mine: Option<bool>,
     name_problem: Option<String>,
-    /// 节点还没有主人，当前名字可以认领
-    unowned: bool,
+    /// 能不能改角色、触发检测（管理员）
+    can_manage: bool,
 }
 
 #[derive(Serialize)]
@@ -397,7 +511,7 @@ async fn set_node_roles(
     headers: axum::http::HeaderMap,
     body: Result<Json<SetRolesRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
+    let node = require_node_admin(&state, &headers, &id).await?;
     let Json(request) = body.map_err(|_| bad_request("角色配置格式无效"))?;
     let configs: Vec<RoleConfig> = request.roles.iter().map(|r| r.config.clone()).collect();
     // 岗位上限来自参数配置（role_limit），配置缺失或写坏时用代码里的默认值
@@ -418,7 +532,20 @@ async fn set_node_roles(
         {
             return Err(bad_request(format!("{name}最多 {} 个（上限在参数配置里设置），请先删掉多余的", limit(slot))));
         }
-        return Err(bad_request("角色配置无效：id 不能重复，来源要和岗位匹配且已有运行器，默认模型要在模型列表里"));
+        return Err(bad_request(describe_invalid(&configs).map_or_else(
+            || "角色配置无效：id 不能重复，来源要和岗位匹配且已有运行器，默认模型要在模型列表里".to_string(),
+            |reason| format!("角色配置无效：{reason}"),
+        )));
+    }
+    for role in configs.iter().filter(|r| r.source == protocol::ModelSource::OpenAiApi) {
+        if request.roles.iter().any(|r| r.config.id == role.id && r.api_key.is_some()) {
+            return Err(bad_request("OpenAI 的 Key 只在服务端本机文件里，角色上不能填 Key"));
+        }
+        for model in &role.models {
+            if crate::openai_proxy::priced_role(pool, &model.model).await.map_err(|e| internal("查询 OpenAI 价格失败", e))?.is_none() {
+                return Err(bad_request(format!("角色「{}」的模型「{}」还没有价格：请先到「参数配置 / openai」给这个模型建一个角色并填价格", role.name.trim(), model.model)));
+            }
+        }
     }
     push_roles(&state, node, request.roles).await
 }
@@ -432,25 +559,13 @@ async fn push_roles(state: &ApiState, node: Uuid, roles: Vec<protocol::RoleSet>)
 
 /// 用服务端 `models.json` 里的角色给节点做初始配置（不带 Key）。只在节点还没有任何角色时允许，不覆盖已有配置。
 async fn init_node_roles(State(state): State<ApiState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
+    let node = require_node_admin(&state, &headers, &id).await?;
     if state.app.roles_report(node).is_some_and(|r| !r.roles.is_empty()) {
         return Err((StatusCode::CONFLICT, "节点已经有角色配置，不能用模板覆盖".to_string()));
     }
     let (_, models) = read_models(&state.paths.models).await?;
     let roles = models.roles.into_iter().map(|config| protocol::RoleSet { config, api_key: None }).collect();
     push_roles(&state, node, roles).await
-}
-
-/// 解除节点绑定：只有这个节点的主人能解除。解除后节点没有主人，任何人可以认领。
-/// 注意：节点若仍用原来的 `NODE_USER_NAME` 启动，重新连上来会再绑回去。
-async fn release_node(State(state): State<ApiState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
-    clear_owner(&state, node).await
-}
-
-async fn clear_owner(state: &ApiState, node: Uuid) -> Result<StatusCode, ApiError> {
-    sqlx::query("update nodes set owner_user_id = null where id = $1").bind(node).execute(state.app.pool()).await.map_err(|e| internal("解除节点绑定失败", e))?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -468,52 +583,22 @@ fn password_locked() -> ApiError {
     (StatusCode::TOO_MANY_REQUESTS, "密码尝试次数过多，请等待 5 分钟后再试".into())
 }
 
-/// 认领一个没有主人的节点：要先说明你是谁（有密码的名字要登录）。
-/// 已经是你的：直接成功；属于别人：409，不能抢；认领和占用在同一条 update 里，两人同时认领只有一个成功。
-async fn claim_node(State(state): State<ApiState>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
-    let user = require_browser_user(&state, &headers).await?;
-    let done = sqlx::query("update nodes set owner_user_id = $1 where id = $2 and owner_user_id is null")
-        .bind(user)
-        .bind(node)
-        .execute(state.app.pool())
-        .await
-        .map_err(|e| internal("认领节点失败", e))?;
-    if done.rows_affected() == 1 {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    match crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))? {
-        crate::users::NodeOwner::Owned => Ok(StatusCode::NO_CONTENT),
-        crate::users::NodeOwner::Missing => Err((StatusCode::NOT_FOUND, "没有这个节点".to_string())),
-        crate::users::NodeOwner::NotYours => Err((StatusCode::CONFLICT, "这个节点已经有主人了，不能认领；让主人或管理员先解除绑定".to_string())),
-    }
-}
-
-/// 管理员强制解除：用管理员账号（名字 + 密码）验证，不要求是节点主人，节点离线也行。
-async fn force_release_node(State(state): State<ApiState>, Path(id): Path<String>, body: Result<Json<Credentials>, JsonRejection>) -> Result<StatusCode, ApiError> {
-    let Json(body) = body.map_err(|e| (e.status(), "管理员账号或密码格式无效".into()))?;
-    let name = body.name.trim();
-    let checked = state.app.0.password_auth.check(state.app.pool(), name, body.password, true)
-        .await.map_err(|_| credential_error("校验管理员失败"))?;
-    match checked {
-        PasswordCheck::Matched(_) => {}
-        PasswordCheck::Rejected => return Err((StatusCode::FORBIDDEN, "管理员账号或密码不对".into())),
-        PasswordCheck::Locked => return Err(password_locked()),
-    }
-    let node: Uuid = id.parse().map_err(|_| (StatusCode::NOT_FOUND, "没有这个节点".to_string()))?;
-    if !state.app.node_exists(node).await.map_err(|e| internal("查询节点失败", e))? {
-        return Err((StatusCode::NOT_FOUND, "没有这个节点".to_string()));
-    }
-    tracing::warn!("管理员 {name} 强制解除节点 {node} 的绑定");
-    clear_owner(&state, node).await
-}
-
 async fn check_node_role(State(state): State<ApiState>, Path((id, role)): Path<(String, String)>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
-    if !state.app.roles_report(node).is_some_and(|r| r.roles.iter().any(|x| x.config.id == role)) {
+    let node = require_node_admin(&state, &headers, &id).await?;
+    let Some(config) = state.app.roles_report(node).and_then(|r| r.roles.into_iter().find(|x| x.config.id == role)).map(|r| r.config) else {
         return Err((StatusCode::NOT_FOUND, "节点上没有这个角色".to_string()));
+    };
+    let mut openai_grant = None;
+    if config.source == protocol::ModelSource::OpenAiApi {
+        // 检测会真实调用一次，费用记在点检测的人名下
+        let user = require_browser_user(&state, &headers).await?;
+        let pool = state.app.pool();
+        let priced = crate::openai_proxy::priced_role(pool, &config.default.model).await.map_err(|e| internal("查询 OpenAI 价格失败", e))?;
+        let Some(role_id) = priced else { return Err((StatusCode::CONFLICT, format!("模型「{}」在「参数配置 / openai」里还没有价格", config.default.model))) };
+        let grant = crate::openai_proxy::NewGrant { node_id: node, user_id: user, role_id, effort: config.default.effort.clone(), task_id: None, group_id: None, cap_micro: crate::openai_proxy::CHECK_CAP_MICRO, ttl_s: 300 };
+        openai_grant = Some(crate::openai_proxy::issue(pool, &grant).await.map_err(|e| internal("发放 OpenAI 授权失败", e))?);
     }
-    if !state.app.send_to(node, protocol::ServerMsg::CheckRole { role_id: role }).await {
+    if !state.app.send_to(node, protocol::ServerMsg::CheckRole { role_id: role, openai_grant }).await {
         return Err((StatusCode::CONFLICT, "节点离线，无法检测".to_string()));
     }
     Ok(StatusCode::ACCEPTED)
@@ -521,7 +606,7 @@ async fn check_node_role(State(state): State<ApiState>, Path((id, role)): Path<(
 
 // ---------------------------------------------------------------- 登记名字和浏览器会话
 
-/// 所有登记过的名字（节点启动带 `NODE_USER_NAME` 时登记），给页面「我是谁」做提示。名字不是机密。
+/// 所有登记过的名字，给页面「我是谁」做提示。名字不是机密。
 async fn list_users(State(state): State<ApiState>) -> Result<impl IntoResponse, ApiError> {
     let names = crate::users::list_names(state.app.pool()).await.map_err(|e| internal("查询用户失败", e))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(names)))
@@ -531,13 +616,14 @@ async fn list_users(State(state): State<ApiState>) -> Result<impl IntoResponse, 
 struct NewUser {
     name: String,
     password: String,
-    /// 顺便认领的节点（没有主人的才行）；不填就只创建名字
-    #[serde(default)]
-    claim_node: Option<Uuid>,
 }
 
-/// 页面上创建名字：输入名字和密码，名字没被占就登记成功。密码只存哈希，不回显、不进日志。
-async fn create_user(State(state): State<ApiState>, body: Result<Json<NewUser>, JsonRejection>) -> Result<impl IntoResponse, ApiError> {
+/// 管理员在页面上创建账号：输入名字和密码，名字没被占就登记成功。密码只存哈希，不回显、不进日志。
+/// 第一个管理员账号在服务器上用 `server create-admin` 创建。
+async fn create_user(State(state): State<ApiState>, headers: HeaderMap, body: Result<Json<NewUser>, JsonRejection>) -> Result<impl IntoResponse, ApiError> {
+    crate::configs::require_admin(&state, &headers)
+        .await
+        .map_err(|(status, message)| if status == StatusCode::FORBIDDEN { (status, "只有管理员能创建账号：请先在右上角登录管理员账号".into()) } else { (status, message) })?;
     let Json(body) = body.map_err(|e| (e.status(), "创建名字的请求格式无效".into()))?;
     let Some(name) = crate::users::clean_name(&body.name) else {
         return Err((StatusCode::BAD_REQUEST, "名字要 1 到 40 个字，不能有换行等控制字符".to_string()));
@@ -546,10 +632,9 @@ async fn create_user(State(state): State<ApiState>, body: Result<Json<NewUser>, 
     if !(crate::users::MIN_PASSWORD_CHARS..=crate::users::MAX_PASSWORD_CHARS).contains(&chars) {
         return Err((StatusCode::BAD_REQUEST, format!("密码要 {} 到 {} 个字符", crate::users::MIN_PASSWORD_CHARS, crate::users::MAX_PASSWORD_CHARS)));
     }
-    match users::register_with_password(state.app.pool(), &name, &body.password, body.claim_node).await.map_err(|_| credential_error("创建名字失败"))? {
+    match users::register_with_password(state.app.pool(), &name, &body.password).await.map_err(|_| credential_error("创建名字失败"))? {
         crate::users::Register::Created => Ok((StatusCode::CREATED, Json(serde_json::json!({ "name": name })))),
         crate::users::Register::Taken => Err((StatusCode::CONFLICT, format!("「{name}」已经有人用了，换一个名字"))),
-        crate::users::Register::NodeUnavailable => Err((StatusCode::CONFLICT, "这个节点不存在，或已经有主人了；名字没有创建，请换一个节点或不选节点".to_string())),
     }
 }
 
@@ -614,7 +699,7 @@ async fn node_apps(State(state): State<ApiState>, Path(id): Path<String>, header
 /// 让节点检查本机有没有这个应用、怎么登录的、有哪些模型。只跑本地命令，不调模型、不花额度，所以不要审核口令，
 /// 但仍要个人令牌且节点是自己的。
 async fn scan_node_app(State(state): State<ApiState>, Path((id, source)): Path<(String, String)>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let node = require_owned(&state, &headers, &id).await?;
+    let node = require_node_admin(&state, &headers, &id).await?;
     let source = parse_source(&source).ok_or((StatusCode::NOT_FOUND, "没有这个应用".to_string()))?;
     if !state.app.send_to(node, protocol::ServerMsg::ScanApp { source }).await {
         return Err((StatusCode::CONFLICT, "节点离线，无法检查本机环境".to_string()));
@@ -632,6 +717,15 @@ struct CreateRequest {
     /// 其他判定员：和 `judge` 同时评审同一份证据，各自独立出结论（可能不一样），结果分别记录。数量受「判定员」岗位角色上限限制。
     #[serde(default)]
     more_judges: Vec<JudgeChoice>,
+    /// 在哪些端跑；空 = 默认（安卓两端）
+    #[serde(default)]
+    targets: Vec<protocol::Target>,
+    /// 本次任务用的 web 测试链接；不填用项目配置的
+    #[serde(default)]
+    web_url: Option<String>,
+    /// 本次要装的安卓测试包（APK 直链）
+    #[serde(default)]
+    package_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -661,15 +755,6 @@ fn run_error(error: RunError, action: &str) -> ApiError {
     (status, error.to_string())
 }
 
-/// 校验发起人和节点属主（规则 9：只能用自己的节点）。节点不存在时交给后面的校验。
-pub(crate) async fn owner_check(state: &ApiState, headers: &axum::http::HeaderMap, node: Uuid) -> Result<Uuid, ApiError> {
-    let user = require_browser_user(state, headers).await?;
-    match crate::users::check_node_owner(state.app.pool(), node, user).await.map_err(|e| internal("校验节点属主失败", e))? {
-        crate::users::NodeOwner::NotYours => Err((StatusCode::FORBIDDEN, "只能使用自己的节点发起任务（数据大家都能看、都能跑，但用的是各人自己的额度）".to_string())),
-        crate::users::NodeOwner::Owned | crate::users::NodeOwner::Missing => Ok(user),
-    }
-}
-
 async fn create_task(
     State(state): State<ApiState>,
     headers: axum::http::HeaderMap,
@@ -685,9 +770,10 @@ async fn create_task(
     // 否则别人能借错误提示探测别人节点的配置。没上报过（旧版节点）：沿用服务端的 models.json
     let report = state.app.roles_report(request.node_id);
     let mut owner_checked = false;
+    let mut initiator = None;
     let candidates: Vec<RoleConfig> = match report {
         Some(report) => {
-            owner_check(&state, &headers, request.node_id).await?;
+            initiator = Some(require_browser_user(&state, &headers).await?);
             owner_checked = true;
             if report.roles.is_empty() {
                 return Err(bad_request("该节点还没有配置角色，请先在「角色与模型」页配置，或用模板初始化"));
@@ -741,8 +827,13 @@ async fn create_task(
             return Err(bad_request(format!("判定员最多同时 {limit} 个（上限在参数配置里设置），现在选了 {} 个", 1 + extra_judges.len())));
         }
     }
+    let link = |value: &Option<String>, what: &str| match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if !crate::cases::web_url_ok(v) => Err(bad_request(format!("{what}要是 http:// 或 https:// 开头的网址，且不能带账号密码（值未显示）"))),
+        v => Ok(v.map(str::to_string)),
+    };
+    let options = runs::TaskOptions { targets: request.targets.clone(), web_url: link(&request.web_url, "web 测试链接")?, package_url: link(&request.package_url, "测试包链接")? };
     if !owner_checked {
-        owner_check(&state, &headers, request.node_id).await?;
+        initiator = Some(require_browser_user(&state, &headers).await?);
     }
     let task = NewTask {
         project: request.project,
@@ -759,7 +850,7 @@ async fn create_task(
             effort: None,
         },
     };
-    let mut created = runs::create_task_with_judges(state.app.pool(), &task, &extra_judges)
+    let mut created = runs::create_task_by(state.app.pool(), &task, &extra_judges, initiator, &options)
         .await
         .map_err(|e| run_error(e, "创建任务失败"))?;
     let no_account = runs::skip_account_runs(state.app.pool(), created.task_id).await.map_err(|e| run_error(e, "创建任务失败"))?;
@@ -914,6 +1005,11 @@ struct TaskDetail {
     #[serde(flatten)]
     task: TaskInfo,
     runs: Vec<RunView>,
+    /// 发任务时选的端；空 = 默认
+    targets: Vec<String>,
+    /// 本次用的 web 测试链接和测试包链接（都去掉查询串）
+    web_url: Option<String>,
+    package_url: Option<String>,
 }
 
 async fn task_detail(
@@ -935,7 +1031,13 @@ async fn task_detail(
     let runs = runs::task_runs(pool, id)
         .await
         .map_err(|e| internal("查询任务的 run 失败", e))?;
-    Ok(Json(TaskDetail { task, runs }))
+    let (targets, web_url, package_url): (Vec<String>, Option<String>, Option<String>) = sqlx::query_as("select targets, web_url, package_url from tasks where id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| internal("查询任务失败", e))?;
+    let shown = |u: Option<String>| u.as_deref().map(crate::cases::shown_url);
+    Ok(Json(TaskDetail { task, runs, targets, web_url: shown(web_url), package_url: shown(package_url) }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1006,6 +1108,14 @@ struct RunDetail {
     recordings: Vec<SignedRecording>,
     evidence_expires_at: i64,
     evidence_key_id: Uuid,
+    /// 这次运行用的是哪类测试账号（只有身份和来源，不带用户名、密码和账号编号）；没租账号的运行为 null
+    account: Option<RunAccount>,
+}
+
+#[derive(Serialize)]
+struct RunAccount {
+    identities: Vec<String>,
+    source: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1022,11 +1132,26 @@ async fn run_detail(
     let id: Uuid = id
         .parse()
         .map_err(|_| (StatusCode::NOT_FOUND, "没有这个 run".into()))?;
-    let detail = load_run(state.app.pool(), id, state.evidence_signer)
+    let mut detail = load_run(state.app.pool(), id, state.evidence_signer)
         .await
         .map_err(|e| internal("查询 run 详情失败", e))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "没有这个 run".into()))?;
+    detail.account = load_run_account(&state, id).await.map_err(|e| internal("查询运行用的账号失败", e))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(detail)))
+}
+
+/// 这次运行租的账号的身份和来源。运行详情等同于报告，不放任何能认出具体账号的内容（规则 2）。
+async fn load_run_account(state: &ApiState, run_id: Uuid) -> Result<Option<RunAccount>, sqlx::Error> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "select a.identities, a.source
+         from account_leases l join test_accounts a on a.id = l.account_id
+         where l.run_id = $1 order by l.acquired_at desc limit 1",
+    )
+    .bind(run_id)
+    .fetch_optional(state.app.pool())
+    .await?;
+    Ok(row.map(|r| RunAccount { identities: r.get("identities"), source: r.get("source") }))
 }
 
 async fn load_run(
@@ -1042,13 +1167,14 @@ async fn load_run(
     let record: Option<RunRecord> = sqlx::query_as(
         "select r.id as run_id, r.case_spec->>'code' as code, r.status, r.executor_result, r.judge_status,
                 r.final_result, r.blocked_reason, r.case_version, r.queued_at, r.started_at, r.finished_at, d.serial as device_serial,
-                r.task_id, r.case_spec, r.executor_reason, r.cost
+                r.target, r.web_url, r.task_id, r.case_spec, r.executor_reason, r.cost
          from runs r left join devices d on d.id = r.device_id where r.id = $1",
     )
     .bind(id).fetch_optional(&mut *tx).await?;
     let Some(mut record) = record else {
         return Ok(None);
     };
+    record.run.web_url = record.run.web_url.as_deref().map(crate::cases::shown_url);
     let mut run_steps: Vec<StepView> = sqlx::query_as(
         "select idx, at_ms, tool, args, result, file_ref, ts from run_steps where run_id = $1 order by idx",
     )
@@ -1158,6 +1284,7 @@ async fn load_run(
         recordings,
         evidence_expires_at,
         evidence_key_id: signer.id,
+        account: None, // 由 run_detail 处理函数再填
     }))
 }
 
@@ -1272,12 +1399,12 @@ mod evidence_tests {
                 },
                 pool,
                 accounts: None,
-                review_auth: reviews::ReviewAuth::new(None),
                 password_auth: Default::default(),
                 conns: Default::default(),
                 roles: Default::default(),
                 apps: Default::default(),
-                admin_asks: Default::default(),
+                group_turns: Default::default(),
+                openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
             })),
             Paths {
                 models: PathBuf::new(),

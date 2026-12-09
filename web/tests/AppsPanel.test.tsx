@@ -98,24 +98,34 @@ test("没装或登录方式不对：不能继续创建角色，并给出原因",
 });
 
 test("环境检查通过后，点按钮把来源和全部检查到的模型带去「新增角色」编辑区", async () => {
-  serve([codex]);
+  serve([claude]);
   const onDraft = vi.fn<(draft: AppRoleDraft) => void>();
   const user = userEvent.setup();
   mount(onDraft);
   await screen.findByText("检测到并可用");
-  await user.click(screen.getByText("Codex").closest("button")!);
+  await user.click(screen.getByText("Claude").closest("button")!);
   // 面板里不再有第 3 步的表单
   expect(await screen.findByRole("button", { name: /用这些模型新增角色/ })).toBeInTheDocument();
   expect(screen.queryByText("选模型并创建角色")).not.toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: /用这些模型新增角色/ }));
   expect(onDraft).toHaveBeenCalledTimes(1);
   expect(onDraft.mock.calls[0][0]).toEqual({
-    source: "codex_exec",
-    slot: "executor",
+    source: "claude_cli",
+    slot: "judge",
     name: "研发流程测试",
-    models: [{ model: "gpt-a", efforts: ["low", "high", "max"] }, { model: "gpt-b", efforts: ["low", "medium"] }],
-    default: { model: "gpt-a", effort: "low" },
+    models: [{ model: "opus", efforts: [] }],
+    default: { model: "opus", effort: null },
   });
+});
+
+test("本机 Codex 登录已停用：检查通过也不给新增角色按钮", async () => {
+  serve([codex]);
+  const user = userEvent.setup();
+  mount(vi.fn());
+  await screen.findByText("检测到并可用");
+  await user.click(screen.getByText("Codex").closest("button")!);
+  expect(await screen.findByText(/登录已停用/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /用这些模型新增角色/ })).not.toBeInTheDocument();
 });
 
 test("岗位按来源给默认值：Gemini、Claude 默认判定员；没有强度的模型 effort 为空", async () => {
@@ -133,19 +143,19 @@ test("岗位按来源给默认值：Gemini、Claude 默认判定员；没有强�
 });
 
 test("父页面正在保存时按钮禁用", async () => {
-  serve([codex]);
+  serve([claude]);
   const user = userEvent.setup();
   mount(() => {}, existing, true);
   await screen.findByText("检测到并可用");
-  await user.click(screen.getByText("Codex").closest("button")!);
+  await user.click(screen.getByText("Claude").closest("button")!);
   expect(await screen.findByRole("button", { name: /用这些模型新增角色/ })).toBeDisabled();
 });
 
-test("只读（不是节点主人或没填名字）：能看到上次的检查结果，但不触发检查、不能创建角色", async () => {
+test("只读（不是管理员或没登录）：能看到上次的检查结果，但不触发检查、不能创建角色", async () => {
   serve([codex]);
   const user = userEvent.setup();
-  mount(() => {}, existing, false, "这是别人的节点：你能看，但只能修改和使用自己的节点");
-  expect(await screen.findByText(/这是别人的节点/)).toBeInTheDocument();
+  mount(() => {}, existing, false, "你现在是只读：只有管理员能改");
+  expect(await screen.findByText(/你现在是只读：只有管理员能改/)).toBeInTheDocument();
   expect(await screen.findByText("检测到并可用")).toBeInTheDocument();
   await user.click(screen.getByText("Codex").closest("button")!);
   // 看得到上一次的结果，但不发检查请求，也没有「重新检查」「创建角色」
@@ -153,14 +163,14 @@ test("只读（不是节点主人或没填名字）：能看到上次的检查�
   expect(scanCalls()).toHaveLength(0);
   expect(screen.queryByRole("button", { name: /重新检查/ })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /新增角色/ })).not.toBeInTheDocument();
-  expect(screen.getByText(/只有节点主人能用这些模型创建角色/)).toBeInTheDocument();
+  expect(screen.getByText(/只有管理员能用这些模型创建角色/)).toBeInTheDocument();
 });
 
-test("只读且这个节点还没检查过：说明只有节点主人能触发检查", async () => {
+test("只读且这个节点还没检查过：说明只有管理员能触发检查", async () => {
   serve([]);
   const user = userEvent.setup();
   mount(() => {}, existing, false, "你现在是只读");
   await user.click((await screen.findByText("Codex")).closest("button")!);
-  expect(await screen.findByText(/只有节点主人能触发检查/)).toBeInTheDocument();
+  expect(await screen.findByText(/只有管理员能触发检查/)).toBeInTheDocument();
   expect(scanCalls()).toHaveLength(0);
 });

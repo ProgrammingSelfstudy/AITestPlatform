@@ -605,38 +605,6 @@
   color: var(--st-fail-fg);
 }
 
-/* 「我是谁」栏 */
-
-.mod-token-bar {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-md);
-  padding: 12px var(--space-4);
-  display: grid;
-  grid-template-columns: minmax(220px, 340px) minmax(0, 1fr);
-  gap: var(--space-4);
-  align-items: center;
-  box-shadow: var(--shadow-xs);
-}
-
-.mod-token-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.mod-token-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.mod-token-note {
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.5;
-}
-
 /* ---------------------------------------------------------------- 用例复核面板（普通布局 + 指挥台下方共用） */
 
 .mod-panel {
@@ -1777,10 +1745,6 @@
   }
 
   .mod-stepper {
-    grid-template-columns: 1fr;
-  }
-
-  .mod-token-bar {
     grid-template-columns: 1fr;
   }
 

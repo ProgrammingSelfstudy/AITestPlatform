@@ -43,7 +43,7 @@ async fn world() -> World {
     let node = Uuid::new_v4();
     sqlx::query("insert into nodes (id, caps, online) values ($1, $2::jsonb, true)").bind(node).bind(CAPS).execute(st.pool()).await.unwrap();
     sqlx::query("insert into devices (node_id, serial, platform, status) values ($1, 'DEV0', 'android', 'idle')").bind(node).execute(st.pool()).await.unwrap();
-    let case = NewCase {
+    let case = NewCase { web_entry: None, web_url: None,
         code: "TC-04".into(),
         title: "滑动并添加歌曲".into(),
         level: String::new(),
@@ -86,7 +86,7 @@ async fn finished_run(w: &World, judge: RoleModel, final_result: FinalResult, ve
     runs::mark_started(w.st.pool(), w.node, claimed.run_id).await.unwrap();
     runs::executor_done(w.st.pool(), w.node, &ExecutorDone { run_id: claimed.run_id, result: Verdict::Passed, reason: "过了".into(), cost: None }).await.unwrap();
     let items = vec![JudgeItem { idx: 1, verdict, evidence: "页面显示 Music".into(), file_refs: vec!["shots/01_after.png".into(), "step:1".into()] }];
-    runs::judge_done(w.st.pool(), w.node, &JudgeDone { run_id: claimed.run_id, judge_status: JudgeStatus::Completed, final_result, items }).await.unwrap();
+    runs::judge_done(w.st.pool(), w.node, &JudgeDone { cleanup_failed: false, run_id: claimed.run_id, judge_status: JudgeStatus::Completed, final_result, items }).await.unwrap();
     claimed.run_id
 }
 

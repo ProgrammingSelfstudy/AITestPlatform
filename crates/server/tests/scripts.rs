@@ -12,12 +12,12 @@ use server::test_support::test_state;
 use server::{AppState, Config};
 use uuid::Uuid;
 
-const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"claude_cli","vision":true},{"source":"codex_exec","vision":true}]}"#;
+const CAPS: &str = r#"{"node_version":"t","os":"macos","model_sources":[{"source":"claude_cli","vision":true},{"source":"agy","vision":true}]}"#;
 const TEST_FILE: &str = "test_tc04.py";
 const PAGE_FILE: &str = "pages/tc04_pages.py";
 
 fn nc(code: &str, step: &str) -> NewCase {
-    NewCase {
+    NewCase { web_entry: None, web_url: None,
         code: code.into(),
         title: format!("{code} 标题"),
         level: String::new(),
@@ -60,7 +60,7 @@ async fn case_id(w: &World, code: &str) -> Uuid {
 async fn finished_run(w: &World, code: &str, final_result: FinalResult, verdicts: [Verdict; 2]) -> Uuid {
     runs::create_task(
         w.st.pool(),
-        &NewTask { project: "p".into(), node_id: w.node, case_codes: vec![code.into()], executor: role(ModelSource::CodexExec), judge: role(ModelSource::ClaudeCli) },
+        &NewTask { project: "p".into(), node_id: w.node, case_codes: vec![code.into()], executor: role(ModelSource::Agy), judge: role(ModelSource::ClaudeCli) },
     )
     .await
     .unwrap();
@@ -68,7 +68,7 @@ async fn finished_run(w: &World, code: &str, final_result: FinalResult, verdicts
     runs::mark_started(w.st.pool(), w.node, claimed.run_id).await.unwrap();
     runs::executor_done(w.st.pool(), w.node, &ExecutorDone { run_id: claimed.run_id, result: Verdict::Passed, reason: "过了".into(), cost: None }).await.unwrap();
     let items = verdicts.iter().enumerate().map(|(i, v)| JudgeItem { idx: i as u32 + 1, verdict: *v, evidence: "证据".into(), file_refs: vec![] }).collect();
-    runs::judge_done(w.st.pool(), w.node, &JudgeDone { run_id: claimed.run_id, judge_status: JudgeStatus::Completed, final_result, items }).await.unwrap();
+    runs::judge_done(w.st.pool(), w.node, &JudgeDone { cleanup_failed: false, run_id: claimed.run_id, judge_status: JudgeStatus::Completed, final_result, items }).await.unwrap();
     claimed.run_id
 }
 

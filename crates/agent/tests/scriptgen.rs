@@ -83,6 +83,7 @@ impl Inputs {
             contract: &self.contract,
             redactions: &self.redactions,
             previous_attempt: None,
+            target: "android_app",
         }
     }
 }

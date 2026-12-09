@@ -39,8 +39,11 @@ pub struct Reporter {
     node_id: Uuid,
     tx: mpsc::UnboundedSender<NodeMsg>,
     start_confirmed: bool,
+    cleanup_failed: bool,
     /// 是否已经给出最终结果（判定完成或受阻）
     terminal: Arc<AtomicBool>,
+    /// 这条 run 用到的账号密码：上报给平台的所有文字（步骤、结论、判定、日志）都先换成占位符
+    secrets: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Reporter {
@@ -56,6 +59,42 @@ impl Reporter {
         let _ = self.tx.send(m);
     }
 
+    /// 登记这条 run 的秘密值（领到账号后调用）。
+    pub fn set_secrets(&self, secrets: &[(String, String)]) {
+        self.secrets.lock().expect("锁未中毒").extend(secrets.iter().cloned());
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let secrets = self.secrets.lock().expect("锁未中毒");
+        if secrets.is_empty() { text.to_owned() } else { protocol::redact::redact_text(text, &secrets) }
+    }
+
+    /// 判定员没完成评审时，把原因和它的原始输出（已脱敏）存进本次 run 的目录，事后排查用。
+    pub fn save_judge_output(&self, run_dir: &std::path::Path, seq: usize, reason: &str, raw: &str) {
+        let path = run_dir.join(if seq == 0 { "judge_output.txt".to_owned() } else { format!("judge_output_{seq}.txt") });
+        let text = format!("原因：{}\n\n原始输出：\n{}\n", self.redact(reason), self.redact(raw));
+        match std::fs::write(&path, text) {
+            Ok(()) => self.log("warn", format!("判定员原始输出已存到 {}", path.display())),
+            Err(e) => self.log("warn", format!("判定员原始输出没存下来：{e}")),
+        }
+    }
+
+    fn redact_json(&self, v: Value) -> Value {
+        if self.secrets.lock().expect("锁未中毒").is_empty() {
+            return v;
+        }
+        match v {
+            Value::String(s) => Value::String(self.redact(&s)),
+            Value::Array(a) => Value::Array(a.into_iter().map(|x| self.redact_json(x)).collect()),
+            Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (k, self.redact_json(x))).collect()),
+            other => other,
+        }
+    }
+
+    fn redact_items(&self, items: Vec<JudgeItem>) -> Vec<JudgeItem> {
+        items.into_iter().map(|mut i| { i.evidence = self.redact(&i.evidence); i }).collect()
+    }
+
     pub fn started(&self) {
         if !self.start_confirmed {
             self.send(NodeMsg::RunStarted { run_id: self.run_id });
@@ -63,27 +102,36 @@ impl Reporter {
     }
 
     pub fn step(&self, idx: u32, at_ms: i64, tool: &str, args: Value, result: Value, file_ref: Option<String>) {
+        let (args, result) = (self.redact_json(args), self.redact_json(result));
         self.send(NodeMsg::Step(Step { run_id: self.run_id, idx, at_ms, tool: tool.into(), args, result, file_ref }));
     }
 
     pub fn executor_done(&self, result: Verdict, reason: String, cost: Option<Value>) {
+        let reason = self.redact(&reason);
         self.send(NodeMsg::ExecutorDone(ExecutorDone { run_id: self.run_id, result, reason, cost }));
+    }
+
+    pub(crate) fn mark_cleanup_failed(&mut self) {
+        self.cleanup_failed = true;
     }
 
     /// 判定完成：这是最终结果之一。Judge 没跑成时 `status` 不是 `Completed`，最终结果必须是 `Uncertain`。
     pub fn judge_done(&self, status: JudgeStatus, final_result: FinalResult, items: Vec<JudgeItem>) {
         self.terminal.store(true, Ordering::SeqCst);
-        self.send(NodeMsg::JudgeDone(JudgeDone { run_id: self.run_id, judge_status: status, final_result, items }));
+        let items = self.redact_items(items);
+        self.send(NodeMsg::JudgeDone(JudgeDone { cleanup_failed: self.cleanup_failed, run_id: self.run_id, judge_status: status, final_result, items }));
     }
 
     /// 多个判定员时，每个人各自的评审结果；在 `judge_done` 之前上报，服务端按「一致才采用」汇总。
     pub fn judge_opinions(&self, opinions: Vec<protocol::JudgeOpinion>) {
+        let opinions = opinions.into_iter().map(|mut o| { o.items = self.redact_items(o.items); o }).collect();
         self.send(NodeMsg::JudgeOpinions(protocol::JudgeOpinions { run_id: self.run_id, opinions }));
     }
 
     /// 受阻：这是最终结果之一。
     pub fn blocked(&self, reason: BlockedReason, detail: String) {
         self.terminal.store(true, Ordering::SeqCst);
+        let detail = self.redact(&detail);
         self.send(NodeMsg::RunBlocked(RunBlocked { run_id: self.run_id, reason, detail }));
     }
 
@@ -94,6 +142,12 @@ impl Reporter {
     }
 
     pub fn log(&self, level: &str, msg: String) {
+        let msg = self.redact(&msg);
+        // 服务端不保存这些日志，这里同时写进节点日志（node.log），事后能查（已脱敏）
+        match level {
+            "warn" | "error" => tracing::warn!(run_id = %self.run_id, "{msg}"),
+            _ => tracing::info!(run_id = %self.run_id, "{msg}"),
+        }
         self.send(NodeMsg::Log(LogLine { level: level.into(), msg }));
     }
 
@@ -104,7 +158,7 @@ impl Reporter {
 
     #[cfg(test)]
     pub(crate) fn for_test(node_id: Uuid, run_id: Uuid, tx: mpsc::UnboundedSender<NodeMsg>) -> Self {
-        Self { run_id, node_id, tx, start_confirmed: false, terminal: Arc::new(AtomicBool::new(false)) }
+        Self { run_id, node_id, tx, start_confirmed: false, cleanup_failed: false, terminal: Arc::new(AtomicBool::new(false)), secrets: Arc::default() }
     }
 }
 
@@ -151,7 +205,7 @@ impl<E: RunExecutor> Runner<E> {
             tracing::warn!(%run_id, "这个 run 已经在执行，忽略重复下发");
             return;
         }
-        let rep = Reporter { run_id, node_id, tx: self.out.clone(), start_confirmed, terminal: Arc::new(AtomicBool::new(false)) };
+        let rep = Reporter { run_id, node_id, tx: self.out.clone(), start_confirmed, cleanup_failed: false, terminal: Arc::new(AtomicBool::new(false)), secrets: Arc::default() };
         let (exec, rep2) = (self.exec.clone(), rep.clone());
         let handle = tokio::spawn(async move {
             let inner = AbortOnDrop(tokio::spawn(async move { exec.execute(assign, rep).await }));

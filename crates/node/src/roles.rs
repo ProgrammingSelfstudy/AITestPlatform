@@ -34,6 +34,34 @@ struct State {
     checks: HashMap<String, RoleCheck>,
 }
 
+/// 检测结果落盘：节点重启后不用重新检测。和角色配置一起存，配置变了旧结果作废。
+const CHECKS_FILE: &str = "role_checks.json";
+
+fn fingerprint(role: &RoleConfig) -> String {
+    serde_json::to_string(role).expect("序列化不会失败")
+}
+
+fn load_checks(dir: &Path, roles: &[RoleConfig]) -> HashMap<String, RoleCheck> {
+    let saved: HashMap<String, (String, RoleCheck)> = std::fs::read(dir.join(CHECKS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    saved
+        .into_iter()
+        .filter(|(id, (fp, check))| check.status != CheckStatus::Checking && roles.iter().any(|r| &r.id == id && &fingerprint(r) == fp))
+        .map(|(id, (_, check))| (id, check))
+        .collect()
+}
+
+fn save_checks(dir: &Path, s: &State) {
+    let saved: HashMap<&String, (String, &RoleCheck)> = s
+        .checks
+        .iter()
+        .filter(|(_, c)| c.status != CheckStatus::Checking)
+        .filter_map(|(id, c)| s.roles.iter().find(|r| &r.id == id).map(|r| (id, (fingerprint(r), c))))
+        .collect();
+    if let Err(e) = write_private(&dir.join(CHECKS_FILE), &serde_json::to_vec(&saved).expect("序列化不会失败")) {
+        tracing::warn!("角色检测结果没能存盘：{e}");
+    }
+}
+
 fn unchecked() -> RoleCheck {
     RoleCheck { status: CheckStatus::Unchecked, detail: None, checked_at: None }
 }
@@ -56,9 +84,10 @@ fn write_private(path: &Path, content: &[u8]) -> io::Result<()> {
 
 impl RoleStore {
     pub fn open(dir: &Path, probe: ProbeFn) -> Self {
-        let roles = std::fs::read(dir.join("roles.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let roles: Vec<RoleConfig> = std::fs::read(dir.join("roles.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let keys = std::fs::read(dir.join("role_keys.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { dir: dir.to_path_buf(), state: Mutex::new(State { roles, keys, checks: HashMap::new() }), probe }
+        let checks = load_checks(dir, &roles);
+        Self { dir: dir.to_path_buf(), state: Mutex::new(State { roles, keys, checks }), probe }
     }
 
     /// 给服务端的摘要。**不含 Key**。
@@ -113,6 +142,7 @@ impl RoleStore {
         write_private(&self.dir.join("role_keys.json"), &serde_json::to_vec(&keys).expect("序列化不会失败"))?;
         write_private(&self.dir.join("roles.json"), &serde_json::to_vec_pretty(&roles).expect("序列化不会失败"))?;
         *s = State { roles, keys, checks };
+        save_checks(&self.dir, &s);
         Ok(())
     }
 
@@ -144,12 +174,28 @@ impl RoleStore {
             role_id.to_string(),
             RoleCheck { status: result.status, detail: Some(result.detail), checked_at: Some(chrono::Utc::now().to_rfc3339()) },
         );
+        save_checks(&self.dir, &s);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 检测结果重启后还在_配置改了就作废() {
+        let d = dir();
+        let store = RoleStore::open(&d, fake(CheckStatus::Ok));
+        store.set(vec![set("j", "m1", None)]).unwrap();
+        let (src, model) = store.begin_check("j").unwrap();
+        let r = store.run_probe(src, model.clone()).await;
+        store.finish_check("j", src, &model, r);
+        let reopened = RoleStore::open(&d, fake(CheckStatus::Ok));
+        assert_eq!(reopened.report().roles[0].check.status, CheckStatus::Ok, "重启后检测结果要保留");
+        reopened.set(vec![set("j", "m2", None)]).unwrap();
+        let again = RoleStore::open(&d, fake(CheckStatus::Ok));
+        assert_eq!(again.report().roles[0].check.status, CheckStatus::Unchecked, "换了模型要重新检测");
+    }
     use protocol::{RoleDefault, RoleModelOption, RoleSlot};
 
     fn cfg(id: &str, model: &str) -> RoleConfig {

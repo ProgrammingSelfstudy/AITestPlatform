@@ -37,6 +37,9 @@ class Element:
     class_name: str
     clickable: bool
     bounds: tuple[int, int, int, int]  # left, top, right, bottom
+    hint: str = ""   # 输入框的提示文字（占位文字，如「Enter your email」），Flutter 输入框常只有它
+    package: str = ""   # 所属应用的包名：区分被测 App、系统栏、输入法
+    sensitive_input: bool = False   # Android 密码框或录制时识别出的凭证输入框
 
     @property
     def center(self) -> tuple[int, int]:

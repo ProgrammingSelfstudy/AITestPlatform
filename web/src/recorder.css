@@ -1,0 +1,24 @@
+.recorder-page { max-width: 1200px; }
+.recorder-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.recorder-grid { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; gap: 16px; align-items: start; }
+.recorder-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.recorder-screen { position: relative; line-height: 0; }
+.recorder-screen img { width: 100%; cursor: crosshair; border-radius: 8px; }
+.recorder-hl { position: absolute; border: 2px solid #22c55e; background: rgba(34, 197, 94, 0.12); pointer-events: none; }
+.recorder-list { margin: 0; padding-left: 20px; }
+.recorder-list li { margin-bottom: 6px; }
+.recorder-warn { color: #b45309; font-size: 12px; }
+@media (max-width: 900px) { .recorder-grid { grid-template-columns: 1fr; } }
+.recorder-cmd { background: rgba(127, 127, 127, 0.12); padding: 8px 12px; border-radius: 6px; overflow-x: auto; }
+.recorder-devices { display: flex; flex-direction: column; gap: 8px; }
+.recorder-device { display: flex; justify-content: space-between; align-items: center; padding: 12px; border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 8px; }
+.recorder-device-name { font-weight: 600; }
+.recorder-status { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 8px 12px; margin-bottom: 12px; border-radius: 8px; background: rgba(127, 127, 127, 0.08); }
+.recorder-saved { display: flex; flex-direction: column; gap: 6px; }
+.recorder-saved-row { display: flex; justify-content: space-between; align-items: center; }
+.recorder-code { background: rgba(127, 127, 127, 0.1); padding: 12px; border-radius: 8px; overflow: auto; max-height: 420px; font-size: 12px; line-height: 1.6; white-space: pre; }
+.recorder-view h4 { margin: 12px 0 6px; }
+.trial-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.trial-row { padding: 8px 12px; border: 1px solid rgba(127, 127, 127, 0.2); border-radius: 8px; }
+.trial-detail { margin: 6px 0 0; white-space: pre-wrap; font-size: 12px; color: inherit; opacity: 0.85; }
+.trial-label { font-weight: 600; margin-bottom: 4px; }

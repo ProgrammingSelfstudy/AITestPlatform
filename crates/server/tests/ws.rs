@@ -281,3 +281,20 @@ async fn 心跳超时判离线() {
     assert_eq!(n[0]["devices"][0]["status"], "offline");
     drop(c);
 }
+
+#[tokio::test]
+async fn 节点不再分属主_带什么名字或令牌都能连() {
+    let addr = start().await;
+    let node = Uuid::new_v4();
+    for (name, token) in [(Some("甲"), None), (Some("乙"), None), (None, Some("u_过期的令牌"))] {
+        let mut c = connect(addr).await;
+        let mut env: Envelope<NodeMsg> = serde_json::from_str(&hello(TOKEN, Some(node), vec![])).unwrap();
+        if let NodeMsg::Hello(h) = &mut env.body {
+            h.user_name = name.map(str::to_string);
+            h.user_token = token.map(str::to_string);
+        }
+        send(&mut c, serde_json::to_string(&env).unwrap()).await;
+        assert!(matches!(next_msg(&mut c).await, Some(ServerMsg::Welcome(_))), "{name:?}");
+        c.close(None).await.ok();
+    }
+}

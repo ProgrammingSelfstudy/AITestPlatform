@@ -15,9 +15,23 @@ use crate::api::{ApiState, expand_data, public_text};
 use crate::{AppState, accounts, files};
 
 const MASK: &str = "（已脱敏）";
+/// 聊天类文字里，短于这个长度的值不做替换（和设备轨迹的规则一致），否则正常文字会被拆碎
+const MASK_MIN: usize = 3;
 const REDACTION_UNAVAILABLE: ApiError = (StatusCode::SERVICE_UNAVAILABLE, "无法安全脱敏审核数据");
 
 pub(crate) struct Redactor(Vec<String>);
+
+/// 下一个形状规矩的账号占位符 `{{account.字母数字下划线}}` 的起止位置。里面塞了别的东西的不算占位符。
+fn next_placeholder(text: &str) -> Option<(usize, usize)> {
+    const OPEN: &str = "{{account.";
+    text.match_indices(OPEN).find_map(|(start, _)| {
+        let body = &text[start + OPEN.len()..];
+        let len = body.find("}}")?;
+        let name = &body[..len];
+        let ok = matches!(name, "username" | "password" | "xxx");
+        ok.then_some((start, start + OPEN.len() + len + 2))
+    })
+}
 
 impl Redactor {
     fn new(mut secrets: Vec<String>) -> Self {
@@ -35,7 +49,6 @@ impl Redactor {
         )
         .fetch_all(&mut *conn).await.map_err(db_error)?;
         secrets.push(app.0.cfg.node_token.clone());
-        secrets.extend(app.0.review_auth.token_text().map(str::to_owned));
         let accounts: Vec<(Uuid, String, Vec<u8>, Vec<u8>)> =
             sqlx::query_as("select id, nickname, username_enc, password_enc from test_accounts")
                 .fetch_all(&mut *conn)
@@ -61,9 +74,26 @@ impl Redactor {
     }
 
     pub(crate) fn text(&self, text: &str) -> String {
-        let mut text = public_text(text);
+        self.replace(&public_text(text), 1)
+    }
+
+    /// 只把已知的明文换掉，`{{account.xxx}}` 占位符原样保留（占位符里的字样可能和某个账号昵称撞上，不能替换进去）。
+    pub(crate) fn mask(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((start, end)) = next_placeholder(rest) {
+            out.push_str(&self.replace(&rest[..start], MASK_MIN));
+            out.push_str(&rest[start..end]);
+            rest = &rest[end..];
+        }
+        out.push_str(&self.replace(rest, MASK_MIN));
+        out
+    }
+
+    fn replace(&self, text: &str, min_chars: usize) -> String {
+        let mut text = text.to_string();
         for secret in &self.0 {
-            if text.contains(secret) {
+            if secret.chars().count() >= min_chars && text.contains(secret) {
                 text = text.replace(secret, MASK);
             }
         }

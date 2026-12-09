@@ -39,6 +39,10 @@ class FakeDev:
     def elements(self):
         return list(self.pages[self.cur])
 
+    def tap_input(self, element):
+        x, y = element.input_point
+        self.tap(x, y)
+
     def tap(self, x, y):
         self.taps.append((x, y))
         self.cur = self.on_tap(self.cur, x, y, self)

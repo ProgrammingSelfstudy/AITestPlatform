@@ -89,6 +89,35 @@ fn check_config(serial: Option<String>) -> anyhow::Result<node::selfcheck_run::C
     })
 }
 
+/// 试跑的配置：真实执行配置，手机不固定（每次用领到的那台），带上设备白名单和各手机的底部偏移。
+fn trial_config() -> anyhow::Result<node::trial_poll::TrialConfig> {
+    let allow: Vec<String> = std::env::var("HAFA_DEVICE_ALLOW").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let token = std::env::var("NODE_TOKEN").unwrap_or_default();
+    if token.is_empty() {
+        bail!("请先设置环境变量 NODE_TOKEN（和服务端一致的节点接入令牌）");
+    }
+    let ws = std::env::var("PLATFORM_WS").unwrap_or_else(|_| "ws://127.0.0.1:8080/ws/node".into());
+    let state_dir = PathBuf::from(std::env::var("NODE_STATE_DIR").unwrap_or_else(|_| "data/node".into()));
+    let node_id = node::load_node_id(&state_dir).context("还没有 node_id：节点还没有连过服务端")?;
+    node::load_node_secret(&state_dir);
+    let real = real_config(&NodeConfig::new(ws, token, state_dir))?.context("需要 HAFA_PYTHON 等真实执行配置")?;
+    Ok(node::trial_poll::TrialConfig {
+        platform_http: real.platform_http.clone(),
+        node_token: real.node_token.clone(),
+        node_id,
+        python: real.python.clone(),
+        automation_dir: real.automation_dir.clone(),
+        audio_dir: real.audio_dir.clone(),
+        state_dir: real.state_dir.clone(),
+        package: real.package.clone(),
+        activity: real.activity.clone(),
+        bottom_shift: real.bottom_shift.clone().into_iter().collect(),
+        allow,
+        timeout: std::time::Duration::from_secs(15 * 60),
+        work_dir: std::env::temp_dir().join("hafa_trial"),
+    })
+}
+
 /// `node self-check <脚本编号> [--serial <设备序列号>]`：在本节点的真机上自检一条候选脚本。
 /// 不花模型额度，但会占用这台手机：先确认节点没有正在这台手机上跑任务。
 /// 没有账号租约，手机上要已经登录好目标账号。
@@ -151,15 +180,16 @@ async fn heal(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `node regress <用例编号> [--project <项目>] [--serial <设备序列号>]`：用该用例当前已获准的脚本版本在本节点真机上回归，
+/// `node regress <用例编号> [--project <项目>] [--target <端>] [--serial <设备序列号>]`：用该用例当前已获准的脚本版本在本节点真机上回归，
 /// 结果记到平台。失败是回归的结论，如实记录，不改脚本状态。会占用这台手机。
 async fn regress(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "用法：node regress <用例编号> [--project <项目，默认 hafa>] [--serial <设备序列号>]";
+    const USAGE: &str = "用法：node regress <用例编号> [--project <项目，默认 hafa>] [--target <端，默认 android_app；iOS 网页是 ios_web>] [--serial <设备序列号>]";
     let (case_code, mut rest) = args.split_first().context(USAGE)?;
-    let (mut project, mut serial) = ("hafa".to_string(), None);
+    let (mut project, mut serial, mut target) = ("hafa".to_string(), None, "android_app".to_string());
     while let [flag, value, tail @ ..] = rest {
         match flag.as_str() {
             "--project" => project = value.clone(),
+            "--target" => target = value.clone(),
             "--serial" => serial = Some(value.clone()),
             _ => bail!("{USAGE}"),
         }
@@ -170,7 +200,7 @@ async fn regress(args: &[String]) -> anyhow::Result<()> {
     }
     let cfg = check_config(serial)?;
     println!("开始在设备 {} 上回归 {project} 的 {case_code}，会占用这台手机，请确认节点没有在它上面跑任务", cfg.serial);
-    let outcome = node::regress_run::regress(&cfg, &project, case_code).await?;
+    let outcome = node::regress_run::regress(&cfg, &project, case_code, &target).await?;
     if outcome.passed {
         println!("回归通过（脚本版本 {}）：{}", outcome.version, outcome.detail);
     } else {
@@ -209,15 +239,7 @@ async fn main() -> anyhow::Result<()> {
     let state_dir = PathBuf::from(std::env::var("NODE_STATE_DIR").unwrap_or_else(|_| "data/node".into()));
 
     tracing::info!("执行节点启动，连接 {url}");
-    let mut cfg = NodeConfig::new(url, token, state_dir);
-    // 节点主人：只记名字（NODE_USER_NAME），靠自觉；老办法 NODE_USER_TOKEN 仍然可用
-    cfg.user_name = std::env::var("NODE_USER_NAME").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    cfg.user_token = std::env::var("NODE_USER_TOKEN").ok().filter(|v| !v.is_empty());
-    match (&cfg.user_name, &cfg.user_token) {
-        (Some(name), _) => tracing::info!("节点主人：{name}"),
-        (None, Some(_)) => tracing::info!("节点主人按个人令牌识别（老办法；建议改用 NODE_USER_NAME=你的名字）"),
-        (None, None) => tracing::warn!("没有设置 NODE_USER_NAME：节点没有属主，任何人都发不了任务到这个节点（启动时设 NODE_USER_NAME=你的名字）"),
-    }
+    let cfg = NodeConfig::new(url, token, state_dir);
     // HAFA_DEVICE_ALLOW=序列号,序列号：只让这些设备参与（账号不能同时登在两台手机上时用）
     let allow: Vec<String> = std::env::var("HAFA_DEVICE_ALLOW").unwrap_or_default().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     if !allow.is_empty() {
@@ -249,26 +271,56 @@ async fn main() -> anyhow::Result<()> {
     match real_config(&cfg)? {
         Some(rc) => {
             tracing::info!("真实执行器已启用（模式：{:?}，应用：{}/{}）", rc.setup_mode, rc.package, rc.activity);
-            // 只有一台确定的设备且配置了 Python 自动化脚本时才接页面发起的回归
-            if allow.len() == 1 && !rc.python.is_empty() {
-                // node_id 要等节点第一次连上服务端才有，所以配置拿不到时隔几秒重试，而不是放弃
+            // 配置了 Python 自动化脚本就接页面发起的试跑（录制用例）：手机由页面指定，不要求只有一台
+            if !rc.python.is_empty() {
                 tokio::spawn(async {
-                    let check = loop {
-                        match check_config(None) {
-                            Ok(check) => break check,
+                    let trial = loop {
+                        match trial_config() {
+                            Ok(trial) => break trial,
                             Err(error) => {
-                                tracing::info!("暂时不能接收页面发起的回归，稍后重试：{error:#}");
+                                tracing::info!("暂时不能接收页面发起的试跑，稍后重试：{error:#}");
                                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             }
                         }
                     };
-                    tracing::info!("接收页面发起的回归，使用设备 {}", check.serial);
-                    node::regress_poll::serve(check, std::time::Duration::from_secs(5)).await;
+                    tracing::info!("接收页面发起的试跑（录制用例）");
+                    node::trial_poll::serve(trial, std::time::Duration::from_secs(3)).await;
                 });
-            } else if rc.python.is_empty() {
-                tracing::info!("未配置 HAFA_PYTHON（通用模式），不接收页面发起的 pytest 脚本回归");
+            }
+            // 配置了 Python 自动化脚本就接页面发起的回归：每台在线设备（adb 手机、已启动的 iOS 模拟器）各开一个轮询，
+            // 服务端只把这台设备能跑的端（以及指定了这台设备的请求）派给它。设了 HAFA_DEVICE_ALLOW 时安卓手机只用名单里的
+            if !rc.python.is_empty() {
+                let allow = allow.clone();
+                tokio::spawn(async move {
+                    let mut started = std::collections::HashSet::new();
+                    loop {
+                        let mut serials: Vec<String> = match device::list_devices().await {
+                            Ok(list) => list.into_iter().filter(|d| d.state == "device").map(|d| d.serial).filter(|s| allow.is_empty() || allow.contains(s)).collect(),
+                            Err(e) => {
+                                tracing::warn!("列设备失败：{e}");
+                                vec![]
+                            }
+                        };
+                        serials.extend(device::ios_sim::list_booted().await.into_iter().map(|s| s.udid));
+                        for serial in serials {
+                            if started.contains(&serial) {
+                                continue;
+                            }
+                            match check_config(Some(serial.clone())) {
+                                Ok(check) => {
+                                    tracing::info!("接收页面发起的回归，设备 {serial}");
+                                    started.insert(serial);
+                                    tokio::spawn(node::regress_poll::serve(check, std::time::Duration::from_secs(5)));
+                                }
+                                // node_id 要等节点第一次连上服务端才有：下一轮再试
+                                Err(error) => tracing::info!("暂时不能接收页面发起的回归，稍后重试：{error:#}"),
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    }
+                });
             } else {
-                tracing::info!("HAFA_DEVICE_ALLOW 不是恰好一台设备，不接收页面发起的回归");
+                tracing::info!("未配置 HAFA_PYTHON（通用模式），不接收页面发起的 pytest 脚本回归");
             }
             tokio::select! {
                 r = run(cfg, Only { inner: AdbDevices::default(), serials: allow }, RealExecutor(rc)) => r?,
@@ -325,7 +377,7 @@ fn parse_screen(raw: &str) -> anyhow::Result<(i32, i32)> {
 /// 环境变量：
 /// - 通用模式：设 `HAFA_MCP_BIN`（可选 `HAFA_SETUP_MODE=generic`、`HAFA_APP_PACKAGE`、`HAFA_APP_ACTIVITY`、`HAFA_SCREEN`、`HAFA_APP_INFO`、`HAFA_HINTS=0`），
 ///   无需 Python 和测试音频即可跑任意 Android App；
-/// - Hafa 脚本模式：设 `HAFA_PYTHON`、`HAFA_AUTOMATION_DIR`、`HAFA_AUDIO_DIR`、`HAFA_MCP_BIN`；
+/// - Hafa 脚本模式：设 `HAFA_PYTHON`、`HAFA_AUTOMATION_DIR`、`HAFA_MCP_BIN`（`HAFA_AUDIO_DIR` 可不配：不配就跳过测试音频和音乐库）；
 /// - 公共：设 `HAFA_RUNS_DIR`、`HAFA_BOTTOM_SHIFTS`（如 `15064060=-84`）、`HAFA_EVIDENCE_BIN`（配置后启用独立判定）。
 fn real_config(node: &NodeConfig) -> anyhow::Result<Option<RealConfig>> {
     real_config_with(node, |k| std::env::var(k).ok().filter(|v| !v.is_empty()), |p| std::fs::read_to_string(p))
@@ -352,7 +404,8 @@ fn real_config_with(
         SetupMode::HafaScript => (
             need("HAFA_PYTHON")?,
             PathBuf::from(need("HAFA_AUTOMATION_DIR")?),
-            PathBuf::from(need("HAFA_AUDIO_DIR")?),
+            // 音频目录可以不配：不配就不推测试音频、不准备音乐库，登录和开播照常做
+            get("HAFA_AUDIO_DIR").map(PathBuf::from).unwrap_or_default(),
         ),
         SetupMode::Generic => (
             python.unwrap_or_default(),
@@ -381,6 +434,7 @@ fn real_config_with(
         shifts.insert(k.trim().to_string(), v.trim().parse()?);
     }
     Ok(Some(RealConfig {
+        codex_enabled: false,
         platform_http: platform_http(&node.url, get("NODE_ALLOW_INSECURE").is_some_and(|v| v == "1"))?,
         node_token: node.token.clone(),
         setup_mode: mode,

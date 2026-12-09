@@ -116,6 +116,7 @@ async fn run(args: &[String]) -> Result<GeneratedScripts, Box<dyn Error>> {
             contract: &contract,
             redactions: &[],
             previous_attempt: None,
+            target: "android_app",
         },
     )
     .await?)

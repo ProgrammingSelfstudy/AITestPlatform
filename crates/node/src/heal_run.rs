@@ -54,6 +54,8 @@ struct HealSource {
     case_changed: bool,
     version: i64,
     source_run_id: Uuid,
+    #[serde(flatten)]
+    target: crate::selfcheck_run::ScriptTarget,
     files: std::collections::BTreeMap<String, String>,
     regression: Option<Failure>,
 }
@@ -147,7 +149,7 @@ pub async fn heal_script(cfg: &HealConfig, script_id: Uuid) -> anyhow::Result<Re
     // 3. 新证据：在本节点手机上重跑一遍。
     std::fs::create_dir_all(&check.work_dir).context("无法创建自愈工作目录")?;
     let root = write_package(&check.work_dir, &script.files)?;
-    let rerun = run_pytest(check, &root).await;
+    let rerun = run_pytest(check, &root, &script.target, script_id, "heal").await;
     let elements = read_elements(&root);
     let _ = std::fs::remove_dir_all(&root);
     let (code, output) = rerun?;
@@ -175,6 +177,7 @@ pub async fn heal_script(cfg: &HealConfig, script_id: Uuid) -> anyhow::Result<Re
                 contract: &contract,
                 redactions: &redactions,
                 previous_attempt: None,
+                target: &script.target.target,
             },
             &context,
         )

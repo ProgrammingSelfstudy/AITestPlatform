@@ -96,3 +96,26 @@ pub async fn state_for_schema_with_accounts(url: &str, schema: &str, cfg: Config
     let accounts = key.map(|key| AccountPool { key, settings: PoolSettings { env: env.into(), ..PoolSettings::default() } });
     AppState::init_with_accounts(cfg, pool_for_schema(url, schema).await, accounts).await.expect("初始化服务状态失败")
 }
+
+/// 测试账号的固定会话令牌（只在测试 schema 里有对应的会话）。
+pub fn session_token(name: &str) -> String {
+    format!("test-session-{}", hex::encode(name))
+}
+
+/// 登记一个设了密码并登录着的账号（同名已存在就给它补上密码和会话）。花额度、占手机的操作只认这样的账号。
+pub async fn login_as(pool: &PgPool, name: &str) -> Uuid {
+    let user: Uuid = sqlx::query_scalar(
+        "insert into users (name, password_hash) values ($1, 'test-only') on conflict (name) do update set password_hash = 'test-only' returning id",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("登记测试账号失败");
+    sqlx::query("insert into user_sessions (token_hash, user_id, expires_at) values ($1, $2, now() + interval '1 hour') on conflict (token_hash) do nothing")
+        .bind(crate::secret_hash(&session_token(name)))
+        .bind(user)
+        .execute(pool)
+        .await
+        .expect("登记测试会话失败");
+    user
+}

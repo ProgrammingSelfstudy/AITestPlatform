@@ -8,6 +8,7 @@
 //! - content-desc 里的换行统一当作 " / " 比较。
 
 pub mod api;
+pub mod ios_sim;
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -338,6 +339,11 @@ pub fn keyguard_showing(dumpsys_window: &str) -> bool {
 /// 单引号包起来，里面的单引号写成 `'\''`：交给设备上的 shell 解析时原样保留。
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 用指定浏览器打开网址的 shell 命令。网址整个放在引号里，里面的 `&`、`;` 不会被当成命令。
+pub fn open_url_command(package: &str, url: &str) -> String {
+    format!("am start -a android.intent.action.VIEW -d {} -p {}", shell_quote(url), shell_quote(package))
 }
 
 /// 把要输入的文字转成 `input text` 能接受的写法：空格写成 `%s`。
@@ -672,5 +678,14 @@ mod tests {
         let els = a.dump().await.unwrap();
         println!("控件 {} 个，有 content-desc 的 {} 个", els.len(), els.iter().filter(|e| !e.desc.is_empty()).count());
         assert!(!els.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    #[test]
+    fn 网址整个引起来_里面的符号不会变成命令() {
+        let c = super::open_url_command("com.android.chrome", "https://t.example.com/a?x=1&y=2;reboot");
+        assert!(c.contains("-d 'https://t.example.com/a?x=1&y=2;reboot'") && c.ends_with("-p 'com.android.chrome'"), "{c}");
     }
 }

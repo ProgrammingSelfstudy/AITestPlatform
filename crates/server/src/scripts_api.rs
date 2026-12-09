@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::body::to_bytes;
-use axum::extract::{Path as RoutePath, Request, State};
+use axum::extract::{Path as RoutePath, Query, Request, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use sqlx::Row;
@@ -53,7 +53,7 @@ pub(crate) async fn put(State(state): State<ApiState>, RoutePath(id): RoutePath<
     // 先认证、先查归属，再读请求体：不让没有资格的调用方白白占用解析资源。
     let node_id = crate::node_identity(&state.app, request.headers()).await.map_err(|status| (status, String::new()))?;
     let run_id: Uuid = id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, "没有这次执行"))?;
-    let owner: Option<(Uuid, Uuid)> = sqlx::query_as("select node_id, case_id from runs where id = $1").bind(run_id).fetch_optional(state.app.pool()).await.map_err(|e| internal(&e))?;
+    let owner: Option<(Uuid, Uuid)> = sqlx::query_as("select node_id, case_id from runs where id = $1 and case_id is not null").bind(run_id).fetch_optional(state.app.pool()).await.map_err(|e| internal(&e))?;
     let (owner, case_id) = owner.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这次执行"))?;
     if owner != node_id {
         return Err(fail(StatusCode::FORBIDDEN, "只能为自己节点上的执行归档脚本"));
@@ -105,8 +105,8 @@ pub(crate) async fn source(State(state): State<ApiState>, RoutePath(id): RoutePa
     let run_id: Uuid = id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, "没有这次执行"))?;
     let pool = state.app.pool();
     let row = sqlx::query(
-        "select r.node_id, r.case_id, r.case_version, r.status, r.final_result, r.judge_status, r.case_spec, t.judge
-         from runs r join tasks t on t.id = r.task_id where r.id = $1",
+        "select r.node_id, r.case_id, r.case_version, r.status, r.final_result, r.judge_status, r.case_spec, r.target, r.web_url, t.judge
+         from runs r join tasks t on t.id = r.task_id where r.id = $1 and r.case_id is not null",
     )
     .bind(run_id)
     .fetch_optional(pool)
@@ -145,6 +145,8 @@ pub(crate) async fn source(State(state): State<ApiState>, RoutePath(id): RoutePa
         "case_spec": row.try_get::<serde_json::Value, _>("case_spec").map_err(|e| internal(&e))?,
         "judge_items": judge_items,
         "judge": row.try_get::<serde_json::Value, _>("judge").map_err(|e| internal(&e))?,
+        "target": row.try_get::<String, _>("target").map_err(|e| internal(&e))?,
+        "web_url": get("web_url")?,
     })))
 }
 
@@ -167,7 +169,7 @@ async fn own_script(state: &ApiState, headers: &axum::http::HeaderMap, id: &str)
 /// `GET /api/scripts/{id}/files`：节点取脚本源码和用例编号，用来在本机自检。只能取自己节点来源的脚本。
 pub(crate) async fn files(State(state): State<ApiState>, RoutePath(id): RoutePath<String>, request: Request) -> Result<Json<serde_json::Value>, Failure> {
     let (script_id, _) = own_script(&state, request.headers(), &id).await?;
-    let row = sqlx::query("select s.status, s.status_note, s.version, s.files, c.code from scripts s join test_cases c on c.id = s.case_id where s.id = $1")
+    let row = sqlx::query("select s.status, s.status_note, s.version, s.files, s.target, r.web_url, c.code from scripts s join test_cases c on c.id = s.case_id join runs r on r.id = s.source_run_id where s.id = $1")
         .bind(script_id)
         .fetch_one(state.app.pool())
         .await
@@ -178,6 +180,8 @@ pub(crate) async fn files(State(state): State<ApiState>, RoutePath(id): RoutePat
         "status": row.try_get::<String, _>("status").map_err(|e| internal(&e))?,
         "status_note": row.try_get::<Option<String>, _>("status_note").map_err(|e| internal(&e))?,
         "case_code": row.try_get::<String, _>("code").map_err(|e| internal(&e))?,
+        "target": row.try_get::<String, _>("target").map_err(|e| internal(&e))?,
+        "web_url": row.try_get::<Option<String>, _>("web_url").map_err(|e| internal(&e))?,
         "files": row.try_get::<serde_json::Value, _>("files").map_err(|e| internal(&e))?,
     })))
 }
@@ -282,6 +286,13 @@ pub(crate) async fn list(State(state): State<ApiState>, RoutePath(id): RoutePath
 pub(crate) struct ProjectScript {
     case_code: String,
     case_title: String,
+    /// 用例所属的模块（脚本库按项目、模块分组）；不属于任何模块时是 null
+    module_id: Option<Uuid>,
+    module_name: Option<String>,
+    /// 这版脚本来自哪一端的执行
+    target: String,
+    /// 公共流程（login / logout）：这个脚本被其他用例的前置准备调用
+    shared_flow: Option<String>,
     #[serde(flatten)]
     script: ScriptRecord,
     /// 最近一次回归，没跑过就是 null
@@ -295,20 +306,69 @@ pub(crate) struct ProjectScript {
 /// `GET /api/projects/{project}/scripts`：项目里所有用例的全部脚本版本，只有元数据，不含源码。
 pub(crate) async fn list_project(State(state): State<ApiState>, RoutePath(project): RoutePath<String>) -> Result<Json<Vec<ProjectScript>>, Failure> {
     let rows = scripts::list_by_project(state.app.pool(), &project).await.map_err(|e| internal(&e))?;
-    let ids: Vec<Uuid> = rows.iter().map(|(_, _, script)| script.id).collect();
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.script.id).collect();
     let mut latest = scripts::latest_regressions(state.app.pool(), &ids).await.map_err(|e| internal(&e))?;
     let mut requests = regress_requests::latest(state.app.pool(), &ids).await.map_err(|e| internal(&e))?;
     let mut triages = triage::latest(state.app.pool(), &ids).await.map_err(|e| internal(&e))?;
-    Ok(Json(rows.into_iter().map(|(case_code, case_title, script)| ProjectScript { last_regression: latest.remove(&script.id), last_request: requests.remove(&script.id), last_triage: triages.remove(&script.id), case_code, case_title, script }).collect()))
+    Ok(Json(rows.into_iter().map(|row| ProjectScript {
+        last_regression: latest.remove(&row.script.id),
+        last_request: requests.remove(&row.script.id),
+        last_triage: triages.remove(&row.script.id),
+        case_code: row.case_code,
+        case_title: row.case_title,
+        module_id: row.module_id,
+        module_name: row.module_name,
+        target: row.target,
+        shared_flow: row.shared_flow,
+        script: row.script,
+    }).collect()))
 }
 
 /// `GET /api/projects/{project}/cases/{code}/approved-script`：节点取某用例当前已获准的脚本版本和源码，去本机回归。
 /// 没有获准版本返回 404：没有人批准过的脚本不能被拿去回归。
-pub(crate) async fn approved(State(state): State<ApiState>, RoutePath((project, code)): RoutePath<(String, String)>, request: Request) -> Result<Json<serde_json::Value>, Failure> {
+/// 查询参数 `target` 选端（android_app / ios_web …），不给就是安卓 App。
+pub(crate) async fn approved(State(state): State<ApiState>, RoutePath((project, code)): RoutePath<(String, String)>, Query(q): Query<TargetQuery>, request: Request) -> Result<Json<serde_json::Value>, Failure> {
     crate::node_identity(&state.app, request.headers()).await.map_err(|status| (status, String::new()))?;
-    let found = scripts::approved_for_case(state.app.pool(), &project, &code).await.map_err(|e| internal(&e))?;
-    let (id, version, files) = found.ok_or_else(|| fail(StatusCode::NOT_FOUND, "这个用例没有已获准的脚本"))?;
-    Ok(Json(serde_json::json!({"id": id, "version": version, "case_code": code, "files": files})))
+    let target = q.target.unwrap_or_else(|| protocol::Target::AndroidApp.code().to_string());
+    if !protocol::Target::ALL.iter().any(|t| t.code() == target) {
+        return Err(fail(StatusCode::BAD_REQUEST, "target 只能是 android_app / ios_app / android_web / ios_web"));
+    }
+    let found = scripts::approved_for_case(state.app.pool(), &project, &code, &target).await.map_err(|e| internal(&e))?;
+    let found = found.ok_or_else(|| fail(StatusCode::NOT_FOUND, "这个用例在这一端没有已获准的脚本"))?;
+    Ok(Json(serde_json::json!({"id": found.id, "version": found.version, "case_code": code, "target": target, "web_url": found.web_url, "files": found.files})))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SharedQuery {
+    /// 给哪个脚本跑（自检、回归、修复）
+    script_id: Option<Uuid>,
+    /// 给哪次 AI 执行跑
+    run_id: Option<Uuid>,
+}
+
+/// `GET /api/node/shared-scripts?script_id=|run_id=`：节点在前置准备里要调的公共流程脚本（登录、退出登录），
+/// 按脚本或执行所属的项目和端取已获准版本。还没有获准版本的不返回，节点就用自动化层手写的流程兜底。
+pub(crate) async fn shared_scripts(State(state): State<ApiState>, Query(q): Query<SharedQuery>, request: Request) -> Result<Json<serde_json::Value>, Failure> {
+    crate::node_identity(&state.app, request.headers()).await.map_err(|status| (status, String::new()))?;
+    let pool = state.app.pool();
+    let found: Option<(Uuid, String)> = match (q.script_id, q.run_id) {
+        (Some(id), None) => sqlx::query_as("select c.project_id, s.target from scripts s join test_cases c on c.id = s.case_id where s.id = $1").bind(id).fetch_optional(pool).await,
+        (None, Some(id)) => sqlx::query_as("select t.project_id, r.target from runs r join tasks t on t.id = r.task_id where r.id = $1").bind(id).fetch_optional(pool).await,
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "script_id 和 run_id 给且只给一个")),
+    }
+    .map_err(|e| internal(&e))?;
+    let (project_id, target) = found.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这个脚本或执行"))?;
+    let flows = scripts::shared_flows(pool, project_id, &target).await.map_err(|e| internal(&e))?;
+    let mut out = serde_json::Map::new();
+    for (flow, code, approved) in flows {
+        out.insert(flow, serde_json::json!({"id": approved.id, "version": approved.version, "case_code": code, "files": approved.files}));
+    }
+    Ok(Json(serde_json::Value::Object(out)))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TargetQuery {
+    target: Option<String>,
 }
 
 /// 节点回报的一次回归结果。
@@ -348,7 +408,7 @@ pub(crate) async fn regression(State(state): State<ApiState>, RoutePath(id): Rou
 /// 只有已获准的版本才有可分诊的失败；没有失败（最近一次回归通过或没回归过）时 `regression` 为 null。
 pub(crate) async fn heal_source(State(state): State<ApiState>, RoutePath(id): RoutePath<String>, request: Request) -> Result<Json<serde_json::Value>, Failure> {
     let (script_id, _) = own_script(&state, request.headers(), &id).await?;
-    let row = sqlx::query("select s.status, s.version, s.files, s.source_run_id, c.code from scripts s join test_cases c on c.id = s.case_id where s.id = $1")
+    let row = sqlx::query("select s.status, s.version, s.files, s.source_run_id, s.target, r.web_url, c.code from scripts s join test_cases c on c.id = s.case_id join runs r on r.id = s.source_run_id where s.id = $1")
         .bind(script_id)
         .fetch_one(state.app.pool())
         .await
@@ -368,6 +428,8 @@ pub(crate) async fn heal_source(State(state): State<ApiState>, RoutePath(id): Ro
         "version": row.try_get::<i32, _>("version").map_err(|e| internal(&e))?,
         "case_code": row.try_get::<String, _>("code").map_err(|e| internal(&e))?,
         "source_run_id": row.try_get::<Uuid, _>("source_run_id").map_err(|e| internal(&e))?,
+        "target": row.try_get::<String, _>("target").map_err(|e| internal(&e))?,
+        "web_url": row.try_get::<Option<String>, _>("web_url").map_err(|e| internal(&e))?,
         "files": row.try_get::<serde_json::Value, _>("files").map_err(|e| internal(&e))?,
         "case_changed": case_changed,
         "regression": regression,
@@ -427,16 +489,18 @@ pub(crate) async fn submit_triage(State(state): State<ApiState>, RoutePath(id): 
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegressRequest {
     node_id: Uuid,
+    /// 指定设备；不给就由任意一台能跑这一端的空闲设备领
+    #[serde(default)]
+    serial: Option<String>,
 }
 
-/// 回归只能用发起人自己的节点和手机（规则 9），所以需要确认发起人和节点属主。
-async fn require_owner(state: &ApiState, headers: &axum::http::HeaderMap, node_id: Uuid) -> Result<(), Failure> {
-    let user = require_browser_user(state, headers).await?;
-    match crate::users::check_node_owner(state.app.pool(), node_id, user).await.map_err(|e| internal(&e))? {
-        crate::users::NodeOwner::Owned => Ok(()),
-        crate::users::NodeOwner::Missing => Err(fail(StatusCode::NOT_FOUND, "没有这个节点")),
-        crate::users::NodeOwner::NotYours => Err(fail(StatusCode::FORBIDDEN, "只能使用自己的节点发起回归")),
+/// 要登录；节点要存在。
+async fn require_node_user(state: &ApiState, headers: &axum::http::HeaderMap, node_id: Uuid) -> Result<(), Failure> {
+    require_browser_user(state, headers).await?;
+    if !state.app.node_exists(node_id).await.map_err(|e| internal(&e))? {
+        return Err(fail(StatusCode::NOT_FOUND, "没有这个节点"));
     }
+    Ok(())
 }
 
 fn request_failure(error: RequestError) -> Failure {
@@ -444,16 +508,17 @@ fn request_failure(error: RequestError) -> Failure {
         RequestError::ScriptNotFound | RequestError::NotFound => (StatusCode::NOT_FOUND, error.to_string()),
         RequestError::NotApproved(_) | RequestError::Duplicate | RequestError::Conflict(_) => (StatusCode::CONFLICT, error.to_string()),
         RequestError::NotYours => (StatusCode::FORBIDDEN, error.to_string()),
+        RequestError::BadDevice(_) => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
         RequestError::Db(e) => internal(&e),
     }
 }
 
-/// `POST /api/scripts/{id}/regress`：在自己的节点上排一次回归。只有已获准的版本能回归；不花模型额度，但会占用节点的手机。
+/// `POST /api/scripts/{id}/regress`：在节点上排一次回归。只有已获准的版本能回归；不花模型额度，但会占用节点的手机。
 /// 请求只是排队，由节点自己领取、在自己的手机上跑，结果通过 `regressions` 接口记录。
 pub(crate) async fn request_regression(State(state): State<ApiState>, RoutePath(id): RoutePath<String>, headers: axum::http::HeaderMap, Json(body): Json<RegressRequest>) -> Result<(StatusCode, Json<serde_json::Value>), Failure> {
-    require_owner(&state, &headers, body.node_id).await?;
+    require_node_user(&state, &headers, body.node_id).await?;
     let script_id: Uuid = id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, "没有这个脚本"))?;
-    let request_id = regress_requests::create(state.app.pool(), script_id, body.node_id).await.map_err(request_failure)?;
+    let request_id = regress_requests::create(state.app.pool(), script_id, body.node_id, body.serial.as_deref()).await.map_err(request_failure)?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"id": request_id}))))
 }
 
@@ -461,7 +526,7 @@ pub(crate) async fn request_regression(State(state): State<ApiState>, RoutePath(
 pub(crate) async fn cancel_request(State(state): State<ApiState>, RoutePath(id): RoutePath<String>, headers: axum::http::HeaderMap) -> Result<StatusCode, Failure> {
     let id: Uuid = id.parse().map_err(|_| fail(StatusCode::NOT_FOUND, "没有这个回归请求"))?;
     let node = regress_requests::node_of(state.app.pool(), id).await.map_err(|e| internal(&e))?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这个回归请求"))?;
-    require_owner(&state, &headers, node).await?;
+    require_node_user(&state, &headers, node).await?;
     regress_requests::cancel(state.app.pool(), id).await.map_err(request_failure)?;
     Ok(StatusCode::NO_CONTENT)
 }

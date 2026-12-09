@@ -6,7 +6,7 @@ import ReviewTokenDialog from "./ReviewTokenDialog";
 type Job = (token: string) => Promise<void>;
 
 /**
- * 需要「我是谁」+ 审核口令的写操作：没填名字先提示；没有口令就弹口令框，输对后记住；
+ * 需要登录 + 审核口令的写操作：没登录先提示；没有口令就弹口令框，输对后记住；
  * 服务端的原因（口令不对、没登录、超限等）原样放进 `error`。返回的 `dialog` 要渲染在页面里。
  */
 export function useGuardedWrite(userName: string) {
@@ -19,7 +19,7 @@ export function useGuardedWrite(userName: string) {
     async (job: Job, enteredToken?: string) => {
       if (lock.current) return;
       if (!userName.trim()) {
-        setError("请先填「我是谁」");
+        setError("请先在右上角登录");
         return;
       }
       const token = enteredToken ?? readReviewToken();

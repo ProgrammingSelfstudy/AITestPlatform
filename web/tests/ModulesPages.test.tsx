@@ -1,3 +1,4 @@
+import { rememberUserName } from "../src/identity";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -17,7 +18,7 @@ function mod(overrides: Partial<ModuleView> = {}): ModuleView {
 }
 
 function kase(code: string, status: ReviewStatus, note = "", extra: Partial<ModuleCase> = {}): ModuleCase {
-  return { code, title: `标题-${code}`, run_env: "app", level: "", preconditions: [], origin: "generated", review_status: status, review_note: note, steps: ["点击入口"], expected: ["出现页面"], latest_run: null, ...extra };
+  return { code, title: `标题-${code}`, targets: ["android_app"], level: "", preconditions: [], origin: "generated", review_status: status, review_note: note, steps: ["点击入口"], expected: ["出现页面"], latest_run: null, ...extra };
 }
 
 function serve(module: ModuleView, cases: ModuleCase[]) {
@@ -48,7 +49,7 @@ test("创建任务：必填项缺哪项提示哪项，缺项时不发请求", as
   const user = userEvent.setup();
   render(<GenerateDialog onClose={() => {}} />);
   await user.click(await screen.findByRole("button", { name: /提交生成任务/ }));
-  for (const message of [/请填写或上传需求文档/, /请至少上传 1 张 UI 区域截图/, /请填「我是谁」/]) {
+  for (const message of [/请填写或上传需求文档/, /请至少上传 1 张 UI 区域截图/, /请先在右上角登录/]) {
     expect((await screen.findAllByText(message)).length, String(message)).toBeGreaterThan(0);
   }
   expect(posts()).toHaveLength(0);
@@ -65,6 +66,30 @@ test("模块列表：生成失败原样显示原因，阶段用文字", async ()
   render(<ModulesPage />);
   expect(await screen.findByText("生成失败")).toBeInTheDocument();
   expect(screen.getByText(/整批没有入库：第 2 条用例：steps 不能为空/)).toBeInTheDocument();
+});
+
+test("模块列表：生成中显示已生成几条、部分完成显示还差几条", async () => {
+  serve(mod({ case_count: 3, latest_request: { id: "r", status: "running", detail: "", requested_at: "2026-11-23T00:00:00Z", done: 3, total: 8 } }), []);
+  const { unmount } = render(<ModulesPage />);
+  expect(await screen.findByText("已生成 3/8 条")).toBeInTheDocument();
+  unmount();
+  serve(mod({ case_count: 3, latest_request: { id: "r", status: "partial", detail: "已生成 3/8 条，剩下的没有生成：codex exec 超时", requested_at: "2026-11-23T00:00:00Z", done: 3, total: 8 } }), []);
+  render(<ModulesPage />);
+  expect(await screen.findByText("生成未完成")).toBeInTheDocument();
+  expect(screen.getByText(/已生成 3\/8 条，进模块可继续生成/)).toBeInTheDocument();
+});
+
+test("部分完成：模块详情显示原因和「继续生成」，点了带口令发继续请求，已生成的不重新生成", async () => {
+  rememberReviewToken("口令");
+  serve(mod({ case_count: 3, latest_request: { id: "req-1", status: "partial", detail: "已生成 3/8 条，剩下的没有生成：codex exec 超时（总时限 1800 秒）", requested_at: "2026-11-23T00:00:00Z", done: 3, total: 8 } }), [kase("GEN-1", "draft")]);
+  const user = userEvent.setup();
+  rememberUserName("小明");
+  render(<ModuleDetailPage id={MOD} />);
+  expect(await screen.findByText("生成未完成 3/8")).toBeInTheDocument();
+  expect(screen.getByText(/剩下的没有生成：codex exec 超时/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: /继续生成/ }));
+  await waitFor(() => expect(posts().some(([url]) => String(url) === "/api/casegen-requests/req-1/resume")).toBe(true));
+  expect(await screen.findByText(/只生成还没生成的用例/)).toBeInTheDocument();
 });
 
 test("复核：评审员认为没问题只是意见，不显示成通过也不显示已批准", async () => {
@@ -85,9 +110,9 @@ test("复核：批准评审员有疑问的用例必须写备注，没写不发�
   rememberReviewToken("synthetic-review-token-012345");
   serve(mod(), [kase("GEN-2", "needs_human", "文档没写昵称长度")]);
   const user = userEvent.setup();
+  rememberUserName("小明");
   render(<ModuleDetailPage id={MOD} />);
   await screen.findAllByText("标题-GEN-2");
-  await user.type(screen.getByLabelText("我是谁"), "小明");
   await user.click((await screen.findAllByRole("button", { name: /填备注并批准/ }))[0]);
   await user.click(await screen.findByRole("button", { name: /确\s*认\s*批\s*准/ }));
   expect((await screen.findAllByText(/必须填写备注/)).length).toBeGreaterThan(0);

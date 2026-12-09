@@ -51,6 +51,13 @@ struct Source {
     judge_items: Vec<JudgeItem>,
     /// 这次任务里 Judge 的角色配置，生成角色据此解析
     judge: RoleModel,
+    /// 这次执行的端（android_app / ios_web …），决定提示里怎么说明前置准备
+    #[serde(default = "android_app")]
+    target: String,
+}
+
+fn android_app() -> String {
+    "android_app".into()
 }
 
 fn authed(cfg: &GenConfig, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -154,6 +161,7 @@ pub async fn generate_and_upload(cfg: &GenConfig, run_id: Uuid) -> anyhow::Resul
             contract: &contract,
             redactions: &[],
             previous_attempt: previous.as_ref(),
+            target: &source.target,
         },
     )
     .await

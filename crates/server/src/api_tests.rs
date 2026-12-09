@@ -20,7 +20,7 @@ use crate::{Config, Inner, app_with_paths};
 
 const MODELS: &str = r#"{
   "roles": [
-    {"id":"executor-codex","slot":"executor","name":"执行员 · Codex","source":"codex_exec",
+    {"id":"executor-codex","slot":"executor","name":"执行员 · Codex","source":"agy",
      "default":{"model":"测试执行模型","effort":"max"},
      "models":[{"model":"测试执行模型","efforts":["high","max"]},{"model":"另一执行模型","efforts":["low"]}]},
     {"id":"judge-claude","slot":"judge","name":"判定员 · Claude","source":"claude_cli",
@@ -63,18 +63,17 @@ fn lazy_state() -> AppState {
             .connect_lazy("postgres://127.0.0.1/unused_test_db")
             .unwrap(),
         accounts: None,
-        review_auth: reviews::ReviewAuth::new(None),
         password_auth: Default::default(),
         conns: tokio::sync::Mutex::new(HashMap::new()),
         roles: Default::default(),
         apps: Default::default(),
-        admin_asks: Default::default(),
+        group_turns: Default::default(),
+        openai: std::sync::RwLock::new(crate::openai::OpenAiSettings::configured()),
     }))
 }
 
-fn with_token(mut state: AppState, token: Option<&str>) -> AppState {
-    Arc::get_mut(&mut state.0).unwrap().review_auth =
-        reviews::ReviewAuth::new(token.map(str::to_owned));
+/// 审核口令已取消，保留这个函数只是让现有测试的调用不用改。
+fn with_token(state: AppState, _token: Option<&str>) -> AppState {
     state
 }
 
@@ -128,6 +127,15 @@ async fn request(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
+    if !headers.iter().any(|(k, _)| *k == "x-user-token") {
+        let mut map = axum::http::HeaderMap::new();
+        if let Some((_, v)) = headers.iter().find(|(k, _)| *k == "x-user-name") {
+            map.insert("x-user-name", v.parse().unwrap());
+        }
+        if let Some(name) = users::name_from_headers(&map) {
+            request = request.header("x-user-token", crate::test_support::session_token(&name));
+        }
+    }
     let response = call_http(
         app.clone().into_service::<Body>(),
         request.body(body.into()).unwrap(),
@@ -162,7 +170,7 @@ fn payload(node: Uuid, codes: &[&str]) -> Value {
         "node_id": node,
         "case_codes": codes,
         "executor": {"model": "测试执行模型", "effort": "max", "source": "claude_cli"},
-        "judge": {"model": "测试判定模型", "source": "codex_exec"},
+        "judge": {"model": "测试判定模型", "source": "agy"},
     })
 }
 
@@ -287,71 +295,6 @@ async fn 回环写请求通过且_get_不受同一规则限制() {
 }
 
 #[tokio::test]
-async fn 创建和取消缺少或用错口令均返回空体403() {
-    let temp = TempPaths::new();
-    let app = temp.app(with_token(lazy_state(), Some(REVIEW_TOKEN)));
-    let wrong = review_headers("wrong-token");
-    for path in [CREATE_ROUTE, BAD_CANCEL_ROUTE] {
-        for headers in [&WRITE_HEADERS[..], &wrong[..]] {
-            let (status, _, body) = request(&app, Method::POST, path, headers, "{").await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-            assert!(body.is_empty());
-        }
-    }
-}
-
-#[tokio::test]
-async fn 未配置或过短口令时创建和取消始终返回空体403() {
-    let temp = TempPaths::new();
-    for token in [None, Some("123")] {
-        let app = temp.app(with_token(lazy_state(), token));
-        let headers = review_headers(token.unwrap_or(REVIEW_TOKEN));
-        for path in [CREATE_ROUTE, BAD_CANCEL_ROUTE] {
-            for _ in 0..12 {
-                let (status, _, body) = request(&app, Method::POST, path, &headers, "{").await;
-                assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
-                assert!(body.is_empty());
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn 创建取消与审核共用失败计数和锁定且不影响读取() {
-    let temp = TempPaths::with_config();
-    let app = temp.app(with_token(lazy_state(), Some(REVIEW_TOKEN)));
-    let wrong = review_headers("wrong-token");
-    let attempts = std::iter::repeat_n(CREATE_ROUTE, 6)
-        .chain(std::iter::repeat_n(BAD_CANCEL_ROUTE, 2))
-        .chain(std::iter::repeat_n(REVIEW_ROUTE, 3));
-    for (index, path) in attempts.enumerate() {
-        let (status, _, body) = request(&app, Method::POST, path, &wrong, "{").await;
-        let expected = if index == 10 {
-            StatusCode::TOO_MANY_REQUESTS
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        assert_eq!(status, expected, "{path}");
-        assert!(body.is_empty());
-    }
-    let correct = review_headers(REVIEW_TOKEN);
-    for path in [CREATE_ROUTE, BAD_CANCEL_ROUTE, REVIEW_ROUTE] {
-        for headers in [&correct[..], &WRITE_HEADERS[..]] {
-            let (status, _, body) = request(&app, Method::POST, path, headers, "{").await;
-            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}");
-            assert!(body.is_empty());
-        }
-    }
-    let (status, _, body) = request(&app, Method::GET, "/api/tasks?limit=-1", &[], "").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(text(&body), "limit 必须是非负整数");
-    assert_eq!(
-        request(&app, Method::GET, "/api/models", &[], "").await.0,
-        StatusCode::OK
-    );
-}
-
-#[tokio::test]
 async fn 正确口令下局域网创建和取消保留原有参数错误码() {
     let temp = TempPaths::new();
     let state = with_token(lazy_state(), Some(REVIEW_TOKEN));
@@ -390,7 +333,7 @@ async fn models_原样返回每次重读并拒绝坏配置() {
     let (_, _, body) = request(&app, Method::GET, "/api/models", &[], "").await;
     assert_eq!(text(&body), changed);
     // 坏配置：不是 JSON、缺 roles、没有判定员岗位、重复 id、还没有运行器的来源（deepseek）、默认值不在列表里
-    let no_judge = r#"{"roles":[{"id":"e","slot":"executor","name":"x","source":"codex_exec","default":{"model":"m","effort":"high"},"models":[{"model":"m","efforts":["high"]}]}]}"#;
+    let no_judge = r#"{"roles":[{"id":"e","slot":"executor","name":"x","source":"agy","default":{"model":"m","effort":"high"},"models":[{"model":"m","efforts":["high"]}]}]}"#;
     let dup = MODELS.replace("judge-agy", "judge-claude");
     let deepseek = MODELS.replace("\"source\":\"agy\"", "\"source\":\"deepseek\"");
     let bad_default = MODELS.replace("\"model\":\"测试Gemini模型\",\"effort\":null", "\"model\":\"不存在\",\"effort\":null");
@@ -475,27 +418,27 @@ fn role_json(id: &str, slot: &str, source: &str, model: &str) -> Value {
 }
 
 #[tokio::test]
-async fn 角色接口_查看公开_修改和检测只能是节点主人() {
+async fn 角色接口_查看公开_修改和检测只能是管理员() {
     let world = World::new().await;
     let path = format!("/api/nodes/{}/roles", world.node);
-    // 查看是公开的：不填名字也能看，只是不知道「是不是你的」
+    // 查看是公开的：不填名字也能看
     let (status, _, bytes) = request(&world.app, Method::GET, &path, &[], "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&bytes)["mine"].is_null());
-    // 填了名字：是主人 mine=true；别人 mine=false；没登记的名字 mine=false 并说明原因
-    sqlx::query("insert into users (name) values ('other-user')").execute(world.state.pool()).await.unwrap();
-    let mine = |name: &'static str| {
+    crate::test_support::login_as(world.state.pool(), "other-user").await;
+    let view = |name: &'static str| {
         let (app, path) = (world.app.clone(), path.clone());
         async move { json_body(&request(&app, Method::GET, &path, &user_headers(name), "").await.2) }
     };
-    assert_eq!(mine(USER_NAME).await["mine"], true);
-    assert_eq!(mine("other-user").await["mine"], false);
-    let unknown = mine("nobody").await;
+    let admin = view(USER_NAME).await;
+    assert_eq!((admin["mine"].as_bool(), admin["can_manage"].as_bool()), (Some(true), Some(true)));
+    let other = view("other-user").await;
+    assert_eq!((other["mine"].as_bool(), other["can_manage"].as_bool()), (Some(true), Some(false)));
+    let unknown = view("nobody").await;
     assert_eq!(unknown["mine"], false);
-    assert!(unknown["name_problem"].as_str().unwrap().contains("还没有登记"), "{unknown}");
-    // 不存在的节点 404
+    assert!(unknown["name_problem"].as_str().unwrap().contains("nobody"), "{unknown}");
     assert_eq!(request(&world.app, Method::GET, &format!("/api/nodes/{}/roles", Uuid::new_v4()), &[], "").await.0, StatusCode::NOT_FOUND);
-    // 修改和检测（花额度）：没填名字 / 名字没登记 401；别人的节点 403；没有属主的节点 403
+    // 修改和检测：只有管理员
     let write = |name: Option<&'static str>| {
         let mut h = review_headers(REVIEW_TOKEN);
         if let Some(name) = name {
@@ -504,11 +447,10 @@ async fn 角色接口_查看公开_修改和检测只能是节点主人() {
         let (app, path) = (world.app.clone(), format!("{path}/init-template"));
         async move { request(&app, Method::POST, &path, &h, "{}").await.0 }
     };
-    assert_eq!(write(None).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(write(Some("nobody")).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(write(Some("other-user")).await, StatusCode::FORBIDDEN, "别人的节点：能看，不能改");
-    sqlx::query("update nodes set owner_user_id = null where id = $1").bind(world.node).execute(world.state.pool()).await.unwrap();
-    assert_eq!(write(Some(USER_NAME)).await, StatusCode::FORBIDDEN, "没有属主的节点谁都不能改");
+    assert_eq!(write(None).await, StatusCode::FORBIDDEN);
+    assert_eq!(write(Some("nobody")).await, StatusCode::FORBIDDEN);
+    assert_eq!(write(Some("other-user")).await, StatusCode::FORBIDDEN, "普通账号能看能用，不能改角色");
+    assert_ne!(write(Some(USER_NAME)).await, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -520,7 +462,7 @@ async fn 角色接口_离线不返回角色_保存先校验再转发() {
     let (status, headers, bytes) = request(&world.app, Method::GET, &path, &user_headers(USER_NAME), "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-    assert_eq!(json_body(&bytes), json!({"online": false, "roles": [], "mine": true, "name_problem": null, "unowned": false}));
+    assert_eq!(json_body(&bytes), json!({"online": false, "roles": [], "mine": true, "name_problem": null, "can_manage": true}));
     // 保存：无效配置先被拒（400），不会因为节点离线而掩盖
     let post = |body: String| {
         let mut headers = review_headers(REVIEW_TOKEN);
@@ -530,11 +472,12 @@ async fn 角色接口_离线不返回角色_保存先校验再转发() {
             request(&app, Method::POST, &path, &headers, body).await
         }
     };
-    let exec = role_json("e", "executor", "codex_exec", "m");
+    let exec = role_json("e", "executor", "agy", "m");
     let judge = role_json("j", "judge", "agy", "m");
     for (roles, why) in [
         (json!([exec, role_json("j", "judge", "deepseek", "m")]), "还没有运行器的来源"),
-        (json!([exec, role_json("j", "judge", "codex_exec", "m")]), "来源和岗位不匹配"),
+        (json!([exec, role_json("j", "judge", "openai_api", "m")]), "来源和岗位不匹配"),
+        (json!([role_json("e", "executor", "codex_exec", "m"), judge]), "本机 ChatGPT 登录已停用"),
         (json!([exec, judge, role_json("j", "judge", "agy", "m")]), "id 重复"),
     ] {
         let (status, _, bytes) = post(set_roles_body(roles)).await;
@@ -564,7 +507,7 @@ async fn 角色接口_离线不返回角色_保存先校验再转发() {
 #[tokio::test]
 async fn 创建任务用节点上报的角色_没检测通过或没配置都拒绝() {
     let world = World::new().await;
-    let exec = |status| report_role("exec", protocol::RoleSlot::Executor, ModelSource::CodexExec, "测试执行模型", &["high", "max"], Some("max"), status);
+    let exec = |status| report_role("exec", protocol::RoleSlot::Executor, ModelSource::Agy, "测试执行模型", &["high", "max"], Some("max"), status);
     let judge = |id: &str, source, status| report_role(id, protocol::RoleSlot::Judge, source, "测试判定模型", &[], None, status);
     let post = |body: Value| browser_post(&world.app, "/api/tasks", body);
     // 节点上报了空列表：提示去配置
@@ -582,7 +525,7 @@ async fn 创建任务用节点上报的角色_没检测通过或没配置都拒�
     // 全部通过：用所选角色的来源建任务（来源由服务端按角色定，不信请求里带的）
     // 节点的命令行能力里要有 agy，否则创建任务本身会拒绝（这是原有的另一道校验）
     sqlx::query("update nodes set caps = $2 where id = $1").bind(world.node)
-        .bind(json!({"model_sources": [{"source": "claude_cli"}, {"source": "codex_exec"}, {"source": "agy"}]}))
+        .bind(json!({"model_sources": [{"source": "claude_cli"}, {"source": "agy"}, {"source": "agy"}]}))
         .execute(world.state.pool()).await.unwrap();
     world.state.set_roles_report_for_test(world.node, protocol::RolesReport { roles: vec![exec(protocol::CheckStatus::Ok), judge("judge-agy", ModelSource::Agy, protocol::CheckStatus::Ok)] });
     let mut body = payload(world.node, &["TC-04"]);
@@ -592,12 +535,6 @@ async fn 创建任务用节点上报的角色_没检测通过或没配置都拒�
     let task = json_body(&bytes)["task_id"].clone();
     let (_, _, detail) = request(&world.app, Method::GET, &format!("/api/tasks/{}", task.as_str().unwrap()), &[], "").await;
     assert_eq!(json_body(&detail)["judge"]["source"], "agy");
-    // 别人拿自己的令牌往这个节点发任务：403，不泄露角色情况
-    sqlx::query("insert into users (name) values ('another-person')").execute(world.state.pool()).await.unwrap();
-    let mut headers = review_headers(REVIEW_TOKEN);
-    headers.push(("x-user-name", "another-person"));
-    let (status, _, _) = request(&world.app, Method::POST, "/api/tasks", &headers, payload(world.node, &["TC-04"]).to_string()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 // ---------------------------------------------------------------- 模块与用例生成请求
@@ -614,7 +551,7 @@ fn casegen_body(node: Uuid, module: &str) -> Value {
 }
 
 #[tokio::test]
-async fn 模块和生成请求_必填校验_去重_只能用自己的节点() {
+async fn 模块和生成请求_必填校验_去重_要登录账号() {
     let world = World::new().await;
     let path = "/api/projects/hafa/casegen-requests";
     // 必填缺项：400，并说明缺什么
@@ -632,14 +569,14 @@ async fn 模块和生成请求_必填校验_去重_只能用自己的节点() {
         assert!(text(&bytes).contains(expect), "{key}：{}", text(&bytes));
         assert!(!text(&bytes).contains("hunter2"), "错误里不能回显密码");
     }
-    // 项目不存在：404；别人的令牌往这个节点发：403
+    // 项目不存在：404；没设密码的名字不能发起：401
     let (status, _, _) = browser_post(&world.app, "/api/projects/不存在的项目/casegen-requests", casegen_body(world.node, "m")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    sqlx::query("insert into users (name) values ('casegen-other')").execute(world.state.pool()).await.unwrap();
+    sqlx::query("insert into users (name) values ('casegen-nopass')").execute(world.state.pool()).await.unwrap();
     let mut headers = review_headers(REVIEW_TOKEN);
-    headers.push(("x-user-name", "casegen-other"));
+    headers.push(("x-user-name", "casegen-nopass"));
     let (status, _, _) = request(&world.app, Method::POST, path, &headers, casegen_body(world.node, "语聊房").to_string()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     // 成功：201；同模块同节点再提交：409
     let (status, _, bytes) = browser_post(&world.app, path, casegen_body(world.node, "语聊房")).await;
     assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
@@ -685,21 +622,69 @@ async fn 测试用例岗位只允许能看图的来源() {
         let (app, path) = (world.app.clone(), path.clone());
         async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
     };
-    let base = vec![role_json("e", "executor", "codex_exec", "m"), role_json("j", "judge", "agy", "m")];
+    let base = vec![role_json("e", "executor", "agy", "m"), role_json("j", "judge", "agy", "m")];
     let with = |extra: Value| { let mut v = base.clone(); v.push(extra); json!(v) };
-    // agy 的图片输入还没验证：不能当测试用例角色；deepseek 没有运行器
-    for source in ["agy", "deepseek"] {
+    // agy 的图片输入还没验证：不能当测试用例角色；deepseek 没有运行器；Codex 已停用
+    for source in ["agy", "deepseek", "codex_exec"] {
         let (status, _, bytes) = post(with(role_json("w", "case_writer", source, "m"))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{source}：{}", text(&bytes));
     }
-    // Claude、Codex 能当：校验通过，只是测试里节点离线所以 409
-    for source in ["claude_cli", "codex_exec"] {
+    // Claude 能当：校验通过，只是测试里节点离线所以 409
+    for source in ["claude_cli"] {
         let (status, _, bytes) = post(with(role_json("w", "case_writer", source, "m"))).await;
         assert_eq!(status, StatusCode::CONFLICT, "{source}：{}", text(&bytes));
     }
     // 测试用例岗位可以不配（不是必需岗位）
     let (status, _, _) = post(json!(base)).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn 保存角色报错要指出是哪个角色_哪条规则() {
+    let world = World::new().await;
+    let path = format!("/api/nodes/{}/roles", world.node);
+    let post = |roles: Value| {
+        let mut headers = review_headers(REVIEW_TOKEN);
+        headers.push(("x-user-name", USER_NAME));
+        let (app, path) = (world.app.clone(), path.clone());
+        async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
+    };
+    let base = vec![role_json("e", "executor", "agy", "m"), role_json("j", "judge", "claude_cli", "m")];
+    // 节点上已有一个 UI 走查角色用了 Gemini：整组保存都会失败，报错必须点出这个角色和原因，不能只说「配置无效」
+    let mut roles = base.clone();
+    roles.push(role_json("u", "ui_review", "agy", "m"));
+    let (status, _, bytes) = post(json!(roles)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body = text(&bytes);
+    assert!(body.contains("UI 走查") && body.contains("Gemini") && body.contains("图片输入还没验证"), "{body}");
+    // id 重复：点出是哪个 id
+    let mut dup = base.clone();
+    dup.push(role_json("e", "case_writer", "claude_cli", "m"));
+    let (status, _, bytes) = post(json!(dup)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(text(&bytes).contains("角色 id「e」重复"), "{}", text(&bytes));
+}
+
+#[tokio::test]
+async fn 执行员岗位允许_codex_和_gemini_不允许_claude() {
+    let world = World::new().await;
+    let path = format!("/api/nodes/{}/roles", world.node);
+    let post = |roles: Value| {
+        let mut headers = review_headers(REVIEW_TOKEN);
+        headers.push(("x-user-name", USER_NAME));
+        let (app, path) = (world.app.clone(), path.clone());
+        async move { request(&app, Method::POST, &path, &headers, set_roles_body(roles)).await }
+    };
+    // Codex、Gemini（agy）能当执行员：校验通过，测试里节点离线所以 409
+    for source in ["agy", "agy"] {
+        let (status, _, bytes) = post(json!([role_json("e", "executor", source, "m"), role_json("j", "judge", "claude_cli", "m")])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{source}：{}", text(&bytes));
+    }
+    // Claude 不能当执行员（它没有接设备工具）；deepseek 没有运行器
+    for source in ["claude_cli", "deepseek"] {
+        let (status, _, bytes) = post(json!([role_json("e", "executor", source, "m"), role_json("j", "judge", "agy", "m")])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{source}：{}", text(&bytes));
+    }
 }
 
 #[tokio::test]
@@ -775,7 +760,7 @@ async fn 生成请求按节点上报的测试用例角色校验() {
     let path = "/api/projects/hafa/casegen-requests";
     let writer = |id: &str, status| report_role(id, protocol::RoleSlot::CaseWriter, ModelSource::ClaudeCli, "m", &[], None, status);
     // 节点上报了角色但没有测试用例角色：拒绝并提示去配置
-    world.state.set_roles_report_for_test(world.node, protocol::RolesReport { roles: vec![report_role("e", protocol::RoleSlot::Executor, ModelSource::CodexExec, "m", &["high"], Some("high"), protocol::CheckStatus::Ok)] });
+    world.state.set_roles_report_for_test(world.node, protocol::RolesReport { roles: vec![report_role("e", protocol::RoleSlot::Executor, ModelSource::Agy, "m", &["high"], Some("high"), protocol::CheckStatus::Ok)] });
     let (status, _, bytes) = browser_post(&world.app, path, casegen_body(world.node, "语聊房")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(text(&bytes).contains("还没有配置「测试用例」角色"), "{}", text(&bytes));
@@ -837,6 +822,143 @@ async fn status_of_case(world: &World, code: &str) -> (String, String) {
     sqlx::query_as("select review_status, review_note from test_cases where code = $1").bind(code).fetch_one(world.state.pool()).await.unwrap()
 }
 
+const GOOD_YAML: &str = "id: G\ntitle: 进入语聊房\nsteps:\n  - 点击入口\nexpected:\n  - 出现语聊房\n";
+
+#[tokio::test]
+async fn 逐条生成_一条一条入库_失败保留已有的_继续只生成没生成的() {
+    let world = World::new().await;
+    let (status, _, bytes) = browser_post(&world.app, "/api/projects/hafa/casegen-requests", casegen_body(world.node, "语聊房")).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
+    let request_id: Uuid = json_body(&bytes)["request_id"].as_str().unwrap().parse().unwrap();
+    let put = |path: String, body: Value| node_put(&world, world.node, path, body);
+    let claim = || async { put("/api/node/casegen-requests/claim".into(), json!({})).await };
+    let (status, _, bytes) = claim().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_body(&bytes)["outline"].is_null(), "第一次领到时还没有大纲");
+    assert_eq!(json_body(&bytes)["reqs"][0]["code"], json!("REQ-01"), "领到时带着文档拆出的需求条目");
+
+    // 大纲：越界的截图编号被丢掉；同一请求只能有一份大纲；没大纲时不能提交用例
+    let no_outline = put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await.0;
+    assert_eq!(no_outline, StatusCode::CONFLICT);
+    let outline = json!({"items": [{"title": "进入语聊房", "scope": "入口", "shots": [1, 99], "reqs": ["req-1", "REQ-99"]}, {"title": "退出语聊房"}, {"title": "房间设置"}]});
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/outline"), outline.clone()).await;
+    assert_eq!((status, json_body(&bytes)["total"].clone()), (StatusCode::OK, json!(3)), "{}", text(&bytes));
+    assert_eq!(put(format!("/api/casegen-requests/{request_id}/outline"), outline).await.0, StatusCode::CONFLICT);
+    let detail = json_body(&request(&world.app, Method::GET, &format!("/api/casegen-requests/{request_id}"), &[], "").await.2);
+    assert_eq!((detail["done"].clone(), detail["total"].clone(), detail["outline"][0]["shots"].clone()), (json!(0), json!(3), json!([1])));
+
+    // 第 1 条：提交后立刻在库里（草稿），不用等整批结束；模块列表的进度同步
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
+    let saved = json_body(&bytes);
+    assert_eq!(saved["saved"], json!(true));
+    let code1 = saved["case"]["code"].as_str().unwrap().to_string();
+    assert_eq!(status_of_case(&world, &code1).await.0, "draft");
+    // 不存在的需求编号丢掉；用例记下依据的编号
+    let reqs: Vec<String> = sqlx::query_scalar("select req_codes from test_cases where code = $1").bind(&code1).fetch_one(world.state.pool()).await.unwrap();
+    assert_eq!(reqs, ["REQ-01"]);
+    let modules = json_body(&request(&world.app, Method::GET, "/api/projects/hafa/modules", &[], "").await.2);
+    assert_eq!((modules[0]["case_count"].clone(), modules[0]["latest_request"]["done"].clone(), modules[0]["latest_request"]["total"].clone()), (json!(1), json!(1), json!(3)));
+    // 同一条不能重复提交
+    assert_eq!(put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await.0, StatusCode::CONFLICT);
+    // 第 2 条不合格：只标这一条失败，不影响别的；不存在的序号 404
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/2"), json!({"text": "id: x\ntitle: 缺步骤\n"})).await;
+    assert_eq!((status, json_body(&bytes)["saved"].clone()), (StatusCode::OK, json!(false)), "{}", text(&bytes));
+    assert_eq!(put(format!("/api/casegen-requests/{request_id}/cases/9"), json!({"text": GOOD_YAML})).await.0, StatusCode::NOT_FOUND);
+
+    // 节点报失败（比如超时）：已经生成的 1 条保留，状态是「部分完成」，说明剩下的没生成
+    let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/result"), json!({"ok": false, "detail": "codex exec 超时（总时限 600 秒）"})).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
+    let done = json_body(&bytes);
+    assert_eq!(done["status"], json!("partial"));
+    assert!(done["detail"].as_str().unwrap().contains("已生成 1/3 条") && done["detail"].as_str().unwrap().contains("超时"), "{done}");
+    assert_eq!(status_of_case(&world, &code1).await.0, "draft", "失败不能丢已经生成的");
+    // 部分完成的请求也能复核已生成的那条
+    let (status, _, _) = put(format!("/api/casegen-requests/{request_id}/review"), json!({"ok": true, "detail": "ok", "reviews": [{"code": code1, "verdict": "ok", "reason": "对得上"}]})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_of_case(&world, &code1).await.0, "reviewed_ok");
+
+    // 继续生成：只有发起人能点；没通过校验的那条改回待生成，已生成的不动
+    crate::test_support::login_as(world.state.pool(), "unrelated").await;
+    let resume_as = |name: &'static str| {
+        let mut h = review_headers(REVIEW_TOKEN);
+        h.push(("x-user-name", name));
+        let (app, path) = (world.app.clone(), format!("/api/casegen-requests/{request_id}/resume"));
+        async move { request(&app, Method::POST, &path, &h, "{}".to_string()).await.0 }
+    };
+    assert_eq!(resume_as("unrelated").await, StatusCode::FORBIDDEN);
+    assert_eq!(resume_as(USER_NAME).await, StatusCode::NO_CONTENT);
+    assert_eq!(resume_as(USER_NAME).await, StatusCode::CONFLICT, "已经重新排队，不能连点");
+    let (status, _, bytes) = claim().await;
+    assert_eq!(status, StatusCode::OK);
+    let statuses: Vec<String> = json_body(&bytes)["outline"].as_array().unwrap().iter().map(|i| i["status"].as_str().unwrap().to_string()).collect();
+    assert_eq!(statuses, ["done", "pending", "pending"], "已生成的保持 done，不会再生成");
+    for no in [2, 3] {
+        let (status, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/{no}"), json!({"text": GOOD_YAML})).await;
+        assert_eq!((status, json_body(&bytes)["saved"].clone()), (StatusCode::OK, json!(true)), "{}", text(&bytes));
+    }
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/result"), json!({"ok": true, "detail": ""})).await;
+    assert_eq!(json_body(&bytes)["status"], json!("finished"));
+    let total: i64 = sqlx::query_scalar("select count(*) from test_cases where origin = 'generated'").fetch_one(world.state.pool()).await.unwrap();
+    assert_eq!(total, 3, "三条用例各一条，没有重复生成");
+    assert_eq!(resume_as(USER_NAME).await, StatusCode::CONFLICT, "全部生成完了不能再继续");
+}
+
+#[tokio::test]
+async fn 逐条生成_步骤过多_超过建议线只提醒_超过上限当没通过校验() {
+    let world = World::new().await;
+    let (_, _, bytes) = browser_post(&world.app, "/api/projects/hafa/casegen-requests", casegen_body(world.node, "语聊房")).await;
+    let request_id: Uuid = json_body(&bytes)["request_id"].as_str().unwrap().parse().unwrap();
+    let put = |path: String, body: Value| node_put(&world, world.node, path, body);
+    put("/api/node/casegen-requests/claim".into(), json!({})).await;
+    put(format!("/api/casegen-requests/{request_id}/outline"), json!({"items": [{"title": "一"}, {"title": "二"}, {"title": "三"}]})).await;
+    let with_steps = |n: usize| {
+        let steps: String = (1..=n).map(|i| format!("  - 点击第 {i} 个按钮\n")).collect();
+        format!("id: G1\ntitle: 步骤很多\nlevel: 简单流程\nplatform: [android]\nsteps:\n{steps}expected:\n  - 出现页面\n")
+    };
+    // 25 步：不提醒；26 步：入库但备注里提醒拆分；41 步：当没通过校验
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": with_steps(25)})).await;
+    let code1 = json_body(&bytes)["case"]["code"].as_str().unwrap().to_string();
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/2"), json!({"text": with_steps(26)})).await;
+    let saved = json_body(&bytes);
+    assert_eq!(saved["saved"], json!(true), "{saved}");
+    let code2 = saved["case"]["code"].as_str().unwrap().to_string();
+    let (_, _, bytes) = put(format!("/api/casegen-requests/{request_id}/cases/3"), json!({"text": with_steps(41)})).await;
+    let rejected = json_body(&bytes);
+    assert_eq!(rejected["saved"], json!(false), "{rejected}");
+    assert!(rejected["reason"].as_str().unwrap().contains("步骤太多"), "{rejected}");
+    let note = |code: String| {
+        let pool = world.state.pool().clone();
+        async move { sqlx::query_scalar::<_, String>("select note from test_cases where code = $1").bind(code).fetch_one(&pool).await.unwrap() }
+    };
+    assert_eq!(note(code1).await, "");
+    assert!(note(code2).await.contains("步骤过多（26 步）"));
+}
+
+#[tokio::test]
+async fn 逐条生成_一条都没生成就失败_卡住超时按进度算() {
+    let world = World::new().await;
+    let (_, _, bytes) = browser_post(&world.app, "/api/projects/hafa/casegen-requests", casegen_body(world.node, "语聊房")).await;
+    let request_id: Uuid = json_body(&bytes)["request_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(node_put(&world, world.node, "/api/node/casegen-requests/claim".into(), json!({})).await.0, StatusCode::OK);
+    // 出大纲就失败：一条都没生成，状态是 failed
+    let (_, _, bytes) = node_put(&world, world.node, format!("/api/casegen-requests/{request_id}/result"), json!({"ok": false, "detail": "codex exec 超时"})).await;
+    assert_eq!(json_body(&bytes)["status"], json!("failed"));
+    // 失败的也能继续（重新出大纲）
+    let mut h = review_headers(REVIEW_TOKEN);
+    h.push(("x-user-name", USER_NAME));
+    let (status, _, _) = request(&world.app, Method::POST, &format!("/api/casegen-requests/{request_id}/resume"), &h, "{}".to_string()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(node_put(&world, world.node, "/api/node/casegen-requests/claim".into(), json!({})).await.0, StatusCode::OK);
+    node_put(&world, world.node, format!("/api/casegen-requests/{request_id}/outline"), json!({"items": [{"title": "A"}, {"title": "B"}]})).await;
+    node_put(&world, world.node, format!("/api/casegen-requests/{request_id}/cases/1"), json!({"text": GOOD_YAML})).await;
+    // 卡住太久没有进度：有已生成的转「部分完成」，不是失败；进度回报会刷新计时
+    sqlx::query("update casegen_requests set progress_at = now() - interval '151 minutes' where id = $1").bind(request_id).execute(world.state.pool()).await.unwrap();
+    assert_eq!(node_put(&world, world.node, "/api/node/casegen-requests/claim".into(), json!({})).await.0, StatusCode::NO_CONTENT);
+    let detail = json_body(&request(&world.app, Method::GET, &format!("/api/casegen-requests/{request_id}"), &[], "").await.2);
+    assert_eq!((detail["status"].clone(), detail["done"].clone(), detail["total"].clone()), (json!("partial"), json!(1), json!(2)));
+}
+
 #[tokio::test]
 async fn 评审员的意见只是意见_要人确认才能执行() {
     let world = World::new().await;
@@ -862,7 +984,7 @@ async fn 评审员的意见只是意见_要人确认才能执行() {
     node_put(&world, world.node, review_path, json!({"ok": false, "detail": "x", "reviews": []})).await;
     assert_eq!(status_of_case(&world, &codes[0]).await.0, "reviewed_ok");
     // 人的决定：个人令牌必须是发起这个模块生成请求的人
-    sqlx::query("insert into users (name) values ('unrelated')").execute(world.state.pool()).await.unwrap();
+    crate::test_support::login_as(world.state.pool(), "unrelated").await;
     let decide = |code: &str, token: &'static str, body: Value| {
         let mut h = review_headers(REVIEW_TOKEN);
         h.push(("x-user-name", token));
@@ -918,7 +1040,7 @@ async fn 评审员没跑成时用例全部转待人工确认() {
 }
 
 #[tokio::test]
-async fn 应用环境检查接口_查看公开_检查只能是节点主人_离线不返回结果() {
+async fn 应用环境检查接口_查看公开_检查只能是管理员_离线不返回结果() {
     let world = World::new().await;
     let apps = format!("/api/nodes/{}/apps", world.node);
     // 查看是公开的：不填名字也能看（只是 mine 为空）
@@ -940,7 +1062,7 @@ async fn 应用环境检查接口_查看公开_检查只能是节点主人_离�
     let sources: Vec<&str> = view["apps"].as_array().unwrap().iter().map(|a| a["source"].as_str().unwrap()).collect();
     assert_eq!(sources, ["claude_cli", "codex_exec", "agy", "deepseek"]);
     assert!(view["apps"].as_array().unwrap().iter().all(|a| a["scanned"] == false), "离线时不返回上一次的结果");
-    // 触发检查：不认识的应用 404；离线 409；别人的节点 403
+    // 触发检查：不认识的应用 404；离线 409；不是管理员 403
     let scan = |source: &str, token: &'static str| {
         let mut h = review_headers(REVIEW_TOKEN);
         h.push(("x-user-name", token));
@@ -949,254 +1071,26 @@ async fn 应用环境检查接口_查看公开_检查只能是节点主人_离�
     };
     assert_eq!(scan("不存在的应用", USER_NAME).await, StatusCode::NOT_FOUND);
     assert_eq!(scan("agy", USER_NAME).await, StatusCode::CONFLICT);
-    sqlx::query("insert into users (name) values ('apps-other')").execute(world.state.pool()).await.unwrap();
+    crate::test_support::login_as(world.state.pool(), "apps-other").await;
     assert_eq!(scan("agy", "apps-other").await, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
-async fn 数据大家共用_我可以用自己的节点和额度跑别人的用例_但不能用别人的节点() {
+async fn 数据和节点大家共用_别的账号能用同一个节点跑别人的用例_记下是谁发起的() {
     let world = World::new().await;
-    // 测试用户生成并批准了一批用例；另一个人（runner）有自己的节点
     let (module, _, codes) = generated_module(&world, "共用的模块").await;
     sqlx::query("update test_cases set review_status = 'approved' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    let runner: Uuid = sqlx::query_scalar("insert into users (name) values ('runner') returning id").fetch_one(world.state.pool()).await.unwrap();
-    let runner_node = Uuid::new_v4();
-    sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1, $2, true, $3)")
-        .bind(runner_node)
-        .bind(json!({"model_sources": [{"source": "claude_cli"}, {"source": "codex_exec"}]}))
-        .bind(runner)
-        .execute(world.state.pool())
-        .await
-        .unwrap();
-    sqlx::query("insert into devices (node_id, serial, platform, status) values ($1,'runner设备','android','idle')").bind(runner_node).execute(world.state.pool()).await.unwrap();
-    let run_as = |name: &'static str, node: Uuid| {
-        let mut h = review_headers(REVIEW_TOKEN);
-        h.push(("x-user-name", name));
-        let (app, body) = (world.app.clone(), payload(node, &[&codes[0]]).to_string());
-        async move { request(&app, Method::POST, "/api/tasks", &h, body).await }
-    };
+    crate::test_support::login_as(world.state.pool(), "runner").await;
     // 数据是公开的：不填名字也能看到别人的模块和用例
     let (status, _, bytes) = request(&world.app, Method::GET, &format!("/api/modules/{module}/cases"), &[], "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&bytes)[0]["review_status"], "approved");
-    // runner 用自己的节点跑测试用户的用例：可以，任务落在 runner 自己的节点上（花的是 runner 的额度）
-    let (status, _, bytes) = run_as("runner", runner_node).await;
+    let mut headers = review_headers(REVIEW_TOKEN);
+    headers.push(("x-user-name", "runner"));
+    let (status, _, bytes) = request(&world.app, Method::POST, "/api/tasks", &headers, payload(world.node, &[&codes[0]]).to_string()).await;
     assert_eq!(status, StatusCode::CREATED, "{}", text(&bytes));
     let node_of_run: Uuid = sqlx::query_scalar("select node_id from tasks order by created_at desc limit 1").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(node_of_run, runner_node);
-    // 但 runner 不能把任务派到测试用户的节点（那是用别人的额度）
-    let (status, _, bytes) = run_as("runner", world.node).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{}", text(&bytes));
-    assert!(text(&bytes).contains("各人自己的额度"), "{}", text(&bytes));
-}
-
-// ---------------------------------------------------------------- 管理员：只提议，人点确认才执行
-
-fn planner_roles_report() -> protocol::RolesReport {
-    protocol::RolesReport {
-        roles: vec![
-            report_role("planner", protocol::RoleSlot::Planner, ModelSource::ClaudeCli, "m", &[], None, protocol::CheckStatus::Ok),
-            report_role("exec", protocol::RoleSlot::Executor, ModelSource::CodexExec, "执行模型", &["high"], Some("high"), protocol::CheckStatus::Ok),
-            report_role("judge", protocol::RoleSlot::Judge, ModelSource::ClaudeCli, "判定模型", &[], None, protocol::CheckStatus::Ok),
-        ],
-    }
-}
-
-fn admin_post(world: &World, name: &'static str, path: String, body: Value) -> impl std::future::Future<Output = (StatusCode, Bytes)> {
-    let mut h = review_headers(REVIEW_TOKEN);
-    h.push(("x-user-name", name));
-    let app = world.app.clone();
-    async move {
-        let (status, _, bytes) = request(&app, Method::POST, &path, &h, body.to_string()).await;
-        (status, bytes)
-    }
-}
-
-async fn admin_chat(world: &World, name: &'static str) -> Value {
-    json_body(&request(&world.app, Method::GET, "/api/admin/chat", &user_headers(name), "").await.2)
-}
-
-fn answer(ask_id: Uuid, reply: &str, proposals: Vec<protocol::AdminProposal>) -> protocol::AdminAnswer {
-    protocol::AdminAnswer { ask_id, ok: true, reply: reply.into(), proposals, error: String::new() }
-}
-
-fn proposal(kind: &str, args: Value) -> protocol::AdminProposal {
-    protocol::AdminProposal { kind: kind.into(), args, why: "测试".into() }
-}
-
-#[tokio::test]
-async fn 管理员_发消息要有名字_有能回答的节点_同时只问一句() {
-    let world = World::new().await;
-    // 没填名字 401；查看对话也要先说是谁（对话是各人自己的）
-    assert_eq!(request(&world.app, Method::GET, "/api/admin/chat", &[], "").await.0, StatusCode::UNAUTHORIZED);
-    let mut h = review_headers(REVIEW_TOKEN);
-    assert_eq!(request(&world.app, Method::POST, "/api/admin/messages", &h, json!({"message": "你好"}).to_string()).await.0, StatusCode::UNAUTHORIZED);
-    h.push(("x-user-name", USER_NAME));
-    // 节点不在线 / 没有检测通过的管理员角色：400 并说明
-    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "你好"})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(text(&bytes).contains("没有能回答的节点") && text(&bytes).contains("不在线"), "{}", text(&bytes));
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "你好"})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(text(&bytes).contains("管理员"), "{}", text(&bytes));
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    // 空消息 400
-    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "  "})).await.0, StatusCode::BAD_REQUEST);
-    // 正常发出去：节点收到提问，带着项目现状；同时只能问一句
-    let (status, bytes) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "新增了充值需求"})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{}", text(&bytes));
-    let Some(protocol::ServerMsg::AdminAsk(ask)) = node_rx.recv().await else { panic!("节点应当收到管理员提问") };
-    assert_eq!((ask.message.as_str(), ask.role_id.as_deref()), ("新增了充值需求", Some("planner")));
-    assert!(ask.context.contains("需求文档") && ask.context.contains("模块"), "{}", ask.context);
-    assert_eq!(admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "再问一句"})).await.0, StatusCode::CONFLICT);
-    assert!(admin_chat(&world, USER_NAME).await["pending"]["ask_id"].is_string());
-}
-
-#[tokio::test]
-async fn 管理员_提议先核对_确认才执行_管理员自己什么也不做() {
-    let world = World::new().await;
-    // 先有一批已批准的用例（测试用户自己生成并批准）
-    let (module, _, codes) = generated_module(&world, "语聊房").await;
-    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1 and code = $2").bind(module).bind(&codes[0]).execute(world.state.pool()).await.unwrap();
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    let (status, _) = admin_post(&world, USER_NAME, "/api/admin/messages".into(), json!({"message": "新增了充值需求，帮我安排"})).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(ask)) = node_rx.recv().await else { panic!("节点应当收到提问") };
-    // 现状里有已批准的用例，管理员能看到
-    assert!(ask.context.contains(&codes[0]), "{}", ask.context);
-    // 管理员回答：两条好的提议，加几条有问题的（不存在的模块、没批准的用例、已有的模块、自己批准用例）
-    let reply = answer(ask.ask_id, "建议新建充值模块，并测一下语聊房", vec![
-        proposal("create_module", json!({"name": "充值"})),
-        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0], codes[1], "GEN-不存在"]})),
-        proposal("run_tests", json!({"module": "不存在的模块", "case_codes": [codes[0]]})),
-        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[1]]})),
-        proposal("create_module", json!({"name": "语聊房"})),
-        proposal("approve_case", json!({"code": codes[1]})),
-    ]);
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, reply).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    assert!(chat["pending"].is_null());
-    let messages = chat["messages"].as_array().unwrap();
-    assert_eq!(messages.iter().map(|m| m["author"].as_str().unwrap()).collect::<Vec<_>>(), ["user", "admin"]);
-    let admin = &messages[1];
-    let text_of_admin = admin["text"].as_str().unwrap();
-    assert!(text_of_admin.contains("核对不通过") && text_of_admin.contains("不存在的模块") && text_of_admin.contains("已经存在"), "{text_of_admin}");
-    let proposals = admin["proposals"].as_array().unwrap();
-    assert_eq!(proposals.len(), 2, "只有通过核对的两条变成卡片：{proposals:?}");
-    assert!(proposals.iter().all(|p| p["status"] == "pending"));
-    // 还没点确认：什么都没发生（没建模块、没建任务）
-    let modules: i64 = sqlx::query_scalar("select count(*) from modules where name = '充值'").fetch_one(world.state.pool()).await.unwrap();
-    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!((modules, tasks), (0, 0), "管理员只提议，不动手");
-    let create_id = proposals.iter().find(|p| p["kind"] == "create_module").unwrap()["id"].as_str().unwrap().to_string();
-    let run_id = proposals.iter().find(|p| p["kind"] == "run_tests").unwrap()["id"].as_str().unwrap().to_string();
-    // run_tests 里只留下真的存在且已批准的那一条用例
-    assert_eq!(proposals.iter().find(|p| p["kind"] == "run_tests").unwrap()["args"]["case_codes"], json!([codes[0]]));
-    // 别人（没填名字 / 另一个人）不能确认你的提议
-    sqlx::query("insert into users (name) values ('admin-other')").execute(world.state.pool()).await.unwrap();
-    assert_eq!(admin_post(&world, "admin-other", format!("/api/admin/proposals/{create_id}/confirm"), json!({})).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(request(&world.app, Method::POST, &format!("/api/admin/proposals/{create_id}/confirm"), &review_headers(REVIEW_TOKEN), "{}").await.0, StatusCode::UNAUTHORIZED);
-    // 确认新建模块：真的建了；再点一次不会再建（已经处理过）
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{create_id}/confirm"), json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
-    let modules: i64 = sqlx::query_scalar("select count(*) from modules where name = '充值'").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(modules, 1);
-    assert_eq!(admin_post(&world, USER_NAME, format!("/api/admin/proposals/{create_id}/confirm"), json!({})).await.0, StatusCode::NOT_FOUND);
-    // 确认发起测试：用你的节点建任务，用节点上检测通过的执行员和判定员角色
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{run_id}/confirm"), json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{}", text(&bytes));
-    let task = json_body(&bytes)["next"]["task_id"].as_str().unwrap().to_string();
-    let (node, executor, judge): (Uuid, Value, Value) = sqlx::query_as("select node_id, executor, judge from tasks where id = $1::uuid").bind(&task).fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(node, world.node);
-    assert_eq!((executor["source"].as_str(), executor["model"].as_str()), (Some("codex_exec"), Some("执行模型")));
-    assert_eq!((judge["source"].as_str(), judge["model"].as_str()), (Some("claude_cli"), Some("判定模型")));
-    let after = admin_chat(&world, USER_NAME).await;
-    let statuses: Vec<&str> = after["messages"][1]["proposals"].as_array().unwrap().iter().map(|p| p["status"].as_str().unwrap()).collect();
-    assert_eq!(statuses, ["confirmed", "confirmed"]);
-}
-
-#[tokio::test]
-async fn 管理员_忽略提议_确认时已经过期或节点不在线都如实失败() {
-    let world = World::new().await;
-    let (module, _, codes) = generated_module(&world, "语聊房").await;
-    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    let ask_for = |text: &'static str| {
-        let (app, mut h) = (world.app.clone(), review_headers(REVIEW_TOKEN));
-        h.push(("x-user-name", USER_NAME));
-        async move { request(&app, Method::POST, "/api/admin/messages", &h, json!({"message": text}).to_string()).await.0 }
-    };
-    // 第一轮：一条发起测试，一条新建模块
-    assert_eq!(ask_for("第一句").await, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(first)) = node_rx.recv().await else { panic!() };
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, answer(first.ask_id, "好", vec![
-        proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0]]})),
-        proposal("create_module", json!({"name": "支付"})),
-    ])).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    let props = chat["messages"][1]["proposals"].as_array().unwrap().clone();
-    let id_of = |kind: &str| props.iter().find(|p| p["kind"] == kind).unwrap()["id"].as_str().unwrap().to_string();
-    // 忽略：不执行，状态是 dismissed，之后再确认不行
-    let dismiss = id_of("create_module");
-    let mut dismiss_headers = WRITE_HEADERS.to_vec();
-    dismiss_headers.push(("x-user-name", USER_NAME));
-    let (status, _, _) = request(&world.app, Method::POST, &format!("/api/admin/proposals/{dismiss}/dismiss"), &dismiss_headers, "{}").await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(admin_post(&world, USER_NAME, format!("/api/admin/proposals/{dismiss}/confirm"), json!({})).await.0, StatusCode::NOT_FOUND);
-    let n: i64 = sqlx::query_scalar("select count(*) from modules where name = '支付'").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(n, 0);
-    // 确认前用例被人拒绝了：提议过期，如实失败，不建任务
-    sqlx::query("update test_cases set review_status = 'rejected' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{}/confirm", id_of("run_tests")), json!({})).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(text(&bytes).contains("过期"), "{}", text(&bytes));
-    let tasks: i64 = sqlx::query_scalar("select count(*) from tasks").fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(tasks, 0);
-    let st: String = sqlx::query_scalar("select status from admin_proposals where id = $1::uuid").bind(id_of("run_tests")).fetch_one(world.state.pool()).await.unwrap();
-    assert_eq!(st, "failed");
-    // 第二轮：用例恢复批准，但确认时节点已经断线：如实说节点不在线，不建任务
-    sqlx::query("update test_cases set review_status = 'approved' where module_id = $1").bind(module).execute(world.state.pool()).await.unwrap();
-    assert_eq!(ask_for("第二句").await, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(second)) = node_rx.recv().await else { panic!() };
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, answer(second.ask_id, "再来", vec![proposal("run_tests", json!({"module": "语聊房", "case_codes": [codes[0]]}))])).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    let id = chat["messages"].as_array().unwrap().last().unwrap()["proposals"][0]["id"].as_str().unwrap().to_string();
-    world.state.disconnect_fake_node_for_test(world.node).await;
-    let (status, bytes) = admin_post(&world, USER_NAME, format!("/api/admin/proposals/{id}/confirm"), json!({})).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert!(text(&bytes).contains("不在线"), "{}", text(&bytes));
-}
-
-#[tokio::test]
-async fn 管理员_回答失败如实显示_别的节点冒送的回答被忽略() {
-    let world = World::new().await;
-    let mut node_rx = world.state.connect_fake_node(world.node).await;
-    world.state.set_roles_report_for_test(world.node, planner_roles_report());
-    let mut h = review_headers(REVIEW_TOKEN);
-    h.push(("x-user-name", USER_NAME));
-    assert_eq!(request(&world.app, Method::POST, "/api/admin/messages", &h, json!({"message": "你好"}).to_string()).await.0, StatusCode::ACCEPTED);
-    let Some(protocol::ServerMsg::AdminAsk(ask)) = node_rx.recv().await else { panic!() };
-    // 别的节点送来对应这个提问的回答：忽略（提问还在等）
-    let intruder = Uuid::new_v4();
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), intruder, answer(ask.ask_id, "冒充", vec![])).await.unwrap();
-    assert!(admin_chat(&world, USER_NAME).await["pending"]["ask_id"].is_string(), "冒送的回答不能结束这次提问");
-    // 自己的节点回报失败（额度用完等）：原样显示原因，标成错误
-    let failed = protocol::AdminAnswer { ask_id: ask.ask_id, ok: false, reply: String::new(), proposals: vec![], error: "Claude 会员额度用完或被限流".into() };
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, failed).await.unwrap();
-    let chat = admin_chat(&world, USER_NAME).await;
-    let last = chat["messages"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(last["is_error"], true);
-    assert!(last["text"].as_str().unwrap().contains("额度用完"));
-    assert!(chat["pending"].is_null());
-    // 同一个回答再送一次：已经处理过，忽略
-    crate::admin::on_answer(world.state.pool(), world.state.admin_asks(), world.node, answer(ask.ask_id, "重复", vec![])).await.unwrap();
-    assert_eq!(admin_chat(&world, USER_NAME).await["messages"].as_array().unwrap().len(), 2);
-    // 别人看不到你的对话
-    sqlx::query("insert into users (name) values ('admin-peek')").execute(world.state.pool()).await.unwrap();
-    assert_eq!(admin_chat(&world, "admin-peek").await["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(node_of_run, world.node);
 }
 
 struct World {
@@ -1215,22 +1109,19 @@ impl World {
         let temp = TempPaths::with_config();
         let app = temp.app(state.clone());
         let node = Uuid::new_v4();
-        let caps = json!({"model_sources": [{"source": "claude_cli"}, {"source": "codex_exec"}]});
-        // 测试用户（只记名字）；节点属于该用户
-        let user: Uuid = sqlx::query_scalar("insert into users (name) values ('测试用户') returning id")
-            .fetch_one(state.pool())
-            .await
-            .unwrap();
-        sqlx::query("insert into nodes (id, caps, online, owner_user_id) values ($1,$2,true,$3)")
+        let caps = json!({"model_sources": [{"source": "claude_cli"}, {"source": "agy"}]});
+        // 测试用户：登录着的管理员
+        crate::test_support::login_as(state.pool(), "测试用户").await;
+        sqlx::query("update users set is_admin = true where name = '测试用户'").execute(state.pool()).await.unwrap();
+        sqlx::query("insert into nodes (id, caps, online) values ($1,$2,true)")
             .bind(node)
             .bind(caps)
-            .bind(user)
             .execute(state.pool())
             .await
             .unwrap();
         sqlx::query("insert into devices (node_id, serial, platform, status) values ($1,'测试设备','android','idle')")
             .bind(node).execute(state.pool()).await.unwrap();
-        let case = NewCase {
+        let case = NewCase { web_entry: None, web_url: None,
             code: "TC-04".into(),
             title: "切换选中状态".into(),
             level: "简单流程".into(),
@@ -1246,11 +1137,11 @@ impl World {
             note: String::new(),
             should_fail: false,
         };
-        let another = NewCase {
+        let another = NewCase { web_entry: None, web_url: None,
             code: "TC-05".into(),
             ..case.clone()
         };
-        let blocked = NewCase {
+        let blocked = NewCase { web_entry: None, web_url: None,
             code: "TC-07".into(),
             ..case.clone()
         };
@@ -1301,6 +1192,9 @@ mod reviews_api_tests;
 #[path = "scripts_api_tests.rs"]
 mod scripts_api_tests;
 
+#[path = "openai_proxy_tests.rs"]
+mod openai_proxy_tests;
+
 #[tokio::test]
 async fn 创建任务业务校验失败返回400及原因() {
     let world = World::new().await;
@@ -1308,7 +1202,7 @@ async fn 创建任务业务校验失败返回400及原因() {
     let (status, _, bytes) = browser_post(&world.app, "/api/tasks", body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(text(&bytes).contains("设备不支持该操作"));
-    sqlx::query("update nodes set caps = '{\"model_sources\":[{\"source\":\"codex_exec\"}]}'::jsonb where id = $1")
+    sqlx::query("update nodes set caps = '{\"model_sources\":[{\"source\":\"agy\"}]}'::jsonb where id = $1")
         .bind(world.node).execute(world.state.pool()).await.unwrap();
     let (status, _, bytes) =
         browser_post(&world.app, "/api/tasks", payload(world.node, &["TC-04"])).await;
@@ -1322,30 +1216,17 @@ async fn 创建任务业务校验失败返回400及原因() {
 }
 
 #[tokio::test]
-async fn 创建任务只能用自己的节点() {
+async fn 创建任务要登录账号() {
     let world = World::new().await;
-    let post_as = |token: Option<&'static str>, node: Uuid| {
-        let app = world.app.clone();
-        async move {
-            let mut headers = review_headers(REVIEW_TOKEN);
-            if let Some(token) = token {
-                headers.push(("x-user-name", token));
-            }
-            request(&app, Method::POST, "/api/tasks", &headers, payload(node, &["TC-04"]).to_string()).await.0
+    sqlx::query("insert into users (name) values ('nopass')").execute(world.state.pool()).await.unwrap();
+    for name in [None, Some("nobody"), Some("nopass")] {
+        let mut headers = review_headers(REVIEW_TOKEN);
+        if let Some(name) = name {
+            headers.push(("x-user-name", name));
         }
-    };
-    assert_eq!(post_as(None, world.node).await, StatusCode::UNAUTHORIZED, "没带个人令牌");
-    assert_eq!(post_as(Some("nobody"), world.node).await, StatusCode::UNAUTHORIZED, "令牌无效");
-    // 另一个用户拿自己的有效令牌，不能用别人的节点
-    let other_token = "other-name";
-    sqlx::query("insert into users (name) values ('other-name')")
-        .execute(world.state.pool())
-        .await
-        .unwrap();
-    assert_eq!(post_as(Some(other_token), world.node).await, StatusCode::FORBIDDEN, "不是自己的节点");
-    // 还没有属主的节点谁都不能用
-    sqlx::query("update nodes set owner_user_id = null where id = $1").bind(world.node).execute(world.state.pool()).await.unwrap();
-    assert_eq!(post_as(Some(USER_NAME), world.node).await, StatusCode::FORBIDDEN, "无属主节点");
+        let status = request(&world.app, Method::POST, "/api/tasks", &headers, payload(world.node, &["TC-04"]).to_string()).await.0;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{name:?}");
+    }
     let count: i64 = sqlx::query_scalar("select count(*) from tasks").fetch_one(world.state.pool()).await.unwrap();
     assert_eq!(count, 0, "被拒绝的请求不能留下任务");
 }
@@ -1373,7 +1254,7 @@ async fn 创建任务成功固定模型来源并可查询任务与run时间() {
     assert_eq!(detail["task_id"], json!(task));
     assert_eq!(
         detail["executor"],
-        json!({"source": "codex_exec", "model": "测试执行模型", "effort": "max"})
+        json!({"source": "agy", "model": "测试执行模型", "effort": "max"})
     );
     assert_eq!(
         detail["judge"],
@@ -1427,7 +1308,7 @@ async fn 任务列表判定计数与现有摘要同源() {
     let pool = world.state.pool();
     let task_id: Uuid = sqlx::query_scalar(
         "insert into tasks (project_id, node_id, executor, judge)
-         select id, $1, '{\"source\":\"codex_exec\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}'
+         select id, $1, '{\"source\":\"agy\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}'
          from projects where name = 'hafa' returning id",
     )
     .bind(world.node)
@@ -1479,7 +1360,7 @@ async fn 任务列表默认30条且按创建时间倒序() {
     let world = World::new().await;
     sqlx::query(
         "insert into tasks (project_id, node_id, executor, judge, created_at)
-         select p.id, $1, '{\"source\":\"codex_exec\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}',
+         select p.id, $1, '{\"source\":\"agy\",\"model\":null}', '{\"source\":\"claude_cli\",\"model\":null}',
                 now() - make_interval(secs => g.n)
          from projects p cross join generate_series(1, 31) g(n) where p.name = 'hafa'",
     )
@@ -2113,6 +1994,7 @@ async fn run详情返回有序步骤与逐条证据并过滤凭证字段() {
         pool,
         world.node,
         &JudgeDone {
+            cleanup_failed: false,
             run_id,
             final_result: FinalResult::Passed,
             judge_status: JudgeStatus::Completed,
@@ -2200,23 +2082,34 @@ fn 局域网模式下origin同样只认私有网段ip() {
 
 
 #[tokio::test]
-async fn 页面创建名字_要密码_重名拒绝_库里只存哈希() {
+async fn 管理员在页面建账号_别人建不了_重名拒绝_库里只存哈希() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
     let create = |name: &str, password: &str| json!({"name": name, "password": password}).to_string();
 
-    // 创建不需要复核口令
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, create("小明", "secret-123")).await;
+    // 没登录、登录的是普通账号：不能建账号
+    crate::test_support::login_as(state.pool(), "root").await;
+    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
+    crate::test_support::login_as(state.pool(), "normal").await;
+    let mut normal = WRITE_HEADERS.to_vec();
+    normal.push(("x-user-name", "normal"));
+    for headers in [WRITE_HEADERS.to_vec(), normal] {
+        let (status, _, _) = request(&app, Method::POST, "/api/users", &headers, create("小明", "secret-123")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let mut admin = WRITE_HEADERS.to_vec();
+    admin.push(("x-user-name", "root"));
+    let (status, _, _) = request(&app, Method::POST, "/api/users", &admin, create("小明", "secret-123")).await;
     assert_eq!(status, StatusCode::CREATED);
     let stored: String = sqlx::query_scalar("select password_hash from users where name = '小明'").fetch_one(state.pool()).await.unwrap();
     assert!(stored.starts_with("$argon2") && !stored.contains("secret-123"));
 
     // 重名 409；名字或密码不合格 400；GET 能列出名字
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, create("小明", "another-123")).await;
+    let (status, _, _) = request(&app, Method::POST, "/api/users", &admin, create("小明", "another-123")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     for (n, p) in [("", "secret-123"), ("带\n换行", "secret-123"), ("小红", "123")] {
-        let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, create(n, p)).await;
+        let (status, _, _) = request(&app, Method::POST, "/api/users", &admin, create(n, p)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{n:?}/{p:?}");
     }
     let (status, _, body) = request(&app, Method::GET, "/api/users", &[], "").await;
@@ -2224,32 +2117,26 @@ async fn 页面创建名字_要密码_重名拒绝_库里只存哈希() {
     assert!(String::from_utf8_lossy(&body).contains("小明"));
 }
 
+async fn post_credentials(app: &Router, path: &str, name: &str, password: &str) -> (StatusCode, HeaderMap, Bytes) {
+    request(app, Method::POST, path, &WRITE_HEADERS, json!({ "name": name, "password": password }).to_string()).await
+}
+
 #[tokio::test]
-async fn 创建名字时认领节点_只能认领没主人的_认领不成名字也不创建() {
+async fn 命令行建的第一个管理员能在页面建账号() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
-    let (free, owned) = (Uuid::new_v4(), Uuid::new_v4());
-    let someone: Uuid = sqlx::query_scalar("insert into users (name) values ('别人') returning id").fetch_one(state.pool()).await.unwrap();
-    for (id, owner) in [(free, None), (owned, Some(someone))] {
-        sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', true, now(), 'x', $2)")
-            .bind(id).bind(owner).execute(state.pool()).await.unwrap();
-    }
-    let body = |name: &str, node: Uuid| json!({"name": name, "password": "secret-123", "claim_node": node}).to_string();
-
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, body("小明", owned)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let n: i64 = sqlx::query_scalar("select count(*) from users where name = '小明'").fetch_one(state.pool()).await.unwrap();
-    assert_eq!(n, 0, "认领不成，名字不能留下");
-
-    let (status, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, body("小明", free)).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let owner: String = sqlx::query_scalar("select u.name from nodes n join users u on u.id = n.owner_user_id where n.id = $1").bind(free).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(owner, "小明");
+    let password = Uuid::new_v4().to_string();
+    assert!(users::create_admin(state.pool(), "root", &password).await.unwrap());
+    assert!(!users::create_admin(state.pool(), "root", &password).await.unwrap(), "重名不覆盖");
+    let token = login_token(&app, "root", &password).await;
+    let body = json!({ "name": "新人", "password": password }).to_string();
+    assert_eq!(request(&app, Method::POST, "/api/users", &session_headers("root", Some(&token)), body).await.0, StatusCode::CREATED);
 }
 
-async fn post_credentials(app: &Router, path: &str, name: &str, password: &str) -> (StatusCode, HeaderMap, Bytes) {
-    request(app, Method::POST, path, &WRITE_HEADERS, json!({ "name": name, "password": password }).to_string()).await
+/// 直接登记一个设了密码的账号（页面接口只有管理员能用）
+async fn register(state: &AppState, name: &str, password: &str) {
+    assert!(matches!(users::register_with_password(state.pool(), name, password).await.unwrap(), users::Register::Created));
 }
 
 async fn login_token(app: &Router, name: &str, password: &str) -> String {
@@ -2268,14 +2155,14 @@ fn session_headers<'a>(name: &'a str, token: Option<&'a str>) -> Vec<(&'static s
 }
 
 #[tokio::test]
-async fn 页面名字登录_失败提示一致_会话只存摘要且有效三十天() {
+async fn 页面名字登录_失败提示一致_会话只存摘要且有效一年() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     let wrong = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", "测试用户", &password).await.0, StatusCode::CREATED);
-    users::ensure_user(state.pool(), "节点用户").await.unwrap();
+    register(&state, "测试用户", &password).await;
+    sqlx::query("insert into users (name) values ('节点用户')").execute(state.pool()).await.unwrap();
 
     for (name, attempted) in [("不存在", &password), ("节点用户", &password), ("测试用户", &wrong)] {
         let (status, _, body) = post_credentials(&app, "/api/login", name, attempted).await;
@@ -2290,89 +2177,79 @@ async fn 页面名字登录_失败提示一致_会话只存摘要且有效三十
     assert!(body["name"] == "测试用户" && body.as_object().unwrap().len() == 2);
     let token = body["token"].as_str().unwrap();
     assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()));
-    let (name, stored, active, thirty_days): (String, String, bool, bool) = sqlx::query_as(
-        "select u.name, s.token_hash, s.expires_at > now(), s.expires_at = s.created_at + interval '720 hours'
+    let (name, stored, active, one_year): (String, String, bool, bool) = sqlx::query_as(
+        "select u.name, s.token_hash, s.expires_at > now(), s.expires_at = s.created_at + interval '8760 hours'
          from user_sessions s join users u on u.id = s.user_id",
     ).fetch_one(state.pool()).await.unwrap();
     assert_eq!(name, "测试用户");
     assert!(stored != token && stored == crate::secret_hash(token));
-    assert!(active && thirty_days);
+    assert!(active && one_year);
     assert!(login_token(&app, "测试用户", &password).await != token);
 }
 
 #[tokio::test]
-async fn 登录和管理员强制解除_失败按名字累计_五次后锁定_成功重置() {
+async fn 登录失败按名字累计_五次后锁定_别的名字不受影响() {
     let temp = TempPaths::with_config();
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     let wrong = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
-    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
-    let force = format!("/api/nodes/{}/force-release", Uuid::new_v4());
-
-    assert_eq!(post_credentials(&app, "/api/login", "root", &wrong).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(post_credentials(&app, &force, "root", &password).await.0, StatusCode::NOT_FOUND, "密码验证通过后才查节点");
-    for path in ["/api/login", &force, &force, "/api/login", &force] {
-        assert_eq!(post_credentials(&app, path, " root ", &wrong).await.0, StatusCode::FORBIDDEN);
+    for name in ["root", " root ", "root", " root ", "root"] {
+        assert_eq!(post_credentials(&app, "/api/login", name, &wrong).await.0, StatusCode::FORBIDDEN);
     }
-    for path in ["/api/login", &force] {
-        let (status, _, body) = post_credentials(&app, path, "root", &password).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(text(&body).contains("5 分钟"));
-    }
+    let (status, _, body) = post_credentials(&app, "/api/login", "root", &password).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(text(&body).contains("5 分钟"));
     assert_eq!(post_credentials(&app, "/api/login", "other", &password).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn 浏览器发起人_有密码须带同名会话_公开查看和无密码名字照常() {
+async fn 浏览器发起人_要用设了密码并登录着的账号_公开查看照常() {
     let temp = TempPaths::with_config();
     let state = with_token(test_state(config()).await, Some(REVIEW_TOKEN));
     let app = temp.app(state.clone());
-    let (node, legacy_node) = (Uuid::new_v4(), Uuid::new_v4());
-    let legacy_user = users::ensure_user(state.pool(), "node-user").await.unwrap();
-    for (id, owner) in [(node, None), (legacy_node, Some(legacy_user))] {
-        sqlx::query("insert into nodes (id, caps, owner_user_id) values ($1, '{}', $2)")
-            .bind(id).bind(owner).execute(state.pool()).await.unwrap();
-    }
+    let node = Uuid::new_v4();
+    sqlx::query("insert into nodes (id, caps) values ($1, '{}')").bind(node).execute(state.pool()).await.unwrap();
+    sqlx::query("insert into users (name) values ('node-user')").execute(state.pool()).await.unwrap();
     let password = Uuid::new_v4().to_string();
-    let signup = json!({ "name": "测试用户", "password": password, "claim_node": node });
-    assert_eq!(request(&app, Method::POST, "/api/users", &WRITE_HEADERS, signup.to_string()).await.0, StatusCode::CREATED);
-    assert_eq!(post_credentials(&app, "/api/users", "other", &password).await.0, StatusCode::CREATED);
+    for name in ["测试用户", "other"] {
+        register(&state, name, &password).await;
+    }
     let token = login_token(&app, "测试用户", &password).await;
     let other_token = login_token(&app, "other", &password).await;
-    let no_session = session_headers(USER_NAME, None);
-    let owner_session = session_headers(USER_NAME, Some(&token));
-    let release = format!("/api/nodes/{node}/release");
-
     let roles = format!("/api/nodes/{node}/roles");
-    let (status, _, body) = request(&app, Method::GET, &roles, &no_session, "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_body(&body), json!({ "online": false, "roles": [], "mine": false, "name_problem": users::NEED_LOGIN_MESSAGE, "unowned": false }));
-    let (status, _, body) = request(&app, Method::GET, &roles, &owner_session, "").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json_body(&body)["mine"], true);
+    let view = |headers: Vec<(&'static str, String)>| {
+        let (app, roles) = (app.clone(), roles.clone());
+        async move {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            json_body(&request(&app, Method::GET, &roles, &headers, "").await.2)
+        }
+    };
+    // 登录着：能用；不是管理员：不能改角色
+    let mine = view(vec![("x-user-name", USER_NAME.into()), ("x-user-token", token.clone())]).await;
+    assert_eq!((mine["mine"].as_bool(), mine["can_manage"].as_bool()), (Some(true), Some(false)));
+    let nopass = view(vec![("x-user-name", "node-user".into())]).await;
+    assert_eq!((nopass["mine"].as_bool(), nopass["name_problem"].as_str()), (Some(false), Some(users::NEED_PASSWORD_MESSAGE)));
 
     for (path, body) in [
-        (release.clone(), "{}".into()),
-        (CREATE_ROUTE.into(), payload(node, &["TC-04"]).to_string()),
-        (format!("/api/modules/{}/approve-reviewed", Uuid::new_v4()), "{}".into()),
+        (CREATE_ROUTE.to_string(), payload(node, &["TC-04"]).to_string()),
         (format!("/api/scripts/{}/regress", Uuid::new_v4()), json!({ "node_id": node }).to_string()),
-        ("/api/admin/messages".into(), json!({ "message": "你好" }).to_string()),
+        ("/api/groups".into(), json!({ "module_id": Uuid::new_v4() }).to_string()),
     ] {
-        let (status, _, body) = request(&app, Method::POST, &path, &no_session, body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
-        assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
+        // 没带会话、带别人的会话：要登录；没设密码的名字：要用设了密码的账号
+        for (headers, expected) in [
+            (session_headers(USER_NAME, None), users::NEED_LOGIN_MESSAGE),
+            (session_headers(USER_NAME, Some(&other_token)), users::NEED_LOGIN_MESSAGE),
+            (session_headers("node-user", None), users::NEED_PASSWORD_MESSAGE),
+        ] {
+            let (status, _, reply) = request(&app, Method::POST, &path, &headers, body.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(text(&reply), expected, "{path}");
+        }
     }
-    let (status, _, body) = request(&app, Method::POST, &release, &session_headers(USER_NAME, Some(&other_token)), "{}").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
-    assert_eq!(request(&app, Method::POST, &release, &owner_session, "{}").await.0, StatusCode::NO_CONTENT);
-
-    let legacy_release = format!("/api/nodes/{legacy_node}/release");
-    assert_eq!(request(&app, Method::POST, &legacy_release, &session_headers("node-user", None), "{}").await.0, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -2382,124 +2259,25 @@ async fn 会话注销和过期后都不能再用() {
     let app = temp.app(state.clone());
     let name = "browser-user";
     let password = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+    register(&state, name, &password).await;
     let token = login_token(&app, name, &password).await;
     let another = login_token(&app, name, &password).await;
     let signed_in = session_headers(name, Some(&token));
     let other_session = session_headers(name, Some(&another));
-    assert_eq!(request(&app, Method::GET, "/api/admin/chat", &signed_in, "").await.0, StatusCode::OK);
+    assert_eq!(request(&app, Method::GET, "/api/decisions", &signed_in, "").await.0, StatusCode::OK);
     for _ in 0..2 {
         assert_eq!(request(&app, Method::POST, "/api/logout", &signed_in, "{}").await.0, StatusCode::NO_CONTENT);
     }
-    let (status, _, body) = request(&app, Method::GET, "/api/admin/chat", &signed_in, "").await;
+    let (status, _, body) = request(&app, Method::GET, "/api/decisions", &signed_in, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
-    assert_eq!(request(&app, Method::GET, "/api/admin/chat", &other_session, "").await.0, StatusCode::OK);
+    assert_eq!(request(&app, Method::GET, "/api/decisions", &other_session, "").await.0, StatusCode::OK);
 
     sqlx::query("update user_sessions set expires_at = now() - interval '1 second' where token_hash = $1")
         .bind(crate::secret_hash(&another)).execute(state.pool()).await.unwrap();
-    let dismiss = format!("/api/admin/proposals/{}/dismiss", Uuid::new_v4());
-    let (status, _, body) = request(&app, Method::POST, &dismiss, &other_session, "{}").await;
+    let (status, _, body) = request(&app, Method::GET, "/api/decisions", &other_session, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(text(&body) == users::NEED_LOGIN_MESSAGE);
-}
-
-#[tokio::test]
-async fn 解除节点绑定_只有主人能解除_解除后没有主人() {
-    let temp = TempPaths::with_config();
-    let state = with_token(test_state(config()).await, Some(REVIEW_TOKEN));
-    let app = temp.app(state.clone());
-    let node = Uuid::new_v4();
-    let owner: Uuid = sqlx::query_scalar("insert into users (name) values ('测试用户') returning id").fetch_one(state.pool()).await.unwrap();
-    sqlx::query("insert into users (name) values ('别人')").execute(state.pool()).await.unwrap();
-    sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', true, now(), 'x', $2)")
-        .bind(node).bind(owner).execute(state.pool()).await.unwrap();
-    let path = format!("/api/nodes/{node}/release");
-    let as_user = |name: &'static str| {
-        let mut h = review_headers(REVIEW_TOKEN);
-        h.push(("x-user-name", name));
-        h
-    };
-
-    // 不是主人（别人 / 没填名字）：拒绝，绑定不变
-    for headers in [as_user("%E5%88%AB%E4%BA%BA"), review_headers(REVIEW_TOKEN)] {
-        let (status, _, _) = request(&app, Method::POST, &path, &headers, "{}").await;
-        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED, "{status}");
-    }
-    let still: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(still, Some(owner));
-
-    // 主人解除成功
-    let (status, _, _) = request(&app, Method::POST, &path, &as_user(USER_NAME), "{}").await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let after: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(after, None);
-}
-
-#[tokio::test]
-async fn 管理员强制解除节点绑定_要管理员账号和密码_不是主人也行() {
-    let temp = TempPaths::with_config();
-    let state = with_token(test_state(config()).await, Some(REVIEW_TOKEN));
-    let app = temp.app(state.clone());
-    let node = Uuid::new_v4();
-    let owner: Uuid = sqlx::query_scalar("insert into users (name) values ('别人') returning id").fetch_one(state.pool()).await.unwrap();
-    sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', false, now(), 'x', $2)")
-        .bind(node).bind(owner).execute(state.pool()).await.unwrap();
-    // 管理员 = 页面创建的名字 + is_admin（由运行服务端的人设置）；普通名字即使密码对也不行
-    let (s1, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, json!({"name": "root", "password": "right-pass1"}).to_string()).await;
-    let (s2, _, _) = request(&app, Method::POST, "/api/users", &WRITE_HEADERS, json!({"name": "normal", "password": "right-pass1"}).to_string()).await;
-    assert_eq!((s1, s2), (StatusCode::CREATED, StatusCode::CREATED));
-    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
-    let path = format!("/api/nodes/{node}/force-release");
-    let try_as = |name: &str, password: &str| json!({"name": name, "password": password}).to_string();
-
-    for (n, p) in [("root", "wrong-pass1"), ("normal", "right-pass1"), ("nobody", "right-pass1")] {
-        let (status, _, _) = request(&app, Method::POST, &path, &WRITE_HEADERS, try_as(n, p)).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{n}");
-    }
-    let still: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(still, Some(owner));
-
-    let (status, _, _) = request(&app, Method::POST, "/api/nodes/00000000-0000-0000-0000-000000000000/force-release", &WRITE_HEADERS, try_as("root", "right-pass1")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = request(&app, Method::POST, &path, &WRITE_HEADERS, try_as("root", "right-pass1")).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let after: Option<Uuid> = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(node).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(after, None);
-}
-
-#[tokio::test]
-async fn 认领节点_没主人才能认领_别人的不能抢_要先说明是谁() {
-    let temp = TempPaths::with_config();
-    let state = test_state(config()).await;
-    let app = temp.app(state.clone());
-    let (free, taken) = (Uuid::new_v4(), Uuid::new_v4());
-    sqlx::query("insert into users (name) values ('测试用户')").execute(state.pool()).await.unwrap();
-    let other: Uuid = sqlx::query_scalar("insert into users (name) values ('别人') returning id").fetch_one(state.pool()).await.unwrap();
-    for (id, owner) in [(free, None), (taken, Some(other))] {
-        sqlx::query("insert into nodes (id, caps, online, last_seen, secret_hash, owner_user_id) values ($1, '{}', true, now(), 'x', $2)")
-            .bind(id).bind(owner).execute(state.pool()).await.unwrap();
-    }
-    let mut me = WRITE_HEADERS.to_vec();
-    me.push(("x-user-name", USER_NAME));
-    let free_path = format!("/api/nodes/{free}/claim");
-
-    // 没说明是谁：401，节点仍没主人
-    let (status, _, _) = request(&app, Method::POST, &free_path, &WRITE_HEADERS, "{}").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // 查看时告诉前端「没有主人，可认领」
-    let (_, _, body) = request(&app, Method::GET, &format!("/api/nodes/{free}/roles"), &[("x-user-name", USER_NAME)], "").await;
-    assert!(String::from_utf8_lossy(&body).contains("\"unowned\":true"), "{}", String::from_utf8_lossy(&body));
-    // 认领成功，再认领一次也成功（已经是自己的）
-    for _ in 0..2 {
-        let (status, _, _) = request(&app, Method::POST, &free_path, &me, "{}").await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-    }
-    // 别人的节点不能抢
-    let (status, _, _) = request(&app, Method::POST, &format!("/api/nodes/{taken}/claim"), &me, "{}").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let owner: Uuid = sqlx::query_scalar("select owner_user_id from nodes where id = $1").bind(taken).fetch_one(state.pool()).await.unwrap();
-    assert_eq!(owner, other);
 }
 
 #[tokio::test]
@@ -2514,9 +2292,9 @@ async fn 每个岗位最多三个角色() {
     };
     let judge = |id: &str| role_json(id, "judge", "agy", "m");
     // 3 个判定员：校验通过（节点离线所以 409）；4 个：直接 400
-    let (status, _, bytes) = post(vec![role_json("e", "executor", "codex_exec", "m"), judge("j1"), judge("j2"), judge("j3")]).await;
+    let (status, _, bytes) = post(vec![role_json("e", "executor", "agy", "m"), judge("j1"), judge("j2"), judge("j3")]).await;
     assert_eq!(status, StatusCode::CONFLICT, "{}", text(&bytes));
-    let (status, _, bytes) = post(vec![role_json("e", "executor", "codex_exec", "m"), judge("j1"), judge("j2"), judge("j3"), judge("j4")]).await;
+    let (status, _, bytes) = post(vec![role_json("e", "executor", "agy", "m"), judge("j1"), judge("j2"), judge("j3"), judge("j4")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{}", text(&bytes));
 }
 
@@ -2528,12 +2306,13 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     let all = json_body(&bytes);
-    assert_eq!(all["total"], 4);
+    assert_eq!(all["total"], 10);
     let codes: Vec<_> = all["rows"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap().to_string()).collect();
-    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity"]);
+    assert_eq!(codes, ["role_limit", "device_retry", "stuck_detect", "account_identity", "casegen", "account_source", "group_roster", "roles", "openai", "projects"], "默认每页 10 条，正好一页");
     assert_eq!(all["rows"][0]["item_count"], 5);
-    // 账号身份只建类型、不预置任何身份：身份全由管理员在配置里添加
+    // 用户类型只建类型、不预置任何选项：全由管理员在配置里添加；用户来源预置自然用户、投流用户
     assert_eq!(all["rows"][3]["item_count"], 0);
+    assert_eq!(all["rows"][5]["item_count"], 2);
 
     // 按编码、名称搜索；% 和 _ 当普通字符，不当通配符
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?code=retry", &[], "").await;
@@ -2543,10 +2322,10 @@ async fn 参数配置_一级列表能搜索分页_二级详情带配置项() {
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?code=%25", &[], "").await;
     assert_eq!(json_body(&bytes)["total"], 0, "% 不是通配符");
 
-    // 分页：每页 2 条，第 2 页还有 2 条；每页条数超上限会被收到 100
+    // 分页：每页 2 条，共 10 条，第 2 页有 2 条；每页条数超上限会被收到 100
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page=2&page_size=2", &[], "").await;
     let page = json_body(&bytes);
-    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(4), 2));
+    assert_eq!((page["total"].clone(), page["rows"].as_array().unwrap().len()), (json!(10), 2));
     let (_, _, bytes) = request(&world.app, Method::GET, "/api/configs?page_size=100000", &[], "").await;
     assert_eq!(json_body(&bytes)["page_size"], 100);
 
@@ -2573,7 +2352,7 @@ async fn 参数配置_只有登录的管理员能改_值里不能有密码或密
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
@@ -2647,11 +2426,11 @@ async fn 参数配置_只有登录的管理员能改_值里不能有密码或密
 #[tokio::test]
 async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证_被引用的身份不能删() {
     let temp = TempPaths::with_config();
-    let state = test_state(config()).await;
+    let state = crate::test_support::test_state_with_accounts(config(), Some(crate::accounts::AccountKey::from_hex(&"ab".repeat(32)).unwrap()), "debug").await;
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
@@ -2671,45 +2450,109 @@ async fn 账号身份_只能用参数配置里的身份_账号列表不含凭证
     let key = crate::accounts::AccountKey::from_hex(&"ab".repeat(32)).unwrap();
     crate::accounts::import_accounts(
         state.pool(), &key, "身份项目", "debug",
-        &[crate::accounts::NewAccount { username: "synthetic-user@x.invalid".into(), password: "synthetic-pass-9!".into(), nickname: "合成昵称".into(), tags: vec![], device_serial: None, identity: None }],
+        &[crate::accounts::NewAccount { username: "synthetic-user@x.invalid".into(), password: "synthetic-pass-9!".into(), nickname: "合成昵称".into(), tags: vec![], device_serial: None, identities: vec![] }],
     )
     .await
     .unwrap();
 
-    // 账号列表只有元数据，没有用户名、密码、密文
+    // 账号列表：用户名明文，密码只说「已配置」，密码和密文永远不出现
     let (status, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
     assert_eq!(status, StatusCode::OK);
     let body = text(&bytes);
-    assert!(body.contains("合成昵称"));
-    for leaked in ["synthetic-user", "synthetic-pass", "username", "password", "_enc"] {
+    for leaked in ["synthetic-pass", "_enc", "\"password\""] {
         assert!(!body.contains(leaked), "账号列表不能带出 {leaked}");
     }
+    assert_eq!(json_body(&bytes)[0]["password_set"], json!(true));
+    assert_eq!(json_body(&bytes)[0]["username"], json!("synthetic-user@x.invalid"), "用户名明文展示");
     let id = json_body(&bytes)[0]["id"].as_str().unwrap().to_string();
-    let path = format!("/api/account-pool/{id}/identity");
+    let path = format!("/api/account-pool/{id}/identities");
 
     // 配置里还没有任何身份：谁也不能把账号设成某个身份（不写死身份）
-    assert_eq!(admin(path.clone(), json!({"identity": "host"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host"]})).await.0, StatusCode::BAD_REQUEST);
 
     // 管理员在参数配置里加身份后才能选；普通名字改不了
     let item = json!({"name": "主播", "code": "host", "value": "host"});
     assert_eq!(admin("/api/configs/account_identity/items".into(), item).await.0, StatusCode::CREATED);
-    assert_eq!(post(path.clone(), json!({"identity": "host"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(admin(path.clone(), json!({"identity": "host"})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(post(path.clone(), json!({"identities": ["host"]}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host"]})).await.0, StatusCode::NO_CONTENT);
     let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
-    assert_eq!(json_body(&bytes)[0]["identity"], json!("host"));
-    assert_eq!(admin(format!("/api/account-pool/{}/identity", Uuid::new_v4()), json!({"identity": null})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&bytes)[0]["identities"], json!(["host"]));
+    // 一个账号可以有多个身份（主播兼公会长）；去重、必须都在配置里
+    let guild = json!({"name": "公会长", "code": "guild", "value": "guild"});
+    assert_eq!(admin("/api/configs/account_identity/items".into(), guild).await.0, StatusCode::CREATED);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host", "guild", "host"]})).await.0, StatusCode::NO_CONTENT);
+    let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
+    assert_eq!(json_body(&bytes)[0]["identities"], json!(["guild", "host"]));
+    assert_eq!(admin(path.clone(), json!({"identities": ["host", "ghost"]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(path.clone(), json!({"identities": ["host"]})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(format!("/api/account-pool/{}/identities", Uuid::new_v4()), json!({"identities": []})).await.0, StatusCode::NOT_FOUND);
 
     // 身份还被账号用着：不能删、不能停用
     let (_, _, bytes) = request(&app, Method::GET, "/api/configs/account_identity", &[], "").await;
-    let item_id = json_body(&bytes)["items"]["rows"][0]["id"].as_i64().unwrap();
+    let item_id = json_body(&bytes)["items"]["rows"].as_array().unwrap().iter().find(|r| r["code"] == "host").unwrap()["id"].as_i64().unwrap();
     let delete = format!("/api/configs/account_identity/items/{item_id}/delete");
     let update = format!("/api/configs/account_identity/items/{item_id}/update");
     assert_eq!(admin(delete.clone(), json!({})).await.0, StatusCode::CONFLICT);
     assert_eq!(admin(update, json!({"name": "主播", "value": "host", "status": "disabled"})).await.0, StatusCode::CONFLICT);
 
     // 清掉账号上的身份后就能删
-    assert_eq!(admin(path, json!({"identity": null})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(path, json!({"identities": []})).await.0, StatusCode::NO_CONTENT);
     assert_eq!(admin(delete, json!({})).await.0, StatusCode::NO_CONTENT);
+
+    // 账号类型（自然用户 / 投流用户）：来自参数配置，迁移已预置 natural / ad；只有管理员能改
+    let source_path = format!("/api/account-pool/{id}/source");
+    assert_eq!(json_body(&request(&app, Method::GET, "/api/account-pool", &[], "").await.2)[0]["source"], json!(null), "默认没标类型");
+    assert_eq!(post(source_path.clone(), json!({"source": "ad"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(source_path.clone(), json!({"source": "没有的类型"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(source_path.clone(), json!({"source": "ad"})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(json_body(&request(&app, Method::GET, "/api/account-pool", &[], "").await.2)[0]["source"], json!("ad"));
+    assert_eq!(admin(format!("/api/account-pool/{}/source", Uuid::new_v4()), json!({"source": null})).await.0, StatusCode::NOT_FOUND);
+    // 类型还被账号用着：不能删
+    let (_, _, bytes) = request(&app, Method::GET, "/api/configs/account_source", &[], "").await;
+    let ad_id = json_body(&bytes)["items"]["rows"].as_array().unwrap().iter().find(|r| r["code"] == "ad").unwrap()["id"].as_i64().unwrap();
+    assert_eq!(admin(format!("/api/configs/account_source/items/{ad_id}/delete"), json!({})).await.0, StatusCode::CONFLICT);
+    assert_eq!(admin(source_path, json!({"source": null})).await.0, StatusCode::NO_CONTENT);
+
+    // 新增账号、改密码、删账号：只有管理员；密码只写不回显
+    let create = json!({"username": "guild-1@x.invalid", "password": "pw-new-1!", "identities": [], "source": "natural"});
+    assert_eq!(post("/api/account-pool".into(), create.clone(), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": " ", "password": "x"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "a@x.invalid", "password": "x", "identities": ["没有的身份"]})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin("/api/account-pool".into(), create.clone()).await.0, StatusCode::CREATED);
+    // 用户名不能重复：同名（前后空格不算）直接拒绝，原账号的密码和身份保持不变
+    let dup = json!({"username": " guild-1@x.invalid ", "password": "pw-other", "identities": []});
+    assert_eq!(admin("/api/account-pool".into(), dup).await.0, StatusCode::CONFLICT);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "synthetic-user@x.invalid", "password": "pw-other"})).await.0, StatusCode::CONFLICT, "导入的老账号同名也不能重复");
+    let (_, _, bytes) = request(&app, Method::GET, "/api/account-pool", &[], "").await;
+    let rows = json_body(&bytes);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert!(rows.as_array().unwrap().iter().any(|r| r["username"] == json!("guild-1@x.invalid") && r["source"] == json!("natural")), "新增时可以直接选类型");
+    assert!(!text(&bytes).contains("pw-new-1"));
+    let new_id = rows.as_array().unwrap().iter().find(|r| r["username"] == json!("guild-1@x.invalid")).unwrap()["id"].as_str().unwrap().to_string();
+
+    // 新建项目：只有管理员；重名 409；账号可以放进指定项目的账号池，项目不存在 404
+    assert_eq!(post("/api/projects".into(), json!({"name": "需求29"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin("/api/projects".into(), json!({"name": "a/b"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin("/api/projects".into(), json!({"name": " 需求29 "})).await.0, StatusCode::CREATED);
+    assert_eq!(admin("/api/projects".into(), json!({"name": "需求29"})).await.0, StatusCode::CONFLICT);
+    let names: Vec<String> = json_body(&request(&app, Method::GET, "/api/projects", &[], "").await.2).as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+    assert!(names.iter().any(|n| n == "需求29"), "新项目出现在项目列表里：{names:?}");
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "p29@x.invalid", "password": "pw-29", "project": "没有的项目"})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(admin("/api/account-pool".into(), json!({"username": "p29@x.invalid", "password": "pw-29", "project": "需求29"})).await.0, StatusCode::CREATED);
+    let rows = json_body(&request(&app, Method::GET, "/api/account-pool", &[], "").await.2);
+    assert_eq!(rows.as_array().unwrap().iter().find(|r| r["username"] == json!("p29@x.invalid")).unwrap()["project"], json!("需求29"));
+    let p29 = rows.as_array().unwrap().iter().find(|r| r["username"] == json!("p29@x.invalid")).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(admin(format!("/api/account-pool/{p29}/delete"), json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(post(format!("/api/account-pool/{new_id}/password"), json!({"password": "pw-2"}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/password"), json!({"password": " "})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/password"), json!({"password": "pw-2"})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(format!("/api/account-pool/{}/password", Uuid::new_v4()), json!({"password": "pw-2"})).await.0, StatusCode::NOT_FOUND);
+    // 取出来的密码确实换成了新的
+    let (stored,): (Vec<u8>,) = sqlx::query_as("select password_enc from test_accounts where id = $1").bind(Uuid::parse_str(&new_id).unwrap()).fetch_one(state.pool()).await.unwrap();
+    assert_eq!(crate::accounts::decrypt(&key, Uuid::parse_str(&new_id).unwrap(), &stored).unwrap(), "pw-2");
+    assert_eq!(post(format!("/api/account-pool/{new_id}/delete"), json!({}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/delete"), json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(format!("/api/account-pool/{new_id}/delete"), json!({})).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -2724,7 +2567,7 @@ async fn 参数配置_岗位上限读配置_写坏了用默认值() {
     };
     let judge = |id: &str| role_json(id, "judge", "agy", "m");
     let base = |judges: &[&str]| {
-        let mut v = vec![role_json("e", "executor", "codex_exec", "m")];
+        let mut v = vec![role_json("e", "executor", "agy", "m")];
         v.extend(judges.iter().map(|id| judge(id)));
         v
     };
@@ -2752,7 +2595,7 @@ async fn 参数配置_导入导出_整体校验_跳过或覆盖() {
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
     for name in ["root", "other"] {
-        assert_eq!(post_credentials(&app, "/api/users", name, &password).await.0, StatusCode::CREATED);
+        register(&state, name, &password).await;
     }
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
@@ -2826,7 +2669,7 @@ async fn 参数配置_节点运行参数读配置_已知配置写入时就限制
     let app = temp.app(state.clone());
     let pool = state.pool();
     let password = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", "root", &password).await.0, StatusCode::CREATED);
+    register(&state, "root", &password).await;
     sqlx::query("update users set is_admin = true where name = 'root'").execute(pool).await.unwrap();
     let token = login_token(&app, "root", &password).await;
 
@@ -2851,7 +2694,7 @@ async fn 参数配置_节点运行参数读配置_已知配置写入时就限制
     assert_eq!(update("max_attempts", "device_retry", "2").await.0, StatusCode::NO_CONTENT);
     assert_eq!(update("stuck_n", "stuck_detect", "5").await.0, StatusCode::NO_CONTENT);
     assert_eq!(update("keep", "stuck_detect", "12").await.0, StatusCode::NO_CONTENT);
-    assert_eq!(crate::configs::runtime_params(pool).await, protocol::SetParams { device_retry: 2, stuck_n: 5, stuck_keep: 12 });
+    assert_eq!(crate::configs::runtime_params(pool).await, protocol::SetParams { device_retry: 2, stuck_n: 5, stuck_keep: 12, casegen_timeout_s: 1800 });
 
     // 重试次数超过项目规则的 3 次、不是整数、卡住次数太小：写入时就 400，库里不变
     for (item, ty, value) in [("max_attempts", "device_retry", "4"), ("max_attempts", "device_retry", "abc"), ("stuck_n", "stuck_detect", "1"), ("judge", "role_limit", "0")] {
@@ -2877,7 +2720,7 @@ async fn 参数配置_流程模板的值要是岗位到角色名的_json() {
     let state = test_state(config()).await;
     let app = temp.app(state.clone());
     let password = Uuid::new_v4().to_string();
-    assert_eq!(post_credentials(&app, "/api/users", "root", &password).await.0, StatusCode::CREATED);
+    register(&state, "root", &password).await;
     sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
     let token = login_token(&app, "root", &password).await;
     let post = |path: &'static str, body: Value| {
@@ -2912,18 +2755,18 @@ async fn 角色岗位_ui走查要看图_只有_claude_和_codex_能当() {
         let (app, path) = (world.app.clone(), path.clone());
         async move { request(&app, Method::POST, &path, &headers, set_roles_body(json!(roles))).await.0 }
     };
-    // Claude、Codex 能当：校验通过，节点离线所以 409
-    for source in ["claude_cli", "codex_exec"] {
+    // Claude 能当：校验通过，节点离线所以 409
+    for source in ["claude_cli"] {
         assert_eq!(post(vec![role_json("u", "ui_review", source, "m")]).await, StatusCode::CONFLICT, "{source}");
     }
-    // agy 的图片输入还没验证、deepseek 没有运行器：400
-    for source in ["agy", "deepseek"] {
+    // agy 的图片输入还没验证、deepseek 没有运行器、Codex 已停用、OpenAI 的模型还没填价格：400
+    for source in ["agy", "deepseek", "codex_exec", "openai_api"] {
         assert_eq!(post(vec![role_json("u", "ui_review", source, "m")]).await, StatusCode::BAD_REQUEST, "{source}");
     }
     // 岗位上限读参数配置里的 ui_review：改成 1 后第二个就 400
     let pool = world.state.pool();
     sqlx::query("update config_items set value = '1' where code = 'ui_review'").execute(pool).await.unwrap();
-    let two = vec![role_json("u1", "ui_review", "claude_cli", "m"), role_json("u2", "ui_review", "codex_exec", "m")];
+    let two = vec![role_json("u1", "ui_review", "claude_cli", "m"), role_json("u2", "ui_review", "claude_cli", "m")];
     assert_eq!(post(two).await, StatusCode::BAD_REQUEST);
 }
 
@@ -2981,7 +2824,7 @@ async fn 模块详情_ui图增删_用例csv往返_录屏列表() {
     assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/csv"));
     let exported = String::from_utf8(body.to_vec()).unwrap();
     assert!(exported.starts_with('\u{feff}'), "带 BOM，Excel 能直接打开");
-    assert!(exported.contains("CSV-1,充值成功,app,高") && exported.contains("CSV-2,H5 活动页,h5"), "{exported}");
+    assert!(exported.contains("CSV-1,充值成功,安卓 App,,高") && exported.contains("CSV-2,H5 活动页,安卓网页,App 内"), "{exported}");
     assert!(exported.contains("\"点充值\n选 6 元\n确认\"") && exported.contains("未执行"));
     // 导出的文件直接再导入：内容没变，一条都不更新
     let (_, _, bytes) = browser_post(&world.app, &import, json!({"csv": exported})).await;
@@ -2995,7 +2838,7 @@ async fn 模块详情_ui图增删_用例csv往返_录屏列表() {
     let before: i64 = sqlx::query_scalar("select count(*) from test_cases").fetch_one(pool).await.unwrap();
     for (bad, want) in [
         ("编号,标题,步骤,预期\r\nOK-1,好,点一下,成功\r\nBAD-2,没步骤,,成功\r\n", "第 3 行：步骤不能为空"),
-        ("编号,标题,运行环境,步骤,预期\r\nOK-1,好,ios,点,成功\r\n", "运行环境只能是"),
+        ("编号,标题,运行环境,步骤,预期\r\nOK-1,好,电视,点,成功\r\n", "端只能是"),
         ("编号,标题,步骤,预期\r\nTC-04,占别人的编号,点,成功\r\n", "已经被别的模块"),
         ("编号,标题,步骤,预期\r\nPW-1,有密码,输入密码：hunter2,成功\r\n", "明文密码"),
         ("标题,步骤\r\n缺列,点\r\n", "缺少这些列"),
@@ -3043,7 +2886,7 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     let body = json!({
         "code": "PROF-01",
         "title": "修改昵称",
-        "run_env": "app",
+        "targets": ["android_app"],
         "level": "高",
         "preconditions": ["已登录"],
         "steps": ["进入编辑页", "输入新昵称"],
@@ -3066,7 +2909,7 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     let update_path = format!("{base}/PROF-01/update");
     let update_body = json!({
         "title": "修改昵称",
-        "run_env": "app",
+        "targets": ["android_app"],
         "level": "高",
         "preconditions": ["已登录"],
         "steps": ["进入编辑页", "输入新昵称"],
@@ -3076,11 +2919,24 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     assert_eq!((status, json_body(&bytes)), (StatusCode::OK, json!({"updated": false, "version": 1})));
     let mut changed = update_body.clone();
     changed["title"] = json!("修改昵称与签名");
-    changed["run_env"] = json!("h5");
+    changed["targets"] = json!(["android_app", "android_web"]);
+    changed["web_entry"] = json!("url");
+    changed["web_url"] = json!("/act/1");
     let (status, _, bytes) = browser_post(&world.app, &update_path, changed).await;
     assert_eq!((status, json_body(&bytes)), (StatusCode::OK, json!({"updated": true, "version": 2})));
     let other_update = format!("/api/modules/{other_module}/cases/PROF-01/update");
     assert_eq!(browser_post(&world.app, &other_update, update_body).await.0, StatusCode::NOT_FOUND);
+
+    let (_, _, bytes) = request(&world.app, Method::GET, &base, &[], "").await;
+    let row = &json_body(&bytes)[0];
+    assert_eq!((row["targets"].clone(), row["web_entry"].clone(), row["web_url"].clone(), row["latest_runs"].clone()), (json!(["android_app", "android_web"]), json!("url"), json!("/act/1"), json!([])));
+
+    // 项目测试链接：能存能读，不收带账号的地址
+    let settings = "/api/projects/hafa/settings";
+    let (status, _, bytes) = browser_post(&world.app, settings, json!({"web_url": "https://u:p@t.example.com"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", text(&bytes));
+    assert_eq!(browser_post(&world.app, settings, json!({"web_url": "https://t.example.com/h5"})).await.0, StatusCode::OK);
+    assert_eq!(json_body(&request(&world.app, Method::GET, settings, &[], "").await.2), json!({"web_url": "https://t.example.com/h5"}));
 
     // 4. 删除无历史执行的用例 → 物理删除
     let (status, _, bytes) = browser_post(&world.app, &format!("{base}/PROF-01/delete"), json!({})).await;
@@ -3104,3 +2960,255 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     let (run_status, _, _) = request(&world.app, Method::GET, &format!("/api/runs/{}", run_ids[0]), &[], "").await;
     assert_eq!(run_status, StatusCode::OK, "归档用例不能损坏历史执行记录");
 }
+
+/// 假的 OpenAI 接口：按顺序返回给定的状态码和正文，并记下收到的次数。
+async fn fake_openai(replies: Vec<(u16, Value)>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let router = Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = replies[n.min(replies.len() - 1)].clone();
+            async move { (StatusCode::from_u16(status).unwrap(), axum::Json(body)) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, hits)
+}
+
+#[tokio::test]
+async fn openai角色_只有管理员能改_到上限不调用_按人记账_任何地方不出现密钥() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+    const KEY: &str = "sk-test-synthetic0000000000";
+    let temp = TempPaths::with_config();
+    let state = crate::test_support::test_state(config()).await;
+    let app = temp.app(state.clone());
+    let password = Uuid::new_v4().to_string();
+    for name in ["root", "other"] {
+        register(&state, name, &password).await;
+    }
+    sqlx::query("update users set is_admin = true where name = 'root'").execute(state.pool()).await.unwrap();
+    let (admin_token, other_token) = (login_token(&app, "root", &password).await, login_token(&app, "other", &password).await);
+    let post = |path: String, body: Value, name: &'static str, token: String| {
+        let app = app.clone();
+        async move {
+            let mut headers = WRITE_HEADERS.to_vec();
+            headers.push(("x-user-name", name));
+            headers.push(("x-user-token", token.as_str()));
+            let (status, _, bytes) = request(&app, Method::POST, &path, &headers, body.to_string()).await;
+            (status, text(&bytes).to_string())
+        }
+    };
+    let admin = |path: String, body: Value| post(path, body, "root", admin_token.clone());
+    let overview = || async {
+        let (status, _, bytes) = request(&app, Method::GET, "/api/openai", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!text(&bytes).contains("sk-"), "总览不能带出 Key");
+        json_body(&bytes)
+    };
+
+    let usage = json!({"input_tokens": 1000, "output_tokens": 500});
+    let ok = json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}], "usage": usage});
+    let quota = json!({"error": {"code": "insufficient_quota", "message": format!("quota exceeded for {KEY}")}});
+    let (url, hits) = fake_openai(vec![(200, ok), (429, quota)]).await;
+    let key_file = temp.root.join("openai.key");
+    state.set_openai_settings(crate::openai::OpenAiSettings { base_url: url, key_file: key_file.clone(), base_url_file: None });
+
+    let role = json!({"name": "组长", "slot": "planner", "model": "test-model", "input_usd_per_m": 2.0, "output_usd_per_m": 10.0, "max_output_tokens": 1000});
+    assert_eq!(post("/api/openai/roles".into(), role.clone(), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post("/api/openai/cap".into(), json!({"monthly_cap_usd": 5}), "other", other_token.clone()).await.0, StatusCode::FORBIDDEN);
+    let mut pasted = role.clone();
+    pasted["model"] = json!(KEY);
+    assert_eq!(admin("/api/openai/roles".into(), pasted).await.0, StatusCode::BAD_REQUEST, "Key 不能贴进模型名");
+    let (status, body) = admin("/api/openai/roles".into(), role).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    let check = format!("/api/openai/roles/{id}/check");
+
+    // 没有 Key 文件、权限太宽、没设上限：都不发请求
+    assert_eq!(overview().await["key_configured"], json!(false));
+    assert_eq!(admin(check.clone(), json!({})).await.0, StatusCode::CONFLICT);
+    std::fs::write(&key_file, format!("{KEY}\n")).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::CONFLICT && body.contains("chmod 600"), "{body}");
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(overview().await["key_configured"], json!(true));
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::CONFLICT && body.contains("上限"), "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 设了上限后真的调用一次，费用记在发起人名下：1000×2/百万 + 500×10/百万 = 0.007
+    assert_eq!(admin("/api/openai/cap".into(), json!({"monthly_cap_usd": 1})).await.0, StatusCode::NO_CONTENT);
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::OK && body.contains("\"ok\""), "{body}");
+    let view = overview().await;
+    assert_eq!(view["month_spent_usd"], json!(0.007));
+    assert_eq!(view["by_user"][0]["name"], json!("root"));
+    assert_eq!(view["roles"][0]["check_status"], json!("ok"));
+
+    // 额度用完：如实记下，不重试、不扣费，错误里没有 Key
+    let (status, body) = admin(check.clone(), json!({})).await;
+    assert!(status == StatusCode::OK && body.contains("quota_exhausted") && !body.contains("sk-"), "{body}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(overview().await["month_spent_usd"], json!(0.007));
+    let stored: String = sqlx::query_scalar("select coalesce(string_agg(error, ''), '') || (select check_detail from server_roles) from api_usage").fetch_one(state.pool()).await.unwrap();
+    assert!(stored.contains("quota") && !stored.contains("sk-"), "{stored}");
+
+    // 上限快到了：这次最多要花的超过剩余，就不发请求
+    assert_eq!(admin("/api/openai/cap".into(), json!({"monthly_cap_usd": 0.008})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(check.clone(), json!({})).await.0, StatusCode::CONFLICT);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 群上限单独卡
+    assert_eq!(admin("/api/openai/cap".into(), json!({"monthly_cap_usd": 100})).await.0, StatusCode::NO_CONTENT);
+    let role = crate::openai::load_role(state.pool(), id.parse().unwrap()).await.unwrap().unwrap();
+    let user_id = crate::users::user_by_name(state.pool(), "other").await.unwrap().unwrap();
+    let call = crate::openai::Call { user_id, role: &role, group: Some(crate::openai::GroupCap { group_id: Uuid::new_v4(), cap_micro: 1 }), instructions: "a", input: "b", max_output_tokens: 256 };
+    let settings = state.openai_settings();
+    assert!(matches!(crate::openai::call(state.pool(), &settings, call).await, Err(crate::openai::CallError::Refused(m)) if m.contains("本群")));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 删除后不能再检测
+    assert_eq!(admin(format!("/api/openai/roles/{id}/delete"), json!({})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(admin(check, json!({})).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn 群成员必须是人或ai_且不能同时绑两种角色() {
+    let state = test_state(config()).await;
+    let pool = state.pool();
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('chk') returning id").fetch_one(pool).await.unwrap();
+    let user: Uuid = crate::test_support::login_as(pool, "丙").await;
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1, 'm') returning id").bind(project).fetch_one(pool).await.unwrap();
+    let group: Uuid = sqlx::query_scalar("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3) returning id").bind(project).bind(module).bind(user).fetch_one(pool).await.unwrap();
+    // 人没有 user_id → 拒绝
+    assert!(sqlx::query("insert into group_members (group_id, kind, name, post) values ($1,'human','x','chair')").bind(group).execute(pool).await.is_err());
+    // AI 绑了节点角色，再绑服务端角色 → 拒绝
+    let role: Uuid = sqlx::query_scalar("insert into server_roles (name, slot, model, input_price_micro, output_price_micro, max_output_tokens) values ('r','planner','m',1,1,1000) returning id").fetch_one(pool).await.unwrap();
+    assert!(sqlx::query("insert into group_members (group_id, kind, name, post, node_role_id, server_role_id) values ($1,'ai','x','lead','r1',$2)").bind(group).bind(role).execute(pool).await.is_err());
+    // 只绑一种 → 通过
+    sqlx::query("insert into group_members (group_id, kind, name, post, server_role_id) values ($1,'ai','组长','lead',$2)").bind(group).bind(role).execute(pool).await.unwrap();
+    // 同一模块不能有两个群；不能建没有模块的群
+    assert!(sqlx::query("insert into groups (project_id, creator_user_id) values ($1,$2)").bind(project).bind(user).execute(pool).await.is_err());
+    assert!(sqlx::query("insert into groups (project_id, module_id, creator_user_id) values ($1,$2,$3)").bind(project).bind(module).bind(user).execute(pool).await.is_err());
+}
+
+#[tokio::test]
+async fn 模块群接口_只有建群人能操作_消息带密钥不保存_查看公开() {
+    let temp = TempPaths::with_config();
+    let state = test_state(config()).await;
+    let app = temp.app(state.clone());
+    let password = Uuid::new_v4().to_string();
+    for name in ["owner", "other"] {
+        register(&state, name, &password).await;
+    }
+    let (owner, other) = (login_token(&app, "owner", &password).await, login_token(&app, "other", &password).await);
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('g') returning id").fetch_one(state.pool()).await.unwrap();
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1,'登录') returning id").bind(project).fetch_one(state.pool()).await.unwrap();
+    let post = |path: String, body: Value, name: &'static str, token: String| {
+        let app = app.clone();
+        async move {
+            let mut headers = WRITE_HEADERS.to_vec();
+            headers.push(("x-user-name", name));
+            headers.push(("x-user-token", token.as_str()));
+            let (status, _, bytes) = request(&app, Method::POST, &path, &headers, body.to_string()).await;
+            (status, text(&bytes).to_string())
+        }
+    };
+
+    let (status, body) = post("/api/groups".into(), json!({"module_id": module}), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+    // 再组一次不重复建人；别人不能接管
+    assert_eq!(post("/api/groups".into(), json!({"module_id": module}), "owner", owner.clone()).await.0, StatusCode::CREATED);
+    assert_eq!(post("/api/groups".into(), json!({"module_id": module}), "other", other.clone()).await.0, StatusCode::CONFLICT);
+    let (status, _, bytes) = request(&app, Method::GET, &format!("/api/groups/{id}"), &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let view = json_body(&bytes);
+    // 主席 + 组长、两个测试员、评审员 + 三个需求分析员
+    assert_eq!(view["members"].as_array().unwrap().len(), 8);
+
+    let say = format!("/api/groups/{id}/messages");
+    let control = format!("/api/groups/{id}/control");
+    assert_eq!(post(say.clone(), json!({"text": "开始"}), "other", other.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(control.clone(), json!({"run": true, "budget_turns": 5}), "other", other.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(say.clone(), json!({"text": "用 sk-abcdefghijklmnopqrstuvwx 调一下"}), "owner", owner.clone()).await.0, StatusCode::BAD_REQUEST);
+    let (status, body) = post(say, json!({"text": "账号用 {{account.password}}，先摸清登录密码流程"}), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // 还没设预算：不自动推进
+    assert!(body.contains("还没设"), "{body}");
+    // 成员都没绑模型：如实说没人能说话
+    let (status, body) = post(control, json!({"run": true, "budget_turns": 5}), "owner", owner).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("没有绑好模型"), "{body}");
+}
+
+#[tokio::test]
+async fn 群里的提议_只有建群人能确认或忽略_确认后执行并在群里留话_不能重复确认() {
+    let temp = TempPaths::with_config();
+    let state = test_state(config()).await;
+    let app = temp.app(state.clone());
+    let pool = state.pool();
+    let password = Uuid::new_v4().to_string();
+    for name in ["owner", "other"] {
+        register(&state, name, &password).await;
+    }
+    let (owner, other) = (login_token(&app, "owner", &password).await, login_token(&app, "other", &password).await);
+    let project: Uuid = sqlx::query_scalar("insert into projects (name) values ('g') returning id").fetch_one(pool).await.unwrap();
+    let module: Uuid = sqlx::query_scalar("insert into modules (project_id, name) values ($1, '充值') returning id").bind(project).fetch_one(pool).await.unwrap();
+    let post = |path: String, name: &'static str, token: String| {
+        let app = app.clone();
+        async move {
+            let mut headers = WRITE_HEADERS.to_vec();
+            headers.push(("x-user-name", name));
+            headers.push(("x-user-token", token.as_str()));
+            let (status, _, bytes) = request(&app, Method::POST, &path, &headers, "{}".to_string()).await;
+            (status, text(&bytes).to_string())
+        }
+    };
+    let (status, body) = {
+        let mut headers = WRITE_HEADERS.to_vec();
+        headers.push(("x-user-name", "owner"));
+        headers.push(("x-user-token", owner.as_str()));
+        let (status, _, bytes) = request(&app, Method::POST, "/api/groups", &headers, json!({"module_id": module}).to_string()).await;
+        (status, text(&bytes).to_string())
+    };
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let group: Uuid = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let message: Uuid = sqlx::query_scalar("insert into group_messages (group_id, author_kind, text) values ($1,'system','提议') returning id").bind(group).fetch_one(pool).await.unwrap();
+    let propose = |kind: &'static str, args: Value| async move {
+        sqlx::query_scalar::<_, Uuid>("insert into group_actions (group_id, message_id, kind, args) values ($1,$2,$3,$4) returning id").bind(group).bind(message).bind(kind).bind(args).fetch_one(pool).await.unwrap()
+    };
+    let create = propose("generate_cases", json!({"module": "充值"})).await;
+    let confirm = format!("/api/groups/{group}/actions/{create}/confirm");
+    assert_eq!(post(confirm.clone(), "other", other.clone()).await.0, StatusCode::FORBIDDEN);
+    let (status, body) = post(confirm.clone(), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("open_generate"), "{body}");
+    let note: bool = sqlx::query_scalar("select exists(select 1 from group_messages where group_id = $1 and author_kind = 'system' and text like '主席确认了提议「给模块「充值」生成用例」：%')").bind(group).fetch_one(pool).await.unwrap();
+    assert!(note);
+    assert_eq!(post(confirm, "owner", owner.clone()).await.0, StatusCode::NOT_FOUND, "不能重复确认");
+
+    // 过期的提议：确认时如实失败
+    let stale = propose("run_tests", json!({"module": "充值", "case_codes": ["GEN-zzzzzz-01"]})).await;
+    let (status, body) = post(format!("/api/groups/{group}/actions/{stale}/confirm"), "owner", owner.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.contains("提议已经过期"), "{body}");
+    let st: String = sqlx::query_scalar("select status from group_actions where id = $1").bind(stale).fetch_one(pool).await.unwrap();
+    assert_eq!(st, "failed");
+
+    let generate = propose("generate_cases", json!({"module": "充值"})).await;
+    let dismiss = format!("/api/groups/{group}/actions/{generate}/dismiss");
+    assert_eq!(post(dismiss.clone(), "other", other).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(dismiss.clone(), "owner", owner.clone()).await.0, StatusCode::NO_CONTENT);
+    let st: String = sqlx::query_scalar("select status from group_actions where id = $1").bind(generate).fetch_one(pool).await.unwrap();
+    assert_eq!(st, "dismissed");
+    assert_eq!(post(dismiss, "owner", owner).await.0, StatusCode::NOT_FOUND);
+}
+

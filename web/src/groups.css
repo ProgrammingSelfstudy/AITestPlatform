@@ -1,0 +1,66 @@
+/* 群聊页：消息流 + 右侧档案和成员。复用 theme.css 变量 */
+.grp-page { display: flex; flex-direction: column; gap: 12px; }
+.grp-card { padding: 12px 16px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-surface); color: var(--text-primary); }
+.grp-card h3 { margin: 0 0 8px; font-size: 14px; }
+.grp-card h3:not(:first-child) { margin-top: 14px; }
+.grp-empty { text-align: center; padding: 32px 16px; }
+.grp-muted { font-size: 12.5px; color: var(--text-secondary); }
+.grp-center { margin: auto; }
+.grp-wrap { overflow-wrap: anywhere; white-space: pre-wrap; }
+
+.grp-stages { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.grp-stages li { padding: 2px 12px; font-size: 12.5px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--text-secondary); }
+.grp-stages li.is-current { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.grp-state { margin-top: 8px; font-size: 13px; overflow-wrap: anywhere; }
+
+.grp-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 18px; }
+.grp-meter { display: grid; grid-template-columns: 76px 1fr auto; align-items: center; gap: 8px; font-size: 12.5px; }
+.grp-meter progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.grp-meter.is-full .grp-meter-text { color: var(--st-unc-fg); font-weight: 600; }
+.grp-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 12px; }
+.grp-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-secondary); }
+.grp-controls .ant-select { min-width: 140px; }
+.grp-buttons { display: flex; gap: 8px; }
+
+.grp-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 12px; align-items: start; }
+.grp-main, .grp-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.grp-chat { display: flex; flex-direction: column; gap: 10px; min-height: 280px; max-height: 68vh; overflow-y: auto; padding: 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--bg-canvas); }
+.grp-msg { padding: 10px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-surface); color: var(--text-primary); }
+.grp-msg.is-human { background: var(--accent-soft); border-color: var(--accent); }
+.grp-msg.is-system { border-style: dashed; }
+.grp-msg.is-to-chair { border-color: var(--st-unc-fg); box-shadow: inset 0 0 0 1px var(--st-unc-fg); }
+.grp-msg.is-error { color: var(--st-fail-fg); background: var(--st-fail-bg); border-color: var(--st-fail-fg); }
+.grp-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; font-size: 12px; color: var(--text-muted); }
+.grp-meta strong { color: var(--text-primary); }
+.grp-at { padding: 0 6px; border-radius: 6px; color: var(--accent); background: var(--accent-soft); }
+.grp-text { font-size: 14px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.grp-evidence { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.grp-shots { display: flex; gap: 8px; overflow-x: auto; margin-top: 8px; }
+.grp-shots a { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; color: var(--text-secondary); }
+.grp-shots img { height: 150px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
+.grp-link { margin-left: 8px; padding: 0; border: none; background: none; font: inherit; font-size: 12.5px; color: var(--accent); cursor: pointer; }
+.grp-actions { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 12.5px; }
+.grp-status { margin-left: 8px; color: var(--text-secondary); }
+.grp-status.is-pending { color: var(--st-unc-fg); }
+.grp-status.is-failed, .grp-status.is-rejected { color: var(--st-fail-fg); }
+.grp-answer { display: flex; align-items: flex-end; gap: 8px; margin-top: 6px; }
+
+.grp-composer { display: flex; flex-direction: column; gap: 8px; }
+.grp-send { display: flex; align-items: flex-end; gap: 10px; }
+.grp-send .ant-input { flex: 1; }
+
+.grp-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.grp-side .ant-select { width: 100%; margin-top: 4px; }
+.grp-dossier { margin: 0; font-size: 13px; }
+.grp-dossier dt { font-weight: 600; margin-top: 8px; }
+.grp-dossier dd { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-secondary); }
+
+.grp-decisions { border-color: var(--st-unc-fg); }
+.grp-decisions li { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+.grp-kind { padding: 0 8px; font-size: 12px; border-radius: 999px; color: var(--st-unc-fg); background: var(--st-unc-bg); }
+.grp-kind.is-blocking { color: var(--st-fail-fg); background: var(--st-fail-bg); }
+
+@media (max-width: 960px) {
+  .grp-layout { grid-template-columns: 1fr; }
+  .grp-chat { max-height: none; }
+}
