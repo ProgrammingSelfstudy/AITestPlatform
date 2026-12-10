@@ -288,29 +288,48 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
             // 配置了 Python 自动化脚本就接页面发起的回归：每台在线设备（adb 手机、已启动的 iOS 模拟器）各开一个轮询，
-            // 服务端只把这台设备能跑的端（以及指定了这台设备的请求）派给它。设了 HAFA_DEVICE_ALLOW 时安卓手机只用名单里的
+            // 服务端只把这台设备能跑的端（以及指定了这台设备的请求）派给它。设了 HAFA_DEVICE_ALLOW 时只用名单里的设备（安卓和模拟器一样）。
+            // 设备拔掉或模拟器关掉后停掉它的轮询；连续两轮都看不到才停，列设备出错的那轮不算，免得一次抖动打断正在跑的回归
             if !rc.python.is_empty() {
                 let allow = allow.clone();
                 tokio::spawn(async move {
-                    let mut started = std::collections::HashSet::new();
+                    let allowed = |s: &String| allow.is_empty() || allow.contains(s);
+                    let mut polling: std::collections::HashMap<String, (tokio::task::JoinHandle<()>, u8)> = std::collections::HashMap::new();
                     loop {
-                        let mut serials: Vec<String> = match device::list_devices().await {
-                            Ok(list) => list.into_iter().filter(|d| d.state == "device").map(|d| d.serial).filter(|s| allow.is_empty() || allow.contains(s)).collect(),
+                        let android = match device::list_devices().await {
+                            Ok(list) => Some(list.into_iter().filter(|d| d.state == "device").map(|d| d.serial).filter(|s| allowed(s)).collect::<Vec<_>>()),
                             Err(e) => {
                                 tracing::warn!("列设备失败：{e}");
-                                vec![]
+                                None
                             }
                         };
-                        serials.extend(device::ios_sim::list_booted().await.into_iter().map(|s| s.udid));
+                        let complete = android.is_some();
+                        let mut serials = android.unwrap_or_default();
+                        serials.extend(device::ios_sim::list_booted().await.into_iter().map(|s| s.udid).filter(|s| allowed(s)));
+                        if complete {
+                            polling.retain(|serial, (handle, misses)| {
+                                if serials.contains(serial) {
+                                    *misses = 0;
+                                    return true;
+                                }
+                                *misses += 1;
+                                if *misses < 2 {
+                                    return true;
+                                }
+                                tracing::info!("设备 {serial} 已不在线，停止接收它的回归");
+                                handle.abort();
+                                false
+                            });
+                        }
                         for serial in serials {
-                            if started.contains(&serial) {
+                            if polling.contains_key(&serial) {
                                 continue;
                             }
                             match check_config(Some(serial.clone())) {
                                 Ok(check) => {
                                     tracing::info!("接收页面发起的回归，设备 {serial}");
-                                    started.insert(serial);
-                                    tokio::spawn(node::regress_poll::serve(check, std::time::Duration::from_secs(5)));
+                                    let handle = tokio::spawn(node::regress_poll::serve(check, std::time::Duration::from_secs(5)));
+                                    polling.insert(serial, (handle, 0));
                                 }
                                 // node_id 要等节点第一次连上服务端才有：下一轮再试
                                 Err(error) => tracing::info!("暂时不能接收页面发起的回归，稍后重试：{error:#}"),

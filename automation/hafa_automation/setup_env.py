@@ -609,6 +609,14 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001  任何没预料到的错误都要作为事件报出来，且不能泄露凭证
         emit("error", msg=f"{type(e).__name__}: {e}", code="exception")
         return EXIT_STEP
+    finally:
+        # iOS：前置准备用完就关掉 Appium 会话，别留着和接下来的执行员 / 脚本抢同一个 WebDriverAgent
+        close = getattr(ui.dev, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001  收尾失败不影响前置结果
+                pass
 
 
 if __name__ == "__main__":

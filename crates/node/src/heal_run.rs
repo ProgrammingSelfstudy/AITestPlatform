@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::scriptgen_run::read_trace;
-use crate::selfcheck_run::{authed, environment_failure, run_pytest, scrub, tail, write_package, CheckConfig};
+use crate::selfcheck_run::{authed, environment_failure, run_pytest, scrub, tail, write_package, CheckConfig, RemoveOnDrop};
 
 pub struct HealConfig {
     pub check: CheckConfig,
@@ -149,9 +149,10 @@ pub async fn heal_script(cfg: &HealConfig, script_id: Uuid) -> anyhow::Result<Re
     // 3. 新证据：在本节点手机上重跑一遍。
     std::fs::create_dir_all(&check.work_dir).context("无法创建自愈工作目录")?;
     let root = write_package(&check.work_dir, &script.files)?;
+    let cleanup = RemoveOnDrop(root.clone());
     let rerun = run_pytest(check, &root, &script.target, script_id, "heal").await;
     let elements = read_elements(&root);
-    let _ = std::fs::remove_dir_all(&root);
+    drop(cleanup);
     let (code, output) = rerun?;
     if let Some(marker) = environment_failure(&output) {
         bail!("{marker}，属于环境问题，这次失败没有分诊。原始输出：\n{}", scrub(check, &tail(&output)));

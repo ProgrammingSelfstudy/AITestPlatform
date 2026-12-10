@@ -69,9 +69,7 @@ def setup(step) -> None:
     # 第一次连 Appium 建会话就要十几二十秒，等得太短会把正常的页面当成「认不出来」
     ui.wait_for_any((_WELCOME, setup_env.tab("Mine")) + _HOME_MARKS, 45)
     if ui.find(setup_env.tab("Mine"), exact=True):
-        step("页面已登录，先退出登录")
-        if not run_shared("logout", step):
-            setup_env.logout()
+        _log_out(step)
     elif not ui.find(_WELCOME, exact=True):
         try:
             dev.reset_web_state()
@@ -82,11 +80,24 @@ def setup(step) -> None:
             step(f"页面认不出来，清网页数据失败（{str(e)[-120:]}），已重新打开测试链接")
         ui.wait_for_any((_WELCOME, setup_env.tab("Mine")) + _HOME_MARKS, 30)
         if ui.find(setup_env.tab("Mine"), exact=True):
-            step("页面已登录，先退出登录")
-            if not run_shared("logout", step):
-                setup_env.logout()
+            _log_out(step)
     step("停在欢迎页", ui.wait_for(_WELCOME, 15))
     step("页面处于测试环境", ensure_test_env(dev))
+
+
+def _log_out(step) -> None:
+    """已登录：先用脚本库的公共退出登录脚本，没有就用手写流程。公共脚本失败（多半是网页改版）不直接报错，
+    改为清网页数据退出：不然旧脚本一失效，连修它的新版本都没法自检（准备环境这步就过不去）。"""
+    from . import setup_env
+
+    step("页面已登录，先退出登录")
+    outcome = run_shared("logout", step, fallback_ok=True)
+    if outcome is None:
+        setup_env.logout()
+    elif outcome is False:
+        ui.dev.reset_web_state()
+        step("已清掉网页数据退出登录（公共退出登录脚本没跑通）")
+        ui.wait_for_any((_WELCOME,) + _HOME_MARKS, 30)
 
 
 def teardown(step) -> None:
@@ -104,13 +115,17 @@ def shared_label(kind: str) -> str | None:
     return label.read_text(encoding="utf-8").strip() if label.is_file() else kind
 
 
-def run_shared(kind: str, step, creds: dict | None = None, account_id: str | None = None, timeout: int = 300) -> bool:
-    """跑脚本库里的公共流程脚本（kind 是 login / logout）。没有获准的脚本返回 False；脚本失败直接报步骤失败。
+def run_shared(kind: str, step, creds: dict | None = None, account_id: str | None = None, timeout: int = 300,
+               fallback_ok: bool = False) -> bool | None:
+    """跑脚本库里的公共流程脚本（kind 是 login / logout）。
+
+    没有获准的脚本：fallback_ok 时返回 None，否则返回 False（老调用方按「没跑」处理）。
+    跑通返回 True。脚本失败：默认直接报步骤失败（退出）；fallback_ok 时如实记一笔并返回 False，由调用方兜底。
 
     在单独的 pytest 进程里跑，插件处于「公共流程」模式（不做 setup / teardown）；凭证只经 stdin 交过去。"""
     label = shared_label(kind)
     if label is None:
-        return False
+        return None if fallback_ok else False
     name = {"login": "登录", "logout": "退出登录"}[kind]
     root = Path(os.environ["HAFA_SHARED_DIR"]) / kind
     env = {k: v for k, v in os.environ.items() if k != "HAFA_ARTIFACT_DIR"}
@@ -128,11 +143,15 @@ def run_shared(kind: str, step, creds: dict | None = None, account_id: str | Non
             [sys.executable, "-m", "pytest", "-p", "hafa_automation.pytest_plugin", "-p", "no:cacheprovider", "-q", "--strict-markers", "generated"],
             cwd=root, env=env, input=json.dumps(creds) if creds is not None and account_id else "", capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        step(f"公共{name}脚本（{label}）超过 {timeout} 秒没跑完", False)
-        return True
+        step(f"公共{name}脚本（{label}）超过 {timeout} 秒没跑完" + ("，改用兜底" if fallback_ok else ""), fallback_ok)
+        return False if fallback_ok else True
     # 上报文字由 setup_env 的 emit 把凭证换成占位符
     tail = (done.stdout + done.stderr).strip()[-1200:]
-    step(f"用脚本库的公共{name}脚本（{label}）" + ("完成" if done.returncode == 0 else f"失败，退出码 {done.returncode}：\n{tail}"), done.returncode == 0)
+    ok = done.returncode == 0
+    if not ok and fallback_ok:
+        step(f"用脚本库的公共{name}脚本（{label}）失败，退出码 {done.returncode}，改用兜底：\n{tail}")
+        return False
+    step(f"用脚本库的公共{name}脚本（{label}）" + ("完成" if ok else f"失败，退出码 {done.returncode}：\n{tail}"), ok)
     return True
 
 

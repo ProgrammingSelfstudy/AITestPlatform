@@ -2922,8 +2922,17 @@ async fn 模块用例_单条新增编辑删除_有历史执行时归档保留证
     changed["targets"] = json!(["android_app", "android_web"]);
     changed["web_entry"] = json!("url");
     changed["web_url"] = json!("/act/1");
-    let (status, _, bytes) = browser_post(&world.app, &update_path, changed).await;
+    let (status, _, bytes) = browser_post(&world.app, &update_path, changed.clone()).await;
     assert_eq!((status, json_body(&bytes)), (StatusCode::OK, json!({"updated": true, "version": 2})));
+    // 只改公共流程标记：记下了，但不是内容变化，版本不升（已通过的执行和已获准的脚本不该被当成「用例已变更」）
+    let mut flagged = changed.clone();
+    flagged["shared_flow"] = json!("logout");
+    let (status, _, bytes) = browser_post(&world.app, &update_path, flagged).await;
+    assert_eq!((status, json_body(&bytes)), (StatusCode::OK, json!({"updated": true, "version": 2})), "{}", text(&bytes));
+    let flow: Option<String> = sqlx::query_scalar("select shared_flow from test_cases where code = 'PROF-01' and status != 'archived'").fetch_one(pool).await.unwrap();
+    assert_eq!(flow.as_deref(), Some("logout"));
+    let (status, _, bytes) = browser_post(&world.app, &update_path, changed).await;
+    assert_eq!((status, json_body(&bytes)), (StatusCode::OK, json!({"updated": true, "version": 2})), "取消标记同样不升版本");
     let other_update = format!("/api/modules/{other_module}/cases/PROF-01/update");
     assert_eq!(browser_post(&world.app, &other_update, update_body).await.0, StatusCode::NOT_FOUND);
 

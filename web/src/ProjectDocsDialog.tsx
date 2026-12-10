@@ -70,7 +70,7 @@ export default function ProjectDocsDialog({ project, onClose }: { project: strin
     }
     setBusy(true);
     setError(null);
-    const batch = crypto.randomUUID();
+    const batch = newBatchId();
     for (const row of rows.filter((r) => r.state === "ready" || r.state === "error")) {
       update(row.key, { state: "sending", note: "" });
       try {
@@ -172,4 +172,15 @@ export default function ProjectDocsDialog({ project, onClose }: { project: strin
       />
     </Modal>
   );
+}
+
+/** 一次上传的批次号。`crypto.randomUUID()` 只在 HTTPS / localhost 下有，局域网 HTTP 访问时没有；
+ *  `crypto.getRandomValues` 哪里都能用，拿它拼一个 v4 UUID。 */
+export function newBatchId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }

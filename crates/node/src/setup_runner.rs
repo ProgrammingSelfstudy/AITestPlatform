@@ -53,6 +53,8 @@ pub struct SetupSpec {
     /// 用例要求手机已在本人房间里：登录后先开播（见 `needs_own_room`）
     pub open_room: bool,
     pub force_login: bool,
+    /// 登录类用例（起始状态是「未登录」）：退出手机上已有的登录，停在登录页；不登录、不开房（`--logout`）
+    pub logout: bool,
     pub timeout: Duration,
     /// 传给脚本的基础环境变量（HOME、PATH 等），其余一概不传
     pub base_env: Vec<(String, String)>,
@@ -91,6 +93,7 @@ impl SetupSpec {
             keep_room: false,
             open_room: false,
             force_login: false,
+            logout: false,
             timeout: Duration::from_secs(600),
             base_env: std::env::vars().filter(|(k, _)| keep.contains(&k.as_str())).collect(),
         }
@@ -104,6 +107,11 @@ impl SetupSpec {
         } else {
             if let Some(c) = &self.case {
                 a.extend(["--case".into(), c.clone()]);
+            }
+            if self.logout {
+                // 起始状态是未登录：账号不交给 setup（由脚本或执行员自己输入），只要求先退出
+                a.push("--logout".into());
+                return a;
             }
             match &self.account {
                 Some(acc) => a.extend(["--account-id".into(), acc.id.clone(), "--credentials-stdin".into()]),

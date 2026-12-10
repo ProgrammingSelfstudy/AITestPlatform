@@ -289,6 +289,13 @@ impl RealExecutor {
         s.force_login = true;
         // 走查要自己摸登录流程时：账号不交给 setup，只留作脱敏和注入清单
         let mut held = None;
+        // 登录类用例（起始状态是未登录）：setup 先退出手机上已有的登录、停在登录页，不登录也不开房；
+        // 不管有没有领账号都这样，否则旧账号还登着，用例一开始就不成立
+        if a.self_login {
+            s.logout = true;
+            s.open_room = false;
+            s.force_login = false;
+        }
         if let Some(lease_id) = a.lease_id {
             match self.fetch_account(lease_id, rep.node_id(), send).await {
                 Ok(account) if a.self_login => held = Some(account),
@@ -429,7 +436,15 @@ impl RealExecutor {
         // 通用模式的前置准备不处理登录：领到账号的用例，让执行员先退出手机上已有的登录，再用邮箱登录本次的账号
         let walkthrough = a.kind == RunKind::Walkthrough;
         let login_first = c.setup_mode == SetupMode::Generic && !secrets.is_empty() && !a.self_login;
-        let case = if login_first { agent::prompts::with_email_login(&a.case) } else { a.case.clone() };
+        // 通用模式的前置准备只启动应用、不处理登录：登录类用例让执行员先退出已有登录，再做用例自己的步骤
+        let logout_first = c.setup_mode == SetupMode::Generic && web.is_none() && a.self_login;
+        let case = if login_first {
+            agent::prompts::with_email_login(&a.case)
+        } else if logout_first {
+            agent::prompts::with_logout_first(&a.case)
+        } else {
+            a.case.clone()
+        };
         let mut limits = a.limits.clone();
         if login_first {
             limits.max_steps += agent::prompts::LOGIN_EXTRA_STEPS;

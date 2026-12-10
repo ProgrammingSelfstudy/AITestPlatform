@@ -348,19 +348,25 @@ pub(crate) struct SharedQuery {
 
 /// `GET /api/node/shared-scripts?script_id=|run_id=`：节点在前置准备里要调的公共流程脚本（登录、退出登录），
 /// 按脚本或执行所属的项目和端取已获准版本。还没有获准版本的不返回，节点就用自动化层手写的流程兜底。
+/// 正在测的就是某个公共流程用例本身（如自检新版退出登录脚本）时，不下发这个流程：旧版失效时不能靠旧版准备环境，否则修不了自己。
 pub(crate) async fn shared_scripts(State(state): State<ApiState>, Query(q): Query<SharedQuery>, request: Request) -> Result<Json<serde_json::Value>, Failure> {
     crate::node_identity(&state.app, request.headers()).await.map_err(|status| (status, String::new()))?;
     let pool = state.app.pool();
-    let found: Option<(Uuid, String)> = match (q.script_id, q.run_id) {
-        (Some(id), None) => sqlx::query_as("select c.project_id, s.target from scripts s join test_cases c on c.id = s.case_id where s.id = $1").bind(id).fetch_optional(pool).await,
-        (None, Some(id)) => sqlx::query_as("select t.project_id, r.target from runs r join tasks t on t.id = r.task_id where r.id = $1").bind(id).fetch_optional(pool).await,
+    let found: Option<(Uuid, String, Option<String>)> = match (q.script_id, q.run_id) {
+        (Some(id), None) => sqlx::query_as("select c.project_id, s.target, c.shared_flow from scripts s join test_cases c on c.id = s.case_id where s.id = $1").bind(id).fetch_optional(pool).await,
+        (None, Some(id)) => sqlx::query_as(
+            "select t.project_id, r.target, c.shared_flow from runs r join tasks t on t.id = r.task_id left join test_cases c on c.id = r.case_id where r.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await,
         _ => return Err(fail(StatusCode::BAD_REQUEST, "script_id 和 run_id 给且只给一个")),
     }
     .map_err(|e| internal(&e))?;
-    let (project_id, target) = found.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这个脚本或执行"))?;
+    let (project_id, target, own_flow) = found.ok_or_else(|| fail(StatusCode::NOT_FOUND, "没有这个脚本或执行"))?;
     let flows = scripts::shared_flows(pool, project_id, &target).await.map_err(|e| internal(&e))?;
     let mut out = serde_json::Map::new();
-    for (flow, code, approved) in flows {
+    for (flow, code, approved) in flows.into_iter().filter(|(flow, _, _)| own_flow.as_deref() != Some(flow.as_str())) {
         out.insert(flow, serde_json::json!({"id": approved.id, "version": approved.version, "case_code": code, "files": approved.files}));
     }
     Ok(Json(serde_json::Value::Object(out)))
