@@ -1135,9 +1135,11 @@ async fn 走查自己登录时_setup_不拿账号() {
     let http = FakeHttp::new(lease, node, StatusCode::OK, body).await;
     let msgs = f.setup_messages(node, Some(http), r#"set -eu
 if [ "$1" = '--teardown' ]; then echo '{"type":"done","phase":"teardown"}'; exit 0; fi
-test "$3" = '--skip-login'
+test "$3" = '--logout'
+test "$#" = 3
 test -z "$(cat)"
 echo '{"type":"done","phase":"setup"}'
 "#).await;
+    // 自己摸登录流程要从未登录开始：setup 只先退出（--logout），不拿账号、不开房、不强制登录
     assert!(matches!(msgs.last(), Some(NodeMsg::JudgeDone(_))), "{msgs:?}");
 }

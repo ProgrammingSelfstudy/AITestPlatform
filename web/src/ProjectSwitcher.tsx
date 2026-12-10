@@ -2,7 +2,7 @@ import { Select } from "antd";
 import { useEffect, useState } from "react";
 import { fetchProjects, type ProjectSummary } from "./api";
 import NewProjectModal from "./NewProjectModal";
-import { currentProject, setCurrentProject } from "./project";
+import { currentProject, PROJECT_EVENT, setCurrentProject } from "./project";
 
 const NEW = "__new__";
 
@@ -12,8 +12,14 @@ export default function ProjectSwitcher() {
   const [creating, setCreating] = useState(false);
   const project = currentProject();
 
-  useEffect(() => {
+  const reload = () => {
     fetchProjects().then(setProjects).catch(() => setProjects([]));
+  };
+  // 新建、切换项目后（别的页面也可能新建）和每次展开下拉都重新读，列表不会漏掉新项目
+  useEffect(() => {
+    reload();
+    window.addEventListener(PROJECT_EVENT, reload);
+    return () => window.removeEventListener(PROJECT_EVENT, reload);
   }, []);
 
   // 列表里没有当前项目（比如还没读到）时也要显示它
@@ -28,6 +34,7 @@ export default function ProjectSwitcher() {
         style={{ minWidth: 140 }}
         value={project}
         onChange={(v) => (v === NEW ? setCreating(true) : setCurrentProject(v))}
+        onOpenChange={(open) => open && reload()}
         options={[
           ...names.map((n) => {
             const cases = projects.find((p) => p.name === n)?.cases;

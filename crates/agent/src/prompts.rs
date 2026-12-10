@@ -207,6 +207,19 @@ pub fn with_email_login(case: &CaseSpec) -> CaseSpec {
     c
 }
 
+/// 登录类用例（起始状态是「未登录」）在通用模式下的前置：前置准备不处理登录，执行员先**退出手机上已有的登录**、停在登录页，
+/// 再做用例自己的步骤（用例自己会输入 {{account.xxx}} 登录）。
+pub fn with_logout_first(case: &CaseSpec) -> CaseSpec {
+    let mut c = case.clone();
+    c.preconditions = std::iter::once("这是登录类用例，必须从「未登录」开始：手机上可能还登着别的账号，先按步骤 1 退出。".to_string())
+        .chain(case.preconditions.iter().cloned())
+        .collect();
+    c.steps = std::iter::once(LOGOUT_FIRST_STEP.to_string()).chain(case.steps.iter().cloned()).collect();
+    c
+}
+
+const LOGOUT_FIRST_STEP: &str = "先判断手机现在是不是已经登录了某个账号（能进入首页或「Mine」页并看到个人信息，就是已登录）。如果已登录，**必须先退出登录**：进入「Mine」页，打开设置（Settings），点击退出登录（Log out）并确认，回到登录页；已经在登录页就直接进行下一步。";
+
 /// 加了登录前置后，执行预算要跟着放大：多出的步数和时间。
 pub const LOGIN_EXTRA_STEPS: u32 = 24;
 pub const LOGIN_EXTRA_SECS: u32 = 600;
@@ -377,6 +390,16 @@ mod tests {
         let text = serde_json::to_string(&c).unwrap();
         assert!(!text.contains("pw-") && text.matches("{{account.password}}").count() == 1);
         assert_eq!(case.steps.len(), 1, "不改原用例");
+    }
+
+    #[test]
+    fn 登录类用例先退出再做自己的步骤() {
+        let case = CaseSpec { code: "WEB-PRE-LOGIN".into(), title: "t".into(), preconditions: vec!["在登录页".into()], steps: vec!["输入 {{account.username}}".into()], expected: vec![], data: serde_json::json!({}) };
+        let c = with_logout_first(&case);
+        assert_eq!(c.steps.len(), 2);
+        assert!(c.steps[0].contains("必须先退出登录") && !c.steps[0].contains("{{account"), "退出这步不涉及账号");
+        assert_eq!(c.steps[1], "输入 {{account.username}}", "用例自己的步骤原样跟在后面");
+        assert!(c.preconditions[0].contains("未登录") && c.preconditions[1] == "在登录页");
     }
 
     #[test]

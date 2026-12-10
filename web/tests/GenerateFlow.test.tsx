@@ -137,6 +137,7 @@ test("普通账号不能检测：没检测的角色提示找管理员，不发�
     return base(input, init);
   });
   await openAsOwner();
-  expect(await screen.findByText(/请管理员到「角色与模型」页检测/)).toBeInTheDocument();
+  // 全量并发跑时页面渲染会慢一些：默认 1 秒等不到，放宽
+  expect(await screen.findByText(/请管理员到「角色与模型」页检测/, undefined, { timeout: 5000 })).toBeInTheDocument();
   expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 });

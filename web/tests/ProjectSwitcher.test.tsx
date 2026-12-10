@@ -86,3 +86,17 @@ test("参数配置 → 项目：列出全部项目，标出当前项目；不是
   await user.click(screen.getByRole("button", { name: "切换到需求29" }));
   expect(currentProject()).toBe("需求29");
 });
+
+test("别处新建或切换了项目：下拉列表跟着刷新，不漏掉新项目", async () => {
+  let names = ["hafa"];
+  fetchMock.mockImplementation(async () => Response.json(names.map((name) => ({ name, cases: 0 }))));
+  render(<ProjectSwitcher />);
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  // 别的页面新建了项目并广播（当前项目仍是 hafa）：只有列表真的重新读了，下拉里才会出现新项目
+  names = ["hafa", "需求30"];
+  window.dispatchEvent(new Event(PROJECT_EVENT));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("combobox", { name: "当前项目" }));
+  expect(await screen.findByText("项目：需求30（0 条用例）")).toBeTruthy();
+});

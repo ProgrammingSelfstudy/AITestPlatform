@@ -52,3 +52,16 @@ test("拖进两份：同名的归已有模块，不同名的新建；一起上�
   expect(bodies[0].batch_id).toBe(bodies[1].batch_id);
   expect(await screen.findAllByText(/已入库到/)).toHaveLength(2);
 });
+
+test("局域网 HTTP 访问没有 crypto.randomUUID 时也能生成批次号", async () => {
+  const { newBatchId } = await import("../src/ProjectDocsDialog");
+  const original = crypto.randomUUID;
+  Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+  try {
+    const id = newBatchId();
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(newBatchId()).not.toBe(id);
+  } finally {
+    Object.defineProperty(crypto, "randomUUID", { value: original, configurable: true });
+  }
+});

@@ -189,6 +189,8 @@ async fn 命令行参数的组装() {
     s.keep_room = true;
     s.force_login = true;
     assert_eq!(s.args(), ["--case", "TC-08", "--account-id", "lease-1", "--credentials-stdin", "--keep-room", "--force-login"]);
+    s.logout = true;
+    assert_eq!(s.args(), ["--case", "TC-08", "--logout"], "登录类用例只要求先退出：不带账号、不开房、不强制登录");
     s.teardown = true;
     assert_eq!(s.args(), ["--teardown"], "收尾只做关房，不带账号等任何别的参数");
 }

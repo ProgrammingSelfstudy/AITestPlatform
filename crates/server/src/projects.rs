@@ -25,8 +25,12 @@ pub(crate) fn check_name(raw: &str) -> Result<String, String> {
     if count == 0 || count > 40 {
         return Err("项目名不能为空，且不超过 40 个字".into());
     }
-    if name.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
-        return Err("项目名里不能有控制字符、/ 和 \\".into());
+    if name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#')) {
+        return Err("项目名里不能有控制字符和 / \\ ? #".into());
+    }
+    // 项目名要拼进请求地址：「.」「..」会被浏览器当成当前 / 上级目录改写掉，请求就发错地方了
+    if name == "." || name == ".." {
+        return Err("项目名不能是「.」或「..」".into());
     }
     Ok(name.to_string())
 }
@@ -57,5 +61,8 @@ mod tests {
         assert!(check_name(&"字".repeat(41)).is_err());
         assert!(check_name("a/b").is_err());
         assert!(check_name("a\nb").is_err());
+        assert!(check_name(".").is_err() && check_name("..").is_err(), "会被浏览器当成路径改写");
+        assert!(check_name("a?b").is_err() && check_name("a#b").is_err());
+        assert_eq!(check_name("v1.2").unwrap(), "v1.2", "名字里带点是可以的");
     }
 }

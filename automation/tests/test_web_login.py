@@ -90,6 +90,7 @@ class FakeSim(web_setup.IosSimDevice):
     def __init__(self):
         self.udid = "SIM"
         self.calls = []
+        self._sid = None
 
     def stop_app(self, package):
         self.calls.append("stop")
@@ -160,3 +161,28 @@ def test_公共脚本失败就报步骤失败_没有脚本返回False兜底(tmp_
         web_setup.run_shared("logout", steps_into(log))
     assert "找不到 Log out" in log[-1][0] and not log[-1][1]
     assert not web_setup.run_shared("login", steps_into([])), "没有登录脚本：交给手写流程"
+
+
+def test_前置退出登录时公共脚本失败_不报错_改为清网页数据(tmp_path, monkeypatch):
+    """旧版公共退出脚本失效（网页改版）时，前置准备要能自己兜底，否则连修它的新版本都没法自检。"""
+    monkeypatch.setenv("HAFA_SHARED_DIR", str(_shared_dir(tmp_path, "logout", "def test_x():\n    assert False, '找不到 Log out'\n")))
+    sim = FakeSim()
+    monkeypatch.setattr(web_setup.ui, "dev", sim)
+    monkeypatch.setattr(web_setup.ui, "wait_for_any", lambda texts, timeout=0: True)
+    log = []
+    web_setup._log_out(steps_into(log))
+    assert "reset" in sim.calls, "公共脚本失败要清网页数据退出"
+    assert all(ok for _, ok in log), f"兜底成功就不算步骤失败：{log}"
+    assert any("找不到 Log out" in msg for msg, _ in log), "公共脚本的失败输出要如实记下来"
+
+
+def test_前置退出登录时没有公共脚本_用手写流程(monkeypatch):
+    from hafa_automation import setup_env
+
+    monkeypatch.delenv("HAFA_SHARED_DIR", raising=False)
+    sim = FakeSim()
+    monkeypatch.setattr(web_setup.ui, "dev", sim)
+    called = []
+    monkeypatch.setattr(setup_env, "logout", lambda: called.append(True))
+    web_setup._log_out(steps_into([]))
+    assert called and "reset" not in sim.calls

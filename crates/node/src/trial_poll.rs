@@ -196,7 +196,7 @@ async fn run_trial(cfg: &TrialConfig, client: &reqwest::Client, claimed: &Claime
     }
     let result = async {
         std::fs::write(root.join("recording.txt"), &claimed.script).context("无法写入录制步骤")?;
-        run_pytest_with(&check, &root, &env, stdin.as_deref()).await
+        run_pytest_with(&check, &root, &env, stdin.as_deref(), "试跑").await
     }.await;
     let report = std::fs::read_to_string(root.join("trial-result.xml")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&root);

@@ -835,7 +835,7 @@ pub(crate) async fn api_create_case(
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "code": case.code }))))
 }
 
-/// 在线编辑本模块单条用例：编号不变，内容真变了才把 version + 1。
+/// 在线编辑本模块单条用例：编号不变，内容真变了才把 version + 1（只改公共流程标记不算内容变化）。
 pub(crate) async fn api_update_case(
     State(state): State<ApiState>,
     Path((id, code)): Path<(String, String)>,
@@ -867,7 +867,10 @@ pub(crate) async fn api_update_case(
     let new_version: Option<i32> = sqlx::query_scalar(
         "update test_cases set
            title = $2, level = $3, platforms = $4, preconditions = $5, steps = $6, expected = $7, should_fail = $8, account_identity = $9, web_entry = $10, web_url = $11, start_state = $12, shared_flow = $13,
-           version = version + 1, updated_at = now()
+           -- 公共流程标记只是用途，不是用例内容：只改它不升版本，不让已通过的执行和已获准的脚本被当成「用例已变更」
+           version = version + case when (title, level, platforms, preconditions, steps, expected, should_fail, account_identity, web_entry, web_url, start_state)
+                                         is distinct from ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) then 1 else 0 end,
+           updated_at = now()
          where id = $1
            and (title, level, platforms, preconditions, steps, expected, should_fail, account_identity, web_entry, web_url, start_state, shared_flow)
                is distinct from ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)

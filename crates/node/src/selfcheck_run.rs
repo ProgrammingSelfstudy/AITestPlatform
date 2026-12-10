@@ -27,6 +27,7 @@ use crate::setup_runner::{kill_group, SetupSpec};
 /// 输出里保留的末尾字符数：足够看清失败原因；服务端状态说明总共 2000 字，还要给之后获准或下线的原因留空间。
 const DETAIL_CHARS: usize = 1500;
 
+#[derive(Clone)]
 pub struct CheckConfig {
     pub platform_http: Url,
     pub node_token: String,
@@ -214,15 +215,22 @@ pub(crate) fn describe(passed: bool, code: Option<i32>, output: &str, case_code:
 /// 凭证只取一次、只经 stdin 交给 pytest 插件，跑完无论成败都放回。输出里的账号明文换成占位符。
 /// `purpose` 是 self_check / regression / heal。
 pub(crate) async fn run_pytest(cfg: &CheckConfig, root: &Path, target: &ScriptTarget, script_id: Uuid, purpose: &str) -> anyhow::Result<(Option<i32>, String)> {
+    let what = purpose_label(purpose);
     target.check_device(&cfg.serial).await?;
+    if target.is_ios() {
+        // AI 执行前会拉起 Appium，自检、回归、自愈也要：节点刚启动就跑 iOS 脚本时 Appium 可能还没起
+        device::ios_sim::ensure_appium().await.context("iOS 脚本要用的 Appium 没有就绪")?;
+    }
     let mut env = target.env()?;
     // 前置准备要调的公共流程脚本（登录、退出登录）放在脚本目录里，跟着一起清掉
     if let Some(shared) = prepare_shared(&cfg.platform_http, &cfg.node_token, cfg.node_id, ("script_id", script_id), &root.join("shared")).await? {
         env.push(("HAFA_SHARED_DIR".into(), shared.to_string_lossy().into_owned()));
     }
     let Some(hold) = hold_account(cfg, script_id, purpose).await? else {
-        return run_pytest_with(cfg, root, &env, None).await;
+        return run_pytest_with(cfg, root, &env, None, what).await;
     };
+    // 正常结束时下面显式放回；中途被取消时由守卫在后台放回，不用等服务端超时回收
+    let mut guard = HoldGuard { cfg: cfg.clone(), hold: Some(hold.hold_id) };
     let result = async {
         let credentials = take_credentials(cfg, hold.hold_id).await?;
         // 账号的不透明标识：setup 据此判断手机上是不是已经登录了这个账号（安卓 App），不是账号本身
@@ -230,10 +238,11 @@ pub(crate) async fn run_pytest(cfg: &CheckConfig, root: &Path, target: &ScriptTa
         // 起始状态：已登录的由前置准备用公共登录流程登录好；登录类用例从未登录开始，账号交给脚本自己输入
         env.push(("HAFA_START_STATE".into(), hold.start_state.clone()));
         let stdin = json!({"username": credentials.username, "password": credentials.password}).to_string();
-        let (code, output) = run_pytest_with(cfg, root, &env, Some(&stdin)).await?;
+        let (code, output) = run_pytest_with(cfg, root, &env, Some(&stdin), what).await?;
         Ok((code, redact_credentials(&output, &credentials.username, &credentials.password)))
     }
     .await;
+    guard.hold = None;
     if let Err(e) = release_account(cfg, hold.hold_id).await {
         tracing::warn!("放回账号失败（服务端会在超时后自动放回）：{e}");
     }
@@ -292,6 +301,44 @@ async fn take_credentials(cfg: &CheckConfig, hold: Uuid) -> anyhow::Result<Crede
     }
 }
 
+/// 给人看的用途名，出现在超时等报错里
+fn purpose_label(purpose: &str) -> &'static str {
+    match purpose {
+        "regression" => "回归",
+        "heal" => "自愈重跑",
+        _ => "自检",
+    }
+}
+
+/// 跑脚本期间被取消时放回账号（在后台发请求；没有运行时就只能等服务端超时回收）。
+struct HoldGuard {
+    cfg: CheckConfig,
+    hold: Option<Uuid>,
+}
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        let Some(hold) = self.hold.take() else { return };
+        let cfg = self.cfg.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(e) = release_account(&cfg, hold).await {
+                    tracing::warn!("任务取消后放回账号失败（服务端会在超时后自动放回）：{e}");
+                }
+            });
+        }
+    }
+}
+
+/// 离开作用域（含被取消）时删掉临时脚本目录：自检、回归、自愈在写好脚本包后立即套上
+pub(crate) struct RemoveOnDrop(pub(crate) PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 async fn release_account(cfg: &CheckConfig, hold: Uuid) -> anyhow::Result<()> {
     let client = crate::platform_client(Duration::from_secs(30))?;
     let url = node_url(cfg, &["api", "node", "account-holds", &hold.to_string(), "release"])?;
@@ -302,28 +349,17 @@ async fn release_account(cfg: &CheckConfig, hold: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 半截账号也要换掉的最短长度：页面刚输完时读到的值可能只有前半截（Flutter 网页回写慢）。
-const MIN_PARTIAL_CHARS: usize = 6;
-
-/// 输出里的账号明文换成占位符（插件已经脱敏过一遍，这里兜底）。整串和不短于 6 个字符的前缀都换，长的先换。
+/// 输出里的账号明文换成占位符（插件已经脱敏过一遍，这里兜底）。规则和节点、设备服务同一份（`protocol::redact`）：
+/// 整串和不短于 6 个字符的前缀都换，不分大小写，全角变体也认。
 fn redact_credentials(text: &str, username: &str, password: &str) -> String {
-    let values = [(password, "{{account.password}}"), (username, "{{account.username}}")];
-    // 整串优先：一段文字既是某个值的整串、又是另一个值的前缀时，按整串那个占位符换
-    let mut forms: std::collections::BTreeMap<String, &str> = values.iter().filter(|(v, _)| !v.is_empty()).map(|(v, p)| (v.to_string(), *p)).collect();
-    for (value, placeholder) in values {
-        let chars: Vec<char> = value.chars().collect();
-        for n in MIN_PARTIAL_CHARS.min(chars.len()).max(1)..chars.len() {
-            forms.entry(chars[..n].iter().collect()).or_insert(placeholder);
-        }
-    }
-    let mut forms: Vec<(String, &str)> = forms.into_iter().collect();
-    forms.sort_by_key(|(form, _)| std::cmp::Reverse(form.chars().count()));
-    forms.iter().filter(|(form, _)| !form.is_empty()).fold(text.to_string(), |acc, (form, placeholder)| acc.replace(form.as_str(), placeholder))
+    let secrets = [(password.to_string(), "{{account.password}}".to_string()), (username.to_string(), "{{account.username}}".to_string())];
+    protocol::redact::redact_text(text, &secrets)
 }
 
 /// 同 [`run_pytest`]，可以多给几个环境变量，以及一段经 stdin 交给 pytest 插件的内容（账号凭证 JSON）。
 /// 凭证只走 stdin：不进命令行、不进环境变量（会出现在进程列表里）。
-pub(crate) async fn run_pytest_with(cfg: &CheckConfig, root: &Path, extra_env: &[(String, String)], stdin: Option<&str>) -> anyhow::Result<(Option<i32>, String)> {
+/// `what` 是给人看的用途（自检 / 回归 / 自愈重跑 / 试跑），出现在超时报错里。
+pub(crate) async fn run_pytest_with(cfg: &CheckConfig, root: &Path, extra_env: &[(String, String)], stdin: Option<&str>, what: &str) -> anyhow::Result<(Option<i32>, String)> {
     let mut spec = SetupSpec::new(&cfg.python, &cfg.automation_dir, &cfg.serial, &cfg.package, &cfg.activity);
     spec.bottom_shift = cfg.bottom_shift;
     spec.audio_dir = cfg.audio_dir.clone();
@@ -371,7 +407,8 @@ pub(crate) async fn run_pytest_with(cfg: &CheckConfig, root: &Path, extra_env: &
             // collect 被丢弃后 child 仍可用：杀掉整个进程组（含 adb、uiautomator 等子孙）
             kill_group(&child);
             let _ = child.wait().await;
-            bail!("自检超过 {} 秒没有结束，已终止。按环境问题处理，脚本保持候选", cfg.timeout.as_secs())
+            let keep = if what == "自检" { "，脚本保持候选" } else { "" };
+            bail!("{what}超过 {} 秒没有结束，已终止。按环境问题处理{keep}", cfg.timeout.as_secs())
         }
     }
 }
@@ -397,8 +434,9 @@ pub async fn self_check(cfg: &CheckConfig, script_id: Uuid) -> anyhow::Result<(O
 
     std::fs::create_dir_all(&cfg.work_dir).context("无法创建自检工作目录")?;
     let root = write_package(&cfg.work_dir, &source.files)?;
+    let cleanup = RemoveOnDrop(root.clone());
     let result = run_pytest(cfg, &root, &source.target, script_id, "self_check").await;
-    let _ = std::fs::remove_dir_all(&root);
+    drop(cleanup);
     let (code, output) = result?;
 
     if let Some(marker) = environment_failure(&output) {
@@ -447,6 +485,9 @@ mod tests {
         // 刚输完读到的半截账号也换掉
         let out = super::redact_credentials("当前页面文字：['someone@q', 'Password']", "someone@qq.com", "pw-123456");
         assert_eq!(out, "当前页面文字：['{{account.username}}', 'Password']");
+        // 和节点同一套规则：大小写不同、全角变体也换
+        let out = super::redact_credentials("SOMEONE@QQ.COM / someone＠qq。com", "someone@qq.com", "pw-123456");
+        assert_eq!(out, "{{account.username}} / {{account.username}}");
     }
 
     #[test]

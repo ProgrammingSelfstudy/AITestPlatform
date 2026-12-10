@@ -182,6 +182,9 @@ async fn appium_ready(http: &reqwest::Client, base: &str) -> bool {
 /// 确保本机的 Appium 在跑：在跑就复用；没跑就在 127.0.0.1 上拉起一个（只监听本机），最多等 30 秒。
 /// 只处理默认的本机地址；`HAFA_APPIUM_URL` 指到别处时只检查不拉起。
 pub async fn ensure_appium() -> Result<()> {
+    // 两台模拟器同时开跑时只拉起一个 Appium：后到的等前一个检查完再看
+    static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _starting = STARTING.lock().await;
     let base = std::env::var("HAFA_APPIUM_URL").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| DEFAULT_APPIUM.into());
     let base = base.trim_end_matches('/').to_string();
     let http = reqwest::Client::new();
@@ -265,8 +268,16 @@ impl IosSim {
 
     /// 发一个 WebDriver 请求，返回 `value`。失败时带出 Appium 的原始报错。
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+        self.call_timeout(method, path, body, None).await
+    }
+
+    /// 同 [`Self::call`]，`timeout` 覆盖客户端默认的 120 秒（新建会话第一次要编译 WebDriverAgent，要几分钟）。
+    async fn call_timeout(&self, method: reqwest::Method, path: &str, body: Option<Value>, timeout: Option<Duration>) -> Result<Value> {
         let url = format!("{}{}", self.appium, path);
         let mut req = self.http.request(method.clone(), &url);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
         if let Some(b) = &body {
             req = req.json(b);
         }
@@ -305,16 +316,43 @@ impl IosSim {
             // 两台模拟器同时跑时各用各的 WebDriverAgent 端口
             "appium:wdaLocalPort": wda_port(&self.udid),
         }}});
-        let v = self.call(reqwest::Method::POST, "/session", Some(caps)).await?;
+        // 同一台模拟器上残留的旧会话（上一步的前置准备、崩掉的进程）会和新会话抢同一个 WebDriverAgent 端口
+        self.drop_stale_sessions().await;
+        // 和 wdaLaunchTimeout（8 分钟）对齐，再留些余量
+        let v = self.call_timeout(reqwest::Method::POST, "/session", Some(caps), Some(Duration::from_secs(600))).await?;
         let id = v["sessionId"].as_str().ok_or_else(|| cmd_err("Appium POST /session", None, "回包里没有 sessionId"))?.to_string();
-        self.call(reqwest::Method::POST, &format!("/session/{id}/context"), Some(json!({"name": "NATIVE_APP"}))).await?;
-        let rect = self.call(reqwest::Method::GET, &format!("/session/{id}/window/rect"), None).await?;
-        let width_pt = rect["width"].as_f64().filter(|w| *w > 0.0).unwrap_or(1.0);
-        let shot = self.raw_screenshot(&id).await?;
-        let (w_px, _) = png_size(&shot).ok_or_else(|| cmd_err("Appium screenshot", None, "截图不是 PNG"))?;
-        let scale = (f64::from(w_px) / width_pt).max(1.0);
+        let init = async {
+            self.call(reqwest::Method::POST, &format!("/session/{id}/context"), Some(json!({"name": "NATIVE_APP"}))).await?;
+            let rect = self.call(reqwest::Method::GET, &format!("/session/{id}/window/rect"), None).await?;
+            let width_pt = rect["width"].as_f64().filter(|w| *w > 0.0).unwrap_or(1.0);
+            let shot = self.raw_screenshot(&id).await?;
+            let (w_px, _) = png_size(&shot).ok_or_else(|| cmd_err("Appium screenshot", None, "截图不是 PNG"))?;
+            Ok::<f64, DeviceError>((f64::from(w_px) / width_pt).max(1.0))
+        };
+        let scale = match init.await {
+            Ok(scale) => scale,
+            Err(e) => {
+                // 会话建好了但没初始化完：删掉，不留着占 WebDriverAgent
+                let _ = self.call(reqwest::Method::DELETE, &format!("/session/{id}"), None).await;
+                return Err(e);
+            }
+        };
         *guard = Some((id.clone(), scale));
         Ok((id, scale))
+    }
+
+    /// 删掉 Appium 上属于这台模拟器的所有会话（拿不到列表就算了，不影响新建）。
+    async fn drop_stale_sessions(&self) {
+        let Ok(list) = self.call_timeout(reqwest::Method::GET, "/appium/sessions", None, Some(Duration::from_secs(10))).await else { return };
+        for s in list.as_array().into_iter().flatten() {
+            let caps = &s["capabilities"];
+            let udid = caps["udid"].as_str().or(caps["appium:udid"].as_str());
+            if let (Some(id), Some(udid)) = (s["id"].as_str(), udid) {
+                if udid == self.udid {
+                    let _ = self.call_timeout(reqwest::Method::DELETE, &format!("/session/{id}"), None, Some(Duration::from_secs(60))).await;
+                }
+            }
+        }
     }
 
     async fn raw_screenshot(&self, id: &str) -> Result<Vec<u8>> {

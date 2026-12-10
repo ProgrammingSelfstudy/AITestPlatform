@@ -151,9 +151,17 @@ class IosSimDevice(Device):
         }}}
         v = self._call("POST", "/session", caps, timeout=600)
         sid = v["sessionId"]
-        self._call("POST", f"/session/{sid}/context", {"name": "NATIVE_APP"})
-        rect = self._call("GET", f"/session/{sid}/window/rect")
-        shot = base64.b64decode(self._call("GET", f"/session/{sid}/screenshot"))
+        try:
+            self._call("POST", f"/session/{sid}/context", {"name": "NATIVE_APP"})
+            rect = self._call("GET", f"/session/{sid}/window/rect")
+            shot = base64.b64decode(self._call("GET", f"/session/{sid}/screenshot"))
+        except Exception:
+            # 会话建好了但没初始化完：删掉，不留着占 WebDriverAgent
+            try:
+                self._call("DELETE", f"/session/{sid}", timeout=60)
+            except RuntimeError:
+                pass
+            raise
         size = png_size(shot)
         self._scale = max(1.0, size[0] / float(rect.get("width") or 1)) if size else 1.0
         self._sid = sid

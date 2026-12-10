@@ -164,7 +164,13 @@ function Shell({ mode, onToggle }: { mode: Mode; onToggle: () => void }) {
   // 右上角切了项目：页面区域按项目重新挂载
   const [project, setProject] = useState(currentProject);
   useEffect(() => {
-    const change = () => setProject(currentProject());
+    const change = () => {
+      setProject(currentProject());
+      // 模块、任务、执行的详情属于原来的项目：切走后回到对应的列表页，不停在别的项目的详情上
+      const current = readRoute();
+      if (current.page === "module") window.location.hash = "#/modules";
+      else if (current.page === "task" || current.page === "run") window.location.hash = "#/tasks";
+    };
     window.addEventListener(PROJECT_EVENT, change);
     return () => window.removeEventListener(PROJECT_EVENT, change);
   }, []);

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::selfcheck_run::{authed, describe, environment_failure, run_pytest, scrub, tail, write_package, CheckConfig, ScriptTarget};
+use crate::selfcheck_run::{authed, describe, environment_failure, run_pytest, scrub, tail, write_package, CheckConfig, RemoveOnDrop, ScriptTarget};
 
 #[derive(Debug)]
 pub struct Outcome {
@@ -60,9 +60,10 @@ pub async fn regress_script(cfg: &CheckConfig, project: &str, case_code: &str, t
 
     std::fs::create_dir_all(&cfg.work_dir).context("无法创建回归工作目录")?;
     let root = write_package(&cfg.work_dir, &script.files)?;
+    let cleanup = RemoveOnDrop(root.clone());
     let started = Instant::now();
     let result = run_pytest(cfg, &root, &script.target, script.id, "regression").await;
-    let _ = std::fs::remove_dir_all(&root);
+    drop(cleanup);
     let (code, output) = result?;
     let elapsed = started.elapsed();
 

@@ -695,7 +695,9 @@ async fn 回归回报的格式和认证() {
 #[tokio::test]
 async fn 公共流程脚本_按脚本或执行所在项目和端给已获准版本_没获准不给() {
     let world = World::new().await;
-    let run = world.run().await;
+    // run 是公共登录用例自己的执行；other 是同项目另一条普通用例的执行
+    let (_, runs) = world.create(&["TC-04", "TC-05"]).await;
+    let (run, other) = (runs[0], runs[1]);
     let script = archived(&world, run).await;
     let pool = world.state.pool();
     let get_shared = |query: String| {
@@ -712,15 +714,18 @@ async fn 公共流程脚本_按脚本或执行所在项目和端给已获准版�
     // 标成公共登录，但脚本还只是候选：仍然不给（前置准备用手写流程兜底）
     let case = case_of(&world, run).await;
     sqlx::query("update test_cases set shared_flow = 'login' where id = $1").bind(case).execute(pool).await.unwrap();
-    assert_eq!(json_body(&get_shared(format!("run_id={run}")).await.1), json!({}));
+    assert_eq!(json_body(&get_shared(format!("run_id={other}")).await.1), json!({}));
 
-    // 获准后按脚本和按执行都能取到，带文件和版本
+    // 获准后别的用例的执行能取到，带文件和版本
     sqlx::query("update scripts set status = 'approved' where id = $1").bind(script).execute(pool).await.unwrap();
+    let body = json_body(&get_shared(format!("run_id={other}")).await.1);
+    assert_eq!(body["login"]["id"], json!(script));
+    assert!(body["login"]["files"].as_object().is_some_and(|f| !f.is_empty()), "{body}");
+    assert!(body.get("logout").is_none());
+
+    // 测的就是公共登录用例本身（自检它的新版脚本、重跑它的 AI 执行）：不下发登录流程，旧版失效时也能修自己
     for query in [format!("script_id={script}"), format!("run_id={run}")] {
-        let body = json_body(&get_shared(query).await.1);
-        assert_eq!(body["login"]["id"], json!(script));
-        assert!(body["login"]["files"].as_object().is_some_and(|f| !f.is_empty()), "{body}");
-        assert!(body.get("logout").is_none());
+        assert_eq!(json_body(&get_shared(query).await.1), json!({}), "公共流程用例不能用自己的旧版准备环境");
     }
 
     // 同一项目每种公共流程只能有一条用例

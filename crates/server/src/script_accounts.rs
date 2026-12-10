@@ -139,8 +139,11 @@ pub async fn release(pool: &PgPool, node: Uuid, hold: Uuid) -> Result<bool, sqlx
 
 /// 超过时限没放回的自动放回（节点崩溃、断网）。
 pub async fn expire_stale(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    release_where(&mut conn, None, None, Some(HOLD_TIMEOUT_MINUTES)).await
+    // 放回占用和把账号改回空闲要一起成功：中间断开的话，占用已标记放回而账号还是 leased，以后再也扫不到
+    let mut tx = pool.begin().await?;
+    let released = release_where(&mut tx, None, None, Some(HOLD_TIMEOUT_MINUTES)).await?;
+    tx.commit().await?;
+    Ok(released)
 }
 
 /// 服务重启时全部放回：节点之后取凭证、放回都会被拒，不能让账号一直占着。
